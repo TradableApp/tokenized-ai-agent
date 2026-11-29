@@ -750,8 +750,16 @@ The metrics file gains a `settle` block (`settleMs`, `durationMs`, `fromBlock`, 
   each scanned batch and read once at start-up. It survives a machine restart and a
   `--wipe-storage` deploy. (Before this, it was a file on the volume and a restart lost it.)
 - **Cold start.** With no stored cursor, or a database that cannot be read (which also raises an
-  alert), the oracle replays `[head − 1800, head]` (six minutes on Base at 200 ms blocks).
-  Otherwise it resumes at the stored block + 1.
+  alert), the oracle scans the escrow's one-hour refund window: `[head − N, head]`, where N is the
+  hour in blocks at the block time measured from the chain at start-up (18,000 on Base Sepolia's
+  200 ms blocks, and 18,000 too whenever the block time cannot be measured).
+- **Stored cursor older than the window.** It is moved up to the window's first block and stored;
+  the start-up log warns once with the number of blocks skipped. Prompts in those blocks are past
+  the refund timeout and can be refunded; a branch or metadata update there is not answered.
+  A stored cursor inside the window resumes at the stored block + 1.
+- **Catch-up pace.** Batches of `EVENT_BATCH_SIZE` blocks follow one another with no pause; only a
+  rate-limit answer (HTTP 429 or a JSON-RPC rate-limit error) makes the scan wait, and it then
+  asks for the same range again.
 - **Duplicate guard.** Before sending, the oracle checks `isJobFinalized` and skips finalised
   jobs (in `handlePrompt` and the regeneration handler, once before the model is asked and again
   inside the transaction lock). If that read errors it logs and proceeds anyway, which is why

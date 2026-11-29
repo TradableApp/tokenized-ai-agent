@@ -4087,7 +4087,7 @@ async function start() {
       Sentry.captureException(error, { tags: { site: "cursor_read_failed" } });
       await sendAlert(
         "Oracle could not read its stored cursor",
-        `The oracle started but could not read where it left off (${describeError(error)}). It is resuming from a recent-block lookback, so prompts submitted before that window and not yet answered will be missed until they are refunded. Check the oracle_agent database.`,
+        `The oracle started but could not read where it left off (${describeError(error)}). It is resuming from a look-back over the one-hour refund window, so prompts submitted before that window and not yet answered will be missed until they are refunded. Check the oracle_agent database.`,
       );
     },
   });
