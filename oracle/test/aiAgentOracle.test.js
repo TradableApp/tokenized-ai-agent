@@ -322,6 +322,35 @@ describe("aiAgentOracle", function () {
       );
     });
 
+    it("alerts once the same batch has been refused ten times in a row, and keeps asking", async () => {
+      // Refused 12 times, then answered: the tenth refusal alerts; the eleventh and twelfth do not.
+      for (let i = 0; i < 12; i += 1) {
+        contract.queryFilter.onCall(i).rejects(refusedByProvider(429, "Too Many Requests"));
+      }
+
+      await aiAgentOracle.processPastEvents(1, 10);
+
+      // 12 refusals and the answer: 13 queries of the one range, so no block is left out.
+      expect(ranges()).to.have.lengthOf(13);
+      expect(ranges().every(([from, to]) => from === 1 && to === 10)).to.equal(true);
+      sinon.assert.calledOnce(stubs["./alerting"].sendAlert);
+      const [title, message] = stubs["./alerting"].sendAlert.firstCall.args;
+      expect(title).to.equal("Oracle Catch-up Rate-Limited");
+      expect(message).to.include("1-10").and.to.include("10 times in a row");
+      expect(await stateStore.loadCursor()).to.equal(10);
+    });
+
+    it("keeps asking when that alert cannot be sent", async () => {
+      for (let i = 0; i < 10; i += 1) {
+        contract.queryFilter.onCall(i).rejects(refusedByProvider(429, "Too Many Requests"));
+      }
+      stubs["./alerting"].sendAlert.rejects(new Error("alert channel down"));
+
+      await aiAgentOracle.processPastEvents(1, 10);
+
+      expect(await stateStore.loadCursor()).to.equal(10);
+    });
+
     it("waits as long as the provider asked when that is longer", async () => {
       contract.queryFilter
         .onCall(0)

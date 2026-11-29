@@ -121,4 +121,9 @@ describe("catch-up window — the scan covers the refund window, measured in blo
       expect(resumeFrom({ cursor: null, windowStart: 8200 })).to.equal(8200);
     });
   });
+  describe("resumeFrom with nothing to resume from", () => {
+    it("throws when there is neither a cursor nor a window", () => {
+      expect(() => resumeFrom({ cursor: null, windowStart: null })).to.throw(/window/);
+    });
+  });
 });
