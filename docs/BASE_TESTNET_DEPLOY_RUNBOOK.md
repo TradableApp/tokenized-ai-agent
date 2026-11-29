@@ -267,7 +267,7 @@ transfer or whose balances rebase is not supported.
    and its first catch-up finished (the log line `Oracle is running and listening for new events
    from block …`) before the dApp build that names the new pair is deployed (step 9): with no
    stored cursor it scans that one-hour window first, about 18,000 blocks on Base Sepolia, about
-   1,800 log queries at `EVENT_BATCH_SIZE=10`. If an old pair is still answered, close and drain it first (see
+   1,800 log queries at the `EVENT_BATCH_SIZE=10` that `compose.base-testnet.yaml` sets. If an old pair is still answered, close and drain it first (see
    "Moving prompts to a new agent and escrow" under Lessons learned).
 6. **Move the oracle role off the deploy wallet**, in the order of §1.1, with the script. On a live
    network it reads the agent, escrow and token from `ENV_FILE` alone (all three are required) and
@@ -914,7 +914,8 @@ All from the repo root. The pair itself is deployed and listed first (§1.2 step
 the app still serves an old pair, close and drain that pair first (see "Moving prompts to a new
 agent and escrow" under Lessons learned).
 
-1. **Settings.** In `oracle/.env.oracle.base-testnet`, below the delimiter, set
+1. **Settings.** In `oracle/.env.oracle.base-testnet` (the file the `sepolia-on-mainnet` scripts
+   read: they push the Base Sepolia settings to the `base-mainnet` app), below the delimiter, set
    `AI_AGENT_CONTRACT_ADDRESS` to the new agent: it is the only pair address the oracle reads.
    Set `AI_AGENT_ESCROW_CONTRACT_ADDRESS` and `TOKEN_CONTRACT_ADDRESS` to the new pair too, so
    the compose names no old address. Never edit `compose.base-testnet.yaml` for this: `rofl:set`
