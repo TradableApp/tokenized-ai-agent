@@ -4174,7 +4174,9 @@ async function start() {
   const latestBlock = await provider.getBlockNumber();
 
   // 1. Catch Up Phase
-  // Note: processPastEvents stores the cursor as it goes.
+  // Note: processPastEvents stores the cursor as it goes. It scans every block from the cursor to
+  // this head before the poll loop starts, EVENT_BATCH_SIZE blocks per log query and one query at
+  // a time, so after a long stop new prompts wait for the whole scan.
   await processPastEvents(fromBlock, latestBlock);
 
   // Ensure state is synced to latest before starting poll (redundant safety save)

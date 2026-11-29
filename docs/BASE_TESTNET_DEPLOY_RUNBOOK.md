@@ -757,7 +757,14 @@ The metrics file gains a `settle` block (`settleMs`, `durationMs`, `fromBlock`, 
   metadata update holds no escrow and has no refund, so no block after the cursor is skipped.
 - **Catch-up pace.** Batches of `EVENT_BATCH_SIZE` blocks follow one another with no pause; only a
   rate-limit answer (HTTP 429 or a JSON-RPC rate-limit error) makes the scan wait, and it then
-  asks for the same range again.
+  asks for the same range again. New prompts are answered only once the scan has reached the
+  head, and the scan moves `EVENT_BATCH_SIZE` blocks per log query, one query at a time, each
+  waiting for its events to be handled. With `EVENT_BATCH_SIZE=10` on Base Sepolia's 200 ms blocks
+  an hour of downtime is 18,000 blocks, so 1,800 queries: at 0.2 s a round trip that is about six
+  minutes of scanning before answering resumes, longer when the RPC rate-limits or the range holds
+  events.
+- **Branch replay.** A branch already submitted is skipped before its key is read, from the
+  record kept with the metadata updates (`oracle_state.oracle_metadata_updates`).
 - **Duplicate guard.** Before sending, the oracle checks `isJobFinalized` and skips finalised
   jobs (in `handlePrompt` and the regeneration handler, once before the model is asked and again
   inside the transaction lock). If that read errors it logs and proceeds anyway, which is why
