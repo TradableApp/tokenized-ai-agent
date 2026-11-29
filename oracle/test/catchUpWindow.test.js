@@ -8,10 +8,10 @@ const {
   resumeFrom,
 } = require("../src/catchUpWindow");
 
-// Where a starting oracle begins its catch-up scan. A prompt older than the escrow's refund
-// window can already be refunded by its user, so the scan covers that window and no more: a
-// stored cursor older than it is moved up to the window's first block, and a start with no
-// cursor looks back the same window. The window is a time; the number of blocks it spans is
+// Where a starting oracle begins its catch-up scan. With no stored cursor it looks back the
+// escrow's refund window; a stored cursor resumes at the next block, however old it is: a
+// branch or a metadata update is paid for when it is sent and holds no escrow, so none may be
+// skipped. The window is a time; the number of blocks it spans is
 // measured from the chain.
 
 /** getBlock for a chain whose block n was made at second n * seconds. */
@@ -110,32 +110,15 @@ describe("catch-up window — the scan covers the refund window, measured in blo
 
   describe("resumeFrom", () => {
     it("resumes the block after a cursor inside the window", () => {
-      expect(resumeFrom({ cursor: 9000, windowStart: 8200 })).to.deep.equal({
-        fromBlock: 9001,
-        skippedBlocks: 0,
-      });
+      expect(resumeFrom({ cursor: 9000, windowStart: 8200 })).to.equal(9001);
     });
 
-    it("resumes at the window's first block from the cursor just before it, skipping nothing", () => {
-      expect(resumeFrom({ cursor: 8199, windowStart: 8200 })).to.deep.equal({
-        fromBlock: 8200,
-        skippedBlocks: 0,
-      });
-    });
-
-    it("moves a cursor older than the window up to the window's first block", () => {
-      // Blocks 5,001 to 8,199 are skipped: 8,200 - 5,001 = 3,199.
-      expect(resumeFrom({ cursor: 5000, windowStart: 8200 })).to.deep.equal({
-        fromBlock: 8200,
-        skippedBlocks: 3199,
-      });
+    it("resumes the block after a cursor older than the window, skipping nothing", () => {
+      expect(resumeFrom({ cursor: 5000, windowStart: 8200 })).to.equal(5001);
     });
 
     it("starts at the window's first block with no cursor", () => {
-      expect(resumeFrom({ cursor: null, windowStart: 8200 })).to.deep.equal({
-        fromBlock: 8200,
-        skippedBlocks: 0,
-      });
+      expect(resumeFrom({ cursor: null, windowStart: 8200 })).to.equal(8200);
     });
   });
 });

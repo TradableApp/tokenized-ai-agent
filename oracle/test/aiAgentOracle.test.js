@@ -410,7 +410,9 @@ describe("aiAgentOracle", function () {
         expect(queryFilter.firstCall.args[2]).to.equal(10000);
       });
 
-      it("moves a cursor older than the window up to the window's first block, once and saved", async () => {
+      it("resumes the block after a cursor older than the window, skipping nothing", async () => {
+        // A branch or a metadata update holds no escrow and has no refund, so a stored cursor
+        // older than the window (first block 6,400) is not moved up to it.
         await stateStore.advanceCursor(5000);
         let cursorAtFirstScan;
         queryFilter.callsFake(async () => {
@@ -420,12 +422,9 @@ describe("aiAgentOracle", function () {
 
         await aiAgentOracle.start();
 
-        expect(queryFilter.firstCall.args[1]).to.equal(6400);
-        // Saved before the scan, so a restart does not measure the skip again: 6,400 - 1.
-        expect(cursorAtFirstScan).to.equal(6399);
-        // Blocks 5,001 to 6,399 are skipped: 6,400 - 5,001 = 1,399.
-        expect(skipWarnings()).to.have.lengthOf(1);
-        expect(skipWarnings()[0]).to.include("1399");
+        expect(queryFilter.firstCall.args[1]).to.equal(5001);
+        expect(cursorAtFirstScan, "the stored cursor is not moved before the scan").to.equal(5000);
+        expect(skipWarnings()).to.have.lengthOf(0);
         expect(await stateStore.loadCursor()).to.equal(10000);
       });
 
