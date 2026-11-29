@@ -4,6 +4,10 @@ const ipfs = require("./ipfs");
 const mirror = require("./mirror");
 const crypto = require("crypto");
 const { describeError } = require("../errorDescription");
+const { contentIdKind, isContentId, printableContentId } = require("./contentId");
+const { storageMode } = require("./storageMode");
+const { LARGEST_WRITTEN_FILE_BYTES } = require("./storedFileFetch");
+const { StoredFileWriteRefusedError } = require("../errors");
 
 // Mock storage in-memory cache (for USE_MOCK_STORAGE mode)
 const mockStorageCache = new Map();
@@ -43,22 +47,16 @@ const USE_IN_MEMORY_TAG_INDEX = USE_MOCK_STORAGE || USE_LOCAL_IPFS;
  * @returns {object} The appropriate storage utility module.
  */
 function getProviderFromCID(cid) {
-  // Autonomys Auto Drive CID validation
-  // Format: CIDv1 with base32 encoding
-  // Starts with 'bafkr6i' (base32 prefix + CIDv1 identifier)
-  // Uses base32 character set: a-z, 2-7
-  if (cid && /^bafkr6i[a-z2-7]{52}$/.test(cid)) {
-    return autonomys;
-  }
+  // The shapes are in contentId.js, shared with the payload schema: an Autonomys CIDv1
+  // (`bafkr6i` + 52 base32) is checked before the broader Arweave/Irys id (43 or 44 base64url).
+  // With STORAGE_PROVIDER=autonomys-only an Arweave id has no kind, so fetchData refuses it
+  // before this is reached.
+  const kind = contentIdKind(cid);
+  if (kind === "autonomys") return autonomys;
+  if (kind === "arweave") return arweave;
 
-  // Heuristic for Arweave/Irys: Base64URL (check second - less specific)
-  // Standard Arweave is 43 chars, but Irys can sometimes return 44 chars.
-  // We check for a valid range and character set.
-  if (cid && cid.length >= 43 && cid.length <= 44 && /^[a-zA-Z0-9_-]+$/.test(cid)) {
-    return arweave;
-  }
-
-  throw new Error(`Unsupported CID format: ${cid}`);
+  // The id is not repeated: it is the user's choice, and could hold anything.
+  throw new Error(`Unsupported content id (${printableContentId(cid)}).`);
 }
 
 // --- Public API ---
@@ -81,9 +79,19 @@ async function initializeStorage() {
     return;
   }
 
-  if (process.env.STORAGE_PROVIDER === "irys") {
+  // STORAGE_PROVIDER is read by storageMode.js; a value it does not know is refused at start-up
+  // (startupConfig.js), and is taken here as unset.
+  const mode = storageMode();
+  if (mode === "irys") {
     await arweave.initializeIrys();
     console.log("Storage providers initialized (Irys only — STORAGE_PROVIDER=irys).");
+  } else if (mode === "autonomys-only") {
+    // Irys is never started, so it is never funded and IRYS_PAYMENT_PRIVATE_KEY is never read.
+    await autonomys.initializeAutoDrive();
+    console.log(
+      "Storage providers initialized (Autonomys only — STORAGE_PROVIDER=autonomys-only; " +
+        "IRYS_PAYMENT_PRIVATE_KEY is not used).",
+    );
   } else {
     // Initialize BOTH so we can read old Arweave data AND write new Autonomys data.
     await Promise.all([arweave.initializeIrys(), autonomys.initializeAutoDrive()]);
@@ -99,6 +107,15 @@ async function initializeStorage() {
  * @returns {Promise<string>} The resulting CID.
  */
 async function uploadData(dataBuffer, tags = []) {
+  // Never write a file the oracle would refuse to read back (storedFileFetch.js): every reader
+  // allows LARGEST_WRITTEN_FILE_BYTES, so nothing larger is uploaded, in any mode.
+  if (dataBuffer.length > LARGEST_WRITTEN_FILE_BYTES) {
+    throw new StoredFileWriteRefusedError({
+      limitBytes: LARGEST_WRITTEN_FILE_BYTES,
+      sizeBytes: dataBuffer.length,
+    });
+  }
+
   if (USE_MOCK_STORAGE) {
     // Generate a deterministic mock CID based on the data hash
     const hash = crypto.createHash("sha256").update(dataBuffer).digest("hex");
@@ -121,7 +138,8 @@ async function uploadData(dataBuffer, tags = []) {
     return cid;
   }
 
-  if (process.env.STORAGE_PROVIDER === "irys") {
+  // Every mode but irys writes to Autonomys, autonomys-only included.
+  if (storageMode() === "irys") {
     return arweave.uploadData(dataBuffer, tags);
   }
 
@@ -154,10 +172,19 @@ function ensureFileNameTag(tags) {
 /**
  * Fetches data from the correct storage provider based on its CID.
  * In MOCK mode, retrieves data from in-memory cache.
+ *
+ * Nothing is fetched for an id that is not a content id a storage path produces
+ * (`contentId.js`), in any mode. Every provider fetch is bounded by bytes and time
+ * (`storedFileFetch.js`); `limits` can only make those bounds tighter.
  * @param {string} cid The Content ID of the data to fetch.
+ * @param {{maxBytes?: number, timeoutMs?: number}} [limits] Passed to the provider.
  * @returns {Promise<string>} The raw data as a String (for consistency).
  */
-async function fetchData(cid) {
+async function fetchData(cid, limits = {}) {
+  if (!isContentId(cid)) {
+    throw new Error(`Unsupported content id (${printableContentId(cid)}).`);
+  }
+
   if (USE_MOCK_STORAGE) {
     if (mockStorageCache.has(cid)) {
       const data = mockStorageCache.get(cid);
@@ -173,11 +200,11 @@ async function fetchData(cid) {
     // Localnet routes EVERY CID to the local node (getProviderFromCID is bypassed):
     // all CIDs this run were produced by ipfs.uploadData. A stale `mock_…` CID from
     // a prior USE_MOCK_STORAGE run would 404 here, but each e2e run starts fresh.
-    return ipfs.fetchData(cid);
+    return ipfs.fetchData(cid, limits);
   }
 
   const provider = getProviderFromCID(cid);
-  return provider.fetchData(cid);
+  return provider.fetchData(cid, limits);
 }
 
 /**
@@ -207,6 +234,11 @@ async function queryTransactionByTags(tags) {
     return null;
   }
 
+  // With STORAGE_PROVIDER=autonomys-only Autonomys is asked alone: Irys is not started, and the
+  // deployment never wrote a file there. A failed query is then no match, as it is today when
+  // every provider fails.
+  const autonomysOnly = storageMode() === "autonomys-only";
+
   // Try Primary Provider (Autonomys) first
   try {
     const autoCid = await autonomys.queryTransactionByTags(tags);
@@ -214,8 +246,11 @@ async function queryTransactionByTags(tags) {
       return autoCid;
     }
   } catch (error) {
-    console.warn("Error querying Autonomys tags (continuing to fallback):", describeError(error));
+    const next = autonomysOnly ? "no match" : "continuing to fallback";
+    console.warn(`Error querying Autonomys tags (${next}):`, describeError(error));
   }
+
+  if (autonomysOnly) return null;
 
   // Fallback to Legacy Provider (Arweave)
   // This ensures old conversations can still be resumed
