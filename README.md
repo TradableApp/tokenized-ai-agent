@@ -46,7 +46,7 @@ Oracle Node (Oasis ROFL / TEE) ────────────────�
 - **Oasis CLI** (For deploying to the ROFL network)
 - **Wallets:**
   - EVM private key for deploying and owning the contracts (Base Sepolia/Mainnet)
-  - Storage credentials, as the oracle's start-up check requires them: with `STORAGE_PROVIDER` unset (the default), both `AUTONOMYS_API_KEY` and `IRYS_PAYMENT_PRIVATE_KEY` (uploads go to Autonomys; the Irys key keeps older Arweave ids readable); with `STORAGE_PROVIDER=irys`, `IRYS_PAYMENT_PRIVATE_KEY` alone; with `STORAGE_PROVIDER=autonomys-only`, `AUTONOMYS_API_KEY` alone (Irys is never started, and Arweave ids are not read, so this is for a deployment that has never written to Arweave). Any other value is refused at start-up. Neither key is asked for with `USE_MOCK_STORAGE=true` or `LOCAL_IPFS_API_URL` set (`oracle/src/startupConfig.js`)
+  - Storage credentials, as the oracle's start-up check requires them: with `STORAGE_PROVIDER` unset (the default), both `AUTONOMYS_API_KEY` and `IRYS_PAYMENT_PRIVATE_KEY` (uploads go to Autonomys; the Irys key keeps older Arweave ids readable); with `STORAGE_PROVIDER=irys`, `IRYS_PAYMENT_PRIVATE_KEY` alone; with `STORAGE_PROVIDER=autonomys-only`, `AUTONOMYS_API_KEY` alone (Irys is never started, and Arweave ids are not read, so this is for a deployment that has never written to Arweave). Any other value is refused at start-up. Neither key is asked for with `USE_MOCK_STORAGE=true` or `LOCAL_IPFS_API_URL` set, which only a local network accepts: on a deployed network (`base`, `baseSepolia`, `sapphire`, `sapphire-testnet`) either of them, or `MOCK_AI=true`, stops the start (`oracle/src/startupConfig.js`)
 
 ### 1. Installation
 
