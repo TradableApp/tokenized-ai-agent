@@ -12,6 +12,11 @@
   admin `oasis_testnet`). The oracle **inside** it listens to **Base Sepolia**
   (chainId 84532) contract events — EVM family → ECIES encryption (not Sapphire's
   protocol-level TEE encryption).
+  For the fresh SENSE pair the oracle runs on the `base-mainnet` app instead (a Sapphire mainnet
+  machine, the `*:sepolia-on-mainnet` scripts; see "A fresh pair on the `base-mainnet` app, in
+  order"). Do not boot the `base-testnet` app on that pair: the first app that boots on a pair
+  publishes its key on the agent, and another app gets another signer and another key. §3
+  Phase A is the procedure for a pair served by the `base-testnet` app.
 - **Contracts:** a fresh agent and escrow pair on Base Sepolia, deployed from the current
   contracts in the order of [§1.2](#12-fresh-pair-in-order). Its addresses and the fee token's
   are filled on deploy day.
@@ -255,9 +260,14 @@ transfer or whose balances rebase is not supported.
    token's owner, the owner lists it too with `setTransferExempt(<funding account>, true)`. The
    runner's wiring probe refuses a run while it is not listed.
 5. **Start the oracle on the new pair before the dApp moves to it.** Point the oracle's settings
-   at the new addresses and deploy it (§3). With no stored cursor for a pair the oracle looks back
-   only a few minutes before its first block, so a prompt sent to the new pair long before the
-   oracle starts is not seen. If an old pair is still answered, close and drain it first (see
+   at the new addresses and deploy it (§3). With no stored cursor for a pair (always the case for
+   a new agent: cursors are kept per chain and contract) the oracle looks back the escrow's
+   one-hour refund window from the head at start-up, so a prompt sent to the new pair more than
+   an hour before the oracle starts is not answered; its user can refund it. Have the oracle up
+   and its first catch-up finished (the log line `Oracle is running and listening for new events
+   from block …`) before the dApp build that names the new pair is deployed (step 9): with no
+   stored cursor it scans that one-hour window first, about 18,000 blocks on Base Sepolia, about
+   1,800 log queries at `EVENT_BATCH_SIZE=10`. If an old pair is still answered, close and drain it first (see
    "Moving prompts to a new agent and escrow" under Lessons learned).
 6. **Move the oracle role off the deploy wallet**, in the order of §1.1, with the script. On a live
    network it reads the agent, escrow and token from `ENV_FILE` alone (all three are required) and
@@ -318,6 +328,13 @@ transfer or whose balances rebase is not supported.
      itself are indexed; the mainnet deploy refuses the file's placeholders. Deploy it and wait
      until it has synced to the chain's head before the next step: a dApp build that points at a
      subgraph still behind shows users an empty or partial history.
+     Deploy the new version to Studio and let it sync, but publish it to the network (which
+     repoints the gateway URL the hosted build reads) only right before the new dApp build is
+     deployed, in the same sitting; or build the new dApp against the new version's own versioned
+     Studio URL first. A hosted build for the old pair that reads the new pair's index stores the
+     new pair's conversations under the old agent. A new version deployed to Studio moves the
+     Studio `latest` query URL at once, so a hosted build reads a versioned Studio URL or the
+     gateway URL, never `latest`.
    - **Then the dApp build**, published only once that subgraph is synced. Its settings for the
      pair: `VITE_AGENT_CONTRACT_ADDRESS`, `VITE_ESCROW_CONTRACT_ADDRESS` and
      `VITE_TOKEN_CONTRACT_ADDRESS`; `VITE_ORACLE_PUBLIC_KEY`, the `encryptionKey=` on the oracle's
@@ -339,12 +356,23 @@ transfer or whose balances rebase is not supported.
      and keeps prompts, branches, renames and deletes closed until it equals
      `VITE_ORACLE_PUBLIC_KEY`. And the Firebase functions and rules the build calls (answer
      ratings, the prompts switch) are deployed to the build's project: a build published before
-     them cannot save or read a rating.
+     them cannot save or read a rating. They come from the `Tradable` repository, not from the
+     dApp's `firebase.json`, which deploys hosting only: the `submitAiFeedback` callable
+     (`firebase deploy --only functions:default:submitAiFeedback`) and `firestore.rules`
+     (`firebase deploy --only firestore:rules`). The testnet build's project (`--project local`)
+     is deployed from the `dev` branch, the mainnet build's (`--project prod`) from `main`. Read
+     the deployed rules back before publishing a build.
+   - **The testnet faucet** (test networks only): `requestTestTokens` in the `Tradable`
+     repository's functions, deployed to the sandbox project only, sends the token its functions
+     environment names in `ABLE_TOKEN_ADDRESS`. Set that to the new token, fund the faucet wallet
+     with it, have the token's owner list that wallet (`setTransferExempt(<faucet wallet>, true)`),
+     then deploy the function (`firebase deploy --only functions:default:requestTestTokens
+     --project local`).
      The order is always contracts, then the subgraph, then the dApp. A dApp build from this
      version on names a maximum fee in every paying call, which an escrow deployed before that
      change does not accept, so it is never published against an older pair.
-   - **Then the smoke test's `SMOKE_*`** (its oracle key included) **and the e2e testnet
-     settings.**
+   - **Then the e2e testnet settings** (the smoke test's `SMOKE_*`, its oracle key included, were
+     set for the new pair in step 6).
    9a. **Distribute the fee token** (SenseToken): the token's owner, or the treasury once it is
    listed, sends it to the wallets that will pay, one at a time or in one batch from the Safe. A
    wallet can pay only a listed address or the owner (the escrow, the treasury); it cannot send
@@ -382,6 +410,10 @@ runner's funding account (step 4).
 ---
 
 ## 3. Phase A — Deploy the oracle to Base-testnet ROFL
+
+This phase is for a pair served by the `base-testnet` app. A pair served by the `base-mainnet`
+app (the fresh SENSE pair, §0) follows "A fresh pair on the `base-mainnet` app, in order"
+instead, and is never booted here first.
 
 Division of labour: **me** (no wallet) = trust-root refresh, image build, `rofl:set`,
 `rofl:build`, commit `rofl.yaml`, and — through `scripts/oasis-unlock.exp` (next section) —
@@ -887,8 +919,14 @@ agent and escrow" under Lessons learned).
    the compose names no old address. Never edit `compose.base-testnet.yaml` for this: `rofl:set`
    regenerates its `environment:` block from the env files.
 2. **Rotate the oracle's credentials** (a step of every fresh oracle deploy, on either network):
-   - the database password: change it on the database user, then add it as the new latest
-     version of the Secret Manager secret `rofl:set` reads for `POSTGRES_PASSWORD`;
+   - the database password: it is Terraform's (`random_password.sense_ai_app` in the
+     Infrastructure repository's `environments/<env>/cloud_sql.tf`), and the database user
+     `senseai` and the secret `SENSE_AI_APP_SQL_PASSWORD` are shared by the oracle and
+     `sense-ai-core`. Rotate it in Terraform (`terraform apply -replace=random_password.sense_ai_app`
+     in that environment), which changes the user and adds the secret version together; then, in
+     the same window, run `rofl:set` and `rofl update` and restart every consumer: this oracle
+     deployment and each `sense-ai-core` deployment that reads the instance. Never change the
+     user's password by hand: the next `terraform apply` sets it back;
    - the model key, `GOOGLE_GENERATIVE_AI_API_KEY`: a new key from the provider, written above
      the delimiter in the env file, and the old key revoked once the oracle runs on the new one.
 
@@ -919,7 +957,9 @@ agent and escrow" under Lessons learned).
 10. **Boot and hand-over.** Read the `[OracleKeys]` start-up line for `signer=` and
     `encryptionKey=`, fund the signer with Base Sepolia ETH, then §1.2 step 6: grant the role,
     see the key published on the agent, send the first prompt (message id 0) and retire the
-    deploy wallet. Commit the `rofl.yaml` write-back on a manifest branch.
+    deploy wallet. Commit the `rofl.yaml` write-back on a manifest branch. Then go on with §1.2
+    steps 7 to 10: the subgraph synced, then the functions and rules and the dApp build (step 9),
+    the token distributed (9a), and ownership to the Safe last (10).
 
 
 `compose.base-mainnet.yaml` names its image by tag alone (no mainnet image has been pushed;
@@ -931,9 +971,11 @@ non-address string as an ENS name and defers resolution, so a bundle built from
 placeholders would boot healthy, accept prompts, and fail every answer while the wallet
 paid gas.
 
-To unblock it when Base mainnet contracts exist: fill the real values into
-`oracle/.env.oracle.base-mainnet` (NOT `compose.base-mainnet.yaml` — that file is
-regenerated), then `bun run rofl:set:base-mainnet`. The preflight failure message names
+To unblock it when Base mainnet contracts exist: fill the real addresses into
+`oracle/.env.oracle.base-mainnet` and remove `PUBLIC_KEY` from it (NOT
+`compose.base-mainnet.yaml` — that file is regenerated), run `bun run release:base-mainnet`
+(builds, pushes and pins the image), then `bun run rofl:set:base-mainnet`, then
+`bun run rofl:build:base-mainnet`. The preflight failure message names
 both the file and the command.
 
 ## Lessons learned — Base Sepolia full-stack verification
@@ -1029,8 +1071,8 @@ and waits for its one-hour refund.
 
 - [ ] **The wallet provider's client id is restricted to the app's domains.** In the thirdweb dashboard, the client id the mainnet build uses lists only the mainnet site (and no wildcard). An in-app wallet signs the session message with no prompt, so this restriction is what keeps that signature, which is the key to the user's history, to the app's own pages. Check it again whenever a domain is added.
 - [ ] **Storage mode is chosen on purpose.** `STORAGE_PROVIDER=autonomys-only` in the mainnet env file (below the delimiter) for a deployment that writes and reads Autonomys alone; left unset, the oracle also uses Irys and needs a funded `IRYS_PAYMENT_PRIVATE_KEY`. The start-up line says which mode is in force.
-- [ ] **Order of the first deploy:** contracts, the oracle (its key published on the agent), the subgraph synced to the head, the Firebase functions and rules, then the dApp build (§1.2 step 9).
-- [ ] **Credentials rotated before the launch**, each new value put in only through its env file or secret store and the sync script, never on a command line: the four X API values of the social agent (`sense-ai-core`: `TWITTER_API_KEY`, `TWITTER_API_SECRET_KEY`, `TWITTER_ACCESS_TOKEN`, `TWITTER_ACCESS_TOKEN_SECRET`) and the operator's ClickUp token (`CLICKUP_API_TOKEN`). The mainnet oracle's database password and model key are rotated the same way (change the credential, update its secret or env file, run the sync script), as in step 2 of "A fresh pair on the `base-mainnet` app".
+- [ ] **Order of the first deploy:** contracts, the oracle (its key published on the agent), the subgraph synced to the head, the Firebase functions and rules (from the `Tradable` repository's `main` branch, `--project prod`; read the deployed rules back before publishing a build), then the dApp build (§1.2 step 9).
+- [ ] **Credentials rotated before the launch**, each new value put in only through its env file or secret store and the sync script, never on a command line: the four X API values of the social agent (`sense-ai-core`: `TWITTER_API_KEY`, `TWITTER_API_SECRET_KEY`, `TWITTER_ACCESS_TOKEN`, `TWITTER_ACCESS_TOKEN_SECRET`) and the operator's ClickUp token (`CLICKUP_API_TOKEN`). The mainnet oracle's model key is rotated the same way (a new key in its env file, then the sync script). Its database password is Terraform's and shared with `sense-ai-core`: rotate it with `terraform apply -replace=random_password.sense_ai_app` in the production environment, never by hand on the user, then in the same window run `rofl:set` and `rofl update` and restart the oracle and every `sense-ai-core` deployment that reads the instance, as in step 2 of "A fresh pair on the `base-mainnet` app".
 - [ ] **Refresh the Sapphire-mainnet trust root** (mainnet counterpart of A.1; read-only, no passphrase):
   `oasis rofl trust-root --network mainnet --paratime sapphire` → set `height` + `hash` under
   `deployments.base-mainnet.trust_root` in `rofl.yaml`. Re-verify it after `rofl:build:base-mainnet`

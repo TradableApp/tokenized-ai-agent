@@ -87,14 +87,14 @@ Oracle tests use `.env.oracle.example` by default: `DOTENV_CONFIG_PATH=./.env.or
 | `bun run image:pin:testnet` | Write the pushed image's digest into `compose.testnet.yaml` |
 | `bun run rofl:set:testnet` | Set ROFL app config (testnet) |
 | `bun run rofl:build:testnet` | Build ROFL bundle (testnet) |
-| `bun run rofl:update:testnet` | Update ROFL bundle on chain (testnet) |
-| `bun run rofl:deploy:testnet` | Full ROFL deploy workflow (testnet) |
+| `bun run rofl:update:testnet` | Runs `rofl:set:testnet`, then `rofl update` (re-encrypts every secret) (testnet) |
+| `bun run rofl:deploy:testnet` | `rofl deploy` only (rents or reuses the machine); run `rofl:set`, `rofl:build` and the update first (testnet) |
 | `bun run rofl:create:mainnet` | Create ROFL app on Sapphire mainnet |
 | `bun run release:mainnet` | Release ROFL image and pin it by digest in `compose.mainnet.yaml` (mainnet) |
 | `bun run rofl:set:mainnet` | Set ROFL app config (mainnet) |
 | `bun run rofl:build:mainnet` | Build ROFL bundle (mainnet) |
-| `bun run rofl:update:mainnet` | Update ROFL bundle on chain (mainnet) |
-| `bun run rofl:deploy:mainnet` | Full ROFL deploy workflow (mainnet) |
+| `bun run rofl:update:mainnet` | Runs `rofl:set:mainnet`, then `rofl update` (re-encrypts every secret) (mainnet) |
+| `bun run rofl:deploy:mainnet` | `rofl deploy` only (rents or reuses the machine); run `rofl:set`, `rofl:build` and the update first (mainnet) |
 
 ### ROFL — Base (run from root)
 | Command | Purpose |
@@ -102,10 +102,10 @@ Oracle tests use `.env.oracle.example` by default: `DOTENV_CONFIG_PATH=./.env.or
 | `bun run rofl:create:base-testnet` | Create the ROFL app (on Sapphire testnet) for the oracle that serves Base Sepolia |
 | `bun run image:push:base-testnet` | Push the oracle image, then run `image:pin:base-testnet` |
 | `bun run image:pin:base-testnet` | Write the pushed image's digest into `compose.base-testnet.yaml` |
-| `bun run rofl:deploy:base-testnet` | Full ROFL deploy workflow (Base testnet) |
+| `bun run rofl:deploy:base-testnet` | `rofl deploy` only (rents or reuses the machine); run `rofl:set`, `rofl:build` and the update first (Base testnet) |
 | `bun run rofl:create:base-mainnet` | Create the ROFL app (on Sapphire mainnet) for the oracle that serves Base mainnet |
 | `bun run release:base-mainnet` | Build and push a versioned oracle image, set the version in `rofl.yaml` and pin the image by digest in `compose.base-mainnet.yaml` (Base mainnet) |
-| `bun run rofl:deploy:base-mainnet` | Full ROFL deploy workflow (Base mainnet) |
+| `bun run rofl:deploy:base-mainnet` | `rofl deploy` only (rents or reuses the machine); run `rofl:set`, `rofl:build` and the update first (Base mainnet) |
 | `bun run rofl:init:cloud-sql:sepolia-on-mainnet` | Verification run: Cloud SQL cert for the `base-mainnet` app on the testnet instance |
 | `bun run rofl:set:sepolia-on-mainnet` | Verification run: push `base-testnet` config/secrets to the `base-mainnet` app |
 | `bun run rofl:build:sepolia-on-mainnet` | Verification run: bundle the `base-testnet` compose for the `base-mainnet` app |
