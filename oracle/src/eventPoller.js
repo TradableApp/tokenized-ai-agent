@@ -14,9 +14,8 @@ const { retryAfterMs } = require("./pollBackoff");
  * delay an event but cannot skip it. A repeat costs at most a read for the handlers that check
  * first: a prompt or regeneration whose answer is finalized on the agent (`isJobFinalized`), and
  * a metadata update or branch at or before the position recorded as applied for its
- * conversation, are skipped before anything is read from storage or uploaded. A branch submitted
- * before branches were recorded has no record and is submitted again; so is a metadata update or
- * branch whose record could not be written, once the process has restarted.
+ * conversation, are skipped before anything is read from storage or uploaded. The record is what
+ * makes a repeat a skip: a metadata update or branch with no record is handled as new.
  *
  * `tick()` resolves with the milliseconds to wait before the next pass and never rejects:
  *   - the base interval when the pass reached the head;

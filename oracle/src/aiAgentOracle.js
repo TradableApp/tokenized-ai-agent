@@ -3165,8 +3165,8 @@ async function isSupersededMetadataUpdate(conversationKey, position) {
 }
 
 /**
- * Was this branch submitted already? A branch holds no escrow and the agent accepts a second
- * submitBranch, so a range scanned again or a retry would upload and submit it again. Once
+ * Was this branch submitted already? Nothing on the chain marks a branch as done, so the oracle
+ * keeps its own record, and a range scanned again or a retry does not do the branch again. Once
  * submitted, its request's position is recorded under the new conversation in the record of
  * applied metadata updates (the branch wrote that conversation's first metadata). A record at or
  * after the request's position means it was: its own, or a rename of the new conversation, which
