@@ -421,12 +421,14 @@ Exit codes: the child's status, `1` timeout (15 min), `2` no Keychain item for t
 `3` passphrase rejected. The Keychain may show an "Always Allow" dialog on first use per
 binary — expected. Claude Code drives these steps itself with the wrapper; the `(you; passphrase)`
 notes that used to sit on A.8/A.9 predate it. Read-only commands (`rofl trust-root`, `rofl show`,
-`rofl build`) need no passphrase and run bare.
+`rofl machine show`, `rofl build`) need no passphrase and run bare; the e2e harness runs
+`oasis rofl machine show` bare in its checks.
 
-- [ ] **A.1 Refresh the Sapphire-testnet trust root (REQUIRED — ~5.2M blocks / ~1 yr stale).**
+- [ ] **A.1 Refresh the Sapphire-testnet trust root (REQUIRED before every build).**
   `oasis rofl trust-root --network testnet --paratime sapphire` → set `height` + `hash`
-  under `deployments.base-testnet.trust_root` in `rofl.yaml`. (Committed is `27756069`;
-  Sapphire-testnet head is ~`32.97M`.) — *me*
+  under `deployments.base-testnet.trust_root` in `rofl.yaml`. The committed height is the one in
+  `rofl.yaml` under that key; compare it with what the command prints, and refresh it before a
+  build whenever it is behind. — *me*
 - [ ] **A.2 Cloud SQL wiring — ONE-TIME (you; gcloud auth):** `bun run rofl:init:cloud-sql:base-testnet`.
   Mints cert `rofl-oracle-base-testnet` on the Cloud SQL instance (name and address are in the operator's private notes), pushes the 4 Postgres
   secrets to the `base-testnet` deployment, stamps `POSTGRES_HOST` (it sits above the delimiter: the database address is a secret). Idempotent.
@@ -495,7 +497,7 @@ ciphertext only.
 - **Read the stream URL.** What the Oasis proxy documentation says (docs.oasis.io, ROFL
   features, proxy; read 2026-11-21):
   - a port published in compose is reachable through the ROFL proxy with **no annotation**;
-    `oasis rofl machine show --deployment base-testnet` (passphrase, as above) prints a `Proxy`
+    `oasis rofl machine show --deployment base-testnet` (no passphrase) prints a `Proxy`
     section with a domain and one URL per port, `https://p<port>.<machine domain>`, so this one is
     `https://p8787.<machine domain>`;
   - the proxy's modes, set per port by an annotation, are `terminate-tls` (the default: TLS ends
@@ -865,6 +867,59 @@ target the `base-mainnet` app. Rules that fell out of doing it:
   agent address in their key ids (`oracle/src/oracleKeys.js`), so the mainnet pair gets its own
   signer and encryption key.
 
+**The keys belong to the app and the agent together.** The key service gives the same key for
+the same app and key id (`oracle/src/oracleKeys.js`), and the key id names the chain and the
+agent. So the ROFL app that first boots the oracle for a pair is that pair's app from then on.
+Serving the pair from another app gives another signer and another encryption key: the new
+signer needs the oracle role (§1.2 step 6), it publishes its own key on the agent, and the dApp
+needs a build with the new `VITE_ORACLE_PUBLIC_KEY`.
+
+#### A fresh pair on the `base-mainnet` app, in order
+
+All from the repo root. The pair itself is deployed and listed first (§1.2 steps 0 to 4). If
+the app still serves an old pair, close and drain that pair first (see "Moving prompts to a new
+agent and escrow" under Lessons learned).
+
+1. **Settings.** In `oracle/.env.oracle.base-testnet`, below the delimiter, set
+   `AI_AGENT_CONTRACT_ADDRESS` to the new agent: it is the only pair address the oracle reads.
+   Set `AI_AGENT_ESCROW_CONTRACT_ADDRESS` and `TOKEN_CONTRACT_ADDRESS` to the new pair too, so
+   the compose names no old address. Never edit `compose.base-testnet.yaml` for this: `rofl:set`
+   regenerates its `environment:` block from the env files.
+2. **Rotate the testnet credentials** (a step of every fresh oracle deploy):
+   - the database password: change it on the database user, then add it as the new latest
+     version of the Secret Manager secret `rofl:set` reads for `POSTGRES_PASSWORD`;
+   - the model key, `GOOGLE_GENERATIVE_AI_API_KEY`: a new key from the provider, written above
+     the delimiter in the env file, and the old key revoked once the oracle runs on the new one.
+
+   New values go in only through the env file, Secret Manager and `rofl:set`, never on a command
+   line.
+3. **Trust root.** `oasis rofl trust-root --network mainnet --paratime sapphire` and set `height`
+   and `hash` under `deployments.base-mainnet.trust_root` in `rofl.yaml` (the app runs on Sapphire
+   mainnet, so A.1's testnet root is not this one).
+4. **Image.** `bun run image:build:base-testnet`, then `! bun run image:push:base-testnet`, which
+   pins the digest in `compose.base-testnet.yaml` (A.3 to A.4b).
+5. **`bun run rofl:set:sepolia-on-mainnet`. Not optional.** It pushes the secrets to the
+   `base-mainnet` deployment, removes the ones the env files no longer list, and regenerates the
+   compose. The oracle refuses to start on this network while a `PRIVATE_KEY` secret is set
+   (`oracle/src/startupConfig.js`), so after it check that `rofl.yaml` lists no `PRIVATE_KEY`
+   secret under `base-mainnet` and that `compose.base-testnet.yaml` injects none; if either
+   does, take `PRIVATE_KEY` out of the env files and run it again.
+6. **Bundle.** `bun run rofl:build:sepolia-on-mainnet`. Re-check the trust root of step 3.
+7. **Update.** `bun run oasis:unlock rofl update --deployment base-mainnet --account oasis_mainnet
+   --gas-limit 200000` (or `bun run rofl:update:sepolia-on-mainnet`, which runs step 5 again
+   first).
+8. **Machine.** If the last machine's lease has lapsed, drop the `machines:` block under
+   `base-mainnet` in `rofl.yaml` first. Then `bun run rofl:deploy:base-mainnet` (medium offer,
+   `--term hour`). Read `oasis rofl machine show --deployment base-mainnet` for `net.oasis.error`
+   and the paid-until time.
+9. **Top up** before the lease lapses: `oasis rofl machine top-up` through the wrapper, with
+   `--deployment base-mainnet --account oasis_mainnet` (never `-y`; the CLI's `--help` gives its
+   term options).
+10. **Boot and hand-over.** Read the `[OracleKeys]` start-up line for `signer=` and
+    `encryptionKey=`, fund the signer with Base Sepolia ETH, then §1.2 step 6: grant the role,
+    see the key published on the agent, send the first prompt (message id 0) and retire the
+    deploy wallet. Commit the `rofl.yaml` write-back on a manifest branch.
+
 
 `compose.base-mainnet.yaml` names its image by tag alone (no mainnet image has been pushed;
 `bun run release:base-mainnet` builds, pushes and pins a version), and it still carries placeholder contract addresses (the mainnet pair's
@@ -974,6 +1029,7 @@ and waits for its one-hour refund.
 - [ ] **The wallet provider's client id is restricted to the app's domains.** In the thirdweb dashboard, the client id the mainnet build uses lists only the mainnet site (and no wildcard). An in-app wallet signs the session message with no prompt, so this restriction is what keeps that signature, which is the key to the user's history, to the app's own pages. Check it again whenever a domain is added.
 - [ ] **Storage mode is chosen on purpose.** `STORAGE_PROVIDER=autonomys-only` in the mainnet env file (below the delimiter) for a deployment that writes and reads Autonomys alone; left unset, the oracle also uses Irys and needs a funded `IRYS_PAYMENT_PRIVATE_KEY`. The start-up line says which mode is in force.
 - [ ] **Order of the first deploy:** contracts, the oracle (its key published on the agent), the subgraph synced to the head, the Firebase functions and rules, then the dApp build (§1.2 step 9).
+- [ ] **Credentials rotated before the launch**, each new value put in only through its env file or secret store and the sync script, never on a command line: the four X API values of the social agent (`sense-ai-core`: `TWITTER_API_KEY`, `TWITTER_API_SECRET_KEY`, `TWITTER_ACCESS_TOKEN`, `TWITTER_ACCESS_TOKEN_SECRET`) and the operator's ClickUp token (`CLICKUP_API_TOKEN`). The mainnet oracle's database password and model key are set the same way as in step 2 of "A fresh pair on the `base-mainnet` app".
 - [ ] **Refresh the Sapphire-mainnet trust root** (mainnet counterpart of A.1; read-only, no passphrase):
   `oasis rofl trust-root --network mainnet --paratime sapphire` → set `height` + `hash` under
   `deployments.base-mainnet.trust_root` in `rofl.yaml`. Re-verify it after `rofl:build:base-mainnet`
