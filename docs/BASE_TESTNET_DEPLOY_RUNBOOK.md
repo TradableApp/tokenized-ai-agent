@@ -753,10 +753,8 @@ The metrics file gains a `settle` block (`settleMs`, `durationMs`, `fromBlock`, 
   alert), the oracle scans the escrow's one-hour refund window: `[head − N, head]`, where N is the
   hour in blocks at the block time measured from the chain at start-up (18,000 on Base Sepolia's
   200 ms blocks, and 18,000 too whenever the block time cannot be measured).
-- **Stored cursor older than the window.** It is moved up to the window's first block and stored;
-  the start-up log warns once with the number of blocks skipped. Prompts in those blocks are past
-  the refund timeout and can be refunded; a branch or metadata update there is not answered.
-  A stored cursor inside the window resumes at the stored block + 1.
+- **Stored cursor.** The oracle resumes at the stored block + 1, however old it is: a branch or a
+  metadata update holds no escrow and has no refund, so no block after the cursor is skipped.
 - **Catch-up pace.** Batches of `EVENT_BATCH_SIZE` blocks follow one another with no pause; only a
   rate-limit answer (HTTP 429 or a JSON-RPC rate-limit error) makes the scan wait, and it then
   asks for the same range again.
