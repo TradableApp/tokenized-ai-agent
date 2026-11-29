@@ -886,7 +886,7 @@ agent and escrow" under Lessons learned).
    Set `AI_AGENT_ESCROW_CONTRACT_ADDRESS` and `TOKEN_CONTRACT_ADDRESS` to the new pair too, so
    the compose names no old address. Never edit `compose.base-testnet.yaml` for this: `rofl:set`
    regenerates its `environment:` block from the env files.
-2. **Rotate the testnet credentials** (a step of every fresh oracle deploy):
+2. **Rotate the oracle's credentials** (a step of every fresh oracle deploy, on either network):
    - the database password: change it on the database user, then add it as the new latest
      version of the Secret Manager secret `rofl:set` reads for `POSTGRES_PASSWORD`;
    - the model key, `GOOGLE_GENERATIVE_AI_API_KEY`: a new key from the provider, written above
@@ -902,7 +902,7 @@ agent and escrow" under Lessons learned).
 5. **`bun run rofl:set:sepolia-on-mainnet`. Not optional.** It pushes the secrets to the
    `base-mainnet` deployment, removes the ones the env files no longer list, and regenerates the
    compose. The oracle refuses to start on this network while a `PRIVATE_KEY` secret is set
-   (`oracle/src/startupConfig.js`), so after it check that `rofl.yaml` lists no `PRIVATE_KEY`
+   (`oracle/src/startupConfig.js`), so after it, check that `rofl.yaml` lists no `PRIVATE_KEY`
    secret under `base-mainnet` and that `compose.base-testnet.yaml` injects none; if either
    does, take `PRIVATE_KEY` out of the env files and run it again.
 6. **Bundle.** `bun run rofl:build:sepolia-on-mainnet`. Re-check the trust root of step 3.
@@ -1030,7 +1030,7 @@ and waits for its one-hour refund.
 - [ ] **The wallet provider's client id is restricted to the app's domains.** In the thirdweb dashboard, the client id the mainnet build uses lists only the mainnet site (and no wildcard). An in-app wallet signs the session message with no prompt, so this restriction is what keeps that signature, which is the key to the user's history, to the app's own pages. Check it again whenever a domain is added.
 - [ ] **Storage mode is chosen on purpose.** `STORAGE_PROVIDER=autonomys-only` in the mainnet env file (below the delimiter) for a deployment that writes and reads Autonomys alone; left unset, the oracle also uses Irys and needs a funded `IRYS_PAYMENT_PRIVATE_KEY`. The start-up line says which mode is in force.
 - [ ] **Order of the first deploy:** contracts, the oracle (its key published on the agent), the subgraph synced to the head, the Firebase functions and rules, then the dApp build (§1.2 step 9).
-- [ ] **Credentials rotated before the launch**, each new value put in only through its env file or secret store and the sync script, never on a command line: the four X API values of the social agent (`sense-ai-core`: `TWITTER_API_KEY`, `TWITTER_API_SECRET_KEY`, `TWITTER_ACCESS_TOKEN`, `TWITTER_ACCESS_TOKEN_SECRET`) and the operator's ClickUp token (`CLICKUP_API_TOKEN`). The mainnet oracle's database password and model key are set the same way as in step 2 of "A fresh pair on the `base-mainnet` app".
+- [ ] **Credentials rotated before the launch**, each new value put in only through its env file or secret store and the sync script, never on a command line: the four X API values of the social agent (`sense-ai-core`: `TWITTER_API_KEY`, `TWITTER_API_SECRET_KEY`, `TWITTER_ACCESS_TOKEN`, `TWITTER_ACCESS_TOKEN_SECRET`) and the operator's ClickUp token (`CLICKUP_API_TOKEN`). The mainnet oracle's database password and model key are rotated the same way (change the credential, update its secret or env file, run the sync script), as in step 2 of "A fresh pair on the `base-mainnet` app".
 - [ ] **Refresh the Sapphire-mainnet trust root** (mainnet counterpart of A.1; read-only, no passphrase):
   `oasis rofl trust-root --network mainnet --paratime sapphire` → set `height` + `hash` under
   `deployments.base-mainnet.trust_root` in `rofl.yaml`. Re-verify it after `rofl:build:base-mainnet`
