@@ -36,6 +36,18 @@ const {
 
 const senseaiPluginModule = require("./elizaos/plugins/plugin-senseai/dist/index.js");
 const { startAgentWithCleanSettings } = require("./elizaos/agentSettings");
+const {
+  conversationScopeKey,
+  clearConversationRoom,
+  withRoomLock,
+  takeRoomTurn,
+  takeMetadataTurn,
+} = require("./elizaos/conversationRoom");
+const {
+  createAgentMemoryGate,
+  runStillGoing,
+  settledWithin,
+} = require("./elizaos/agentMemory");
 const senseaiPlugin = senseaiPluginModule.default;
 const senseAiCharacter = require("./elizaos/character.js");
 const { initializeOracle } = require("./contractUtility");
@@ -46,6 +58,13 @@ const {
   fetchData,
   queryTransactionByTags,
 } = require("./storage/storage");
+const { keyFileLookupTags, keyFileUploadTags } = require("./storage/keyFile");
+const {
+  ANSWER_ALLOWANCE_BYTES,
+  MAX_STORED_FILE_BYTES,
+  STORED_FILE_TIMEOUT_MS,
+} = require("./storage/storedFileFetch");
+const { printableContentId } = require("./storage/contentId");
 const {
   createConversationFile,
   createConversationMetadataFile,
@@ -54,16 +73,27 @@ const {
 } = require("./formatters");
 const {
   BadInputError,
+  RetryableError,
   isBadInputError,
   isRetryableError,
   NoModelAnswerError,
   isTransientProviderError,
+  StoredFileTooLargeError,
 } = require("./errors");
 const { submitTx } = require("./roflUtility");
 const { sendAlert } = require("./alerting");
+const { createAlertThrottle, monotonicNow } = require("./alertThrottle");
+const {
+  payloadText,
+  unreadableKind,
+  unreadablePrompt,
+  unwrapSessionKey,
+} = require("./userCiphertext");
+const { UNREADABLE, createPromptReadTally } = require("./promptReadTally");
 const { initInboundPrompt, stripInboundPrompt, stripStoredAnswer } = require("./inboundPrompt");
 const {
   validatePayload,
+  MAX_PROMPT_LENGTH,
   MAX_TITLE_LENGTH,
   BRANCH_TITLE_PREFIX,
 } = require("./payloadValidator");
@@ -88,7 +118,7 @@ if (typeof senseaiPluginModule.setErrorDescriber !== "function") {
   );
 }
 senseaiPluginModule.setErrorDescriber(describeError);
-const { createFileStateStore } = require("./oracleState/store");
+const { createFileStateStore, isLaterPosition } = require("./oracleState/store");
 const { createStateStore, resolveResumeCursor } = require("./oracleState/runtime");
 const { createOutageTracker } = require("./oracleState/outageTracker");
 const { createRoleGate } = require("./oracleRoleGate");
@@ -97,6 +127,7 @@ const { createKeyPublisher } = require("./encryptionKeyPublisher");
 const NAMESPACE_UUID = "f7e8a6a0-8d5d-4f7d-8f8a-8c7d6e5f4a3b";
 const STATE_FILE_PATH = path.resolve(__dirname, "../oracle-state.json");
 const FAILED_JOBS_FILE_PATH = path.resolve(__dirname, "../failed-jobs.json");
+const METADATA_UPDATES_FILE_PATH = path.resolve(__dirname, "../metadata-updates.json");
 
 /**
  * Where the cursor and the failed-job queue are kept (see oracleState/store.js).
@@ -109,6 +140,7 @@ const FAILED_JOBS_FILE_PATH = path.resolve(__dirname, "../failed-jobs.json");
 let stateStore = createFileStateStore({
   statePath: STATE_FILE_PATH,
   jobsPath: FAILED_JOBS_FILE_PATH,
+  metadataPath: METADATA_UPDATES_FILE_PATH,
 });
 
 /**
@@ -318,7 +350,7 @@ const { classifyIntent, queryGeminiDirect } = require("./geminiDirect");
 const { recordAnswerActivity } = require("./answerActivity");
 const { sourcesFromState, stepFromThought } = require("./answerProvenance");
 const { encryptSymmetrically } = require("./stream/frameCrypto");
-const { noopSink, resolveReplicaId } = require("./stream/streamContract");
+const { LIMITS: STREAM_LIMITS, noopSink, resolveReplicaId } = require("./stream/streamContract");
 const {
   createAnswerStream,
   createOfflineStream,
@@ -415,6 +447,12 @@ let isSapphire;
 // The key that opens each prompt's session key. Used through this, never read.
 let decryptor;
 let expectedChainId;
+// The chain the oracle answers on, once known: set by `start` after it has checked it, or read
+// from the provider the first time a conversation's scope is needed (tests, and a caller that has
+// not started the oracle). Never changes while the process runs.
+let deploymentChainId;
+// The read of the chain under way, while there is one.
+let chainIdRead;
 // Publishes the decryptor's public key on the EVM agent; built in `start`, once the chain id is
 // known. Null on Sapphire and before `start`.
 let keyPublisher = null;
@@ -474,6 +512,8 @@ function initForTest(testComponents) {
   isSapphire = testComponents.isSapphire;
   if (testComponents.decryptor) decryptor = testComponents.decryptor;
   expectedChainId = testComponents.expectedChainId;
+  deploymentChainId = testComponents.chainId;
+  if (testComponents.monotonicNow) buildAlertThrottles(testComponents.monotonicNow);
   if (testComponents.stateStore) {
     stateStore = testComponents.stateStore;
     lastProcessedBlockInMemory = null;
@@ -508,12 +548,74 @@ function waitForReceipt(tx) {
 // This implements the "Promise queue with concurrency control" pattern from p-queue docs.
 const queue = new PQueue({ concurrency: 5 });
 
-// We store the raw ENCRYPTED string (IV + Ciphertext).
-// Average size ~1KB - 4KB.
-// 100,000 items * 4KB = ~400MB of RAM.
-// This fits comfortably within the 4GB TEE limit while keeping hot conversations in memory.
+// The events whose handlers ask the model, and so use a conversation's room: the owner and the
+// conversation are their first two arguments.
+const ROOM_EVENTS = new Set(["PromptSubmitted", "RegenerationRequested"]);
+
+// How long a conversation's room is kept taken after a run the framework has timed out, waiting
+// for the framework's own processing of it to end before the room is emptied and the next prompt
+// of the conversation is let in. A bound, so processing that never ends cannot hold the
+// conversation for ever; past it the room is emptied anyway.
+const LATE_RUN_WAIT_MS = 5 * 60 * 1000;
+
+// The agent is used only once nothing an earlier process left is in its database (see
+// elizaos/agentMemory.js). Tried at start, and again before a run until it has succeeded.
+const agentMemoryReady = createAgentMemoryGate({
+  report: (error) => Sentry.captureException(error, { tags: { site: "agent_memory_sweep" } }),
+});
+
+// --- History walk limits ---
+// A prompt names its parent by a content id from the user's payload, and each message file
+// names its own parent, so the whole chain is the user's to choose. These bound the work one
+// prompt can cause, however the chain was built.
+const MIB = 1024 * 1024;
+// Files read for one prompt: the messages the model is given (all of them reach it), and at
+// most 100 whatever AI_CONTEXT_MESSAGES_LIMIT says. 20 in every compose file.
+const HISTORY_FILES = Math.min(Math.max(AI_CONTEXT_MESSAGES_LIMIT, 0), 100);
+const HISTORY_LIMITS = Object.freeze({
+  files: HISTORY_FILES,
+  // One file: the largest file the oracle writes, with room (storage/storedFileFetch.js).
+  fileBytes: MAX_STORED_FILE_BYTES,
+  fileMs: STORED_FILE_TIMEOUT_MS,
+  // All files of one prompt, from storage or the cache: four files of the largest size, and
+  // hundreds of files as written in practice (a few KB each). Once spent, the walk stops and the
+  // model is given the newer messages it has; nothing is refused.
+  walkBytes: 4 * MAX_STORED_FILE_BYTES,
+  // The whole walk: three fetches at their own limit. Past it the walk stops, as at a fetch that
+  // timed out, and the model is given the newer messages it has.
+  walkMs: 3 * STORED_FILE_TIMEOUT_MS,
+  // The text handed to the model, summed over the messages' contents (characters). A history
+  // alternates prompt and answer, so half its messages are prompts at their longest
+  // (MAX_PROMPT_LENGTH, 5,000) and half are answers as long as the live stream carries one
+  // (answerTextBytes, 64 KiB; an answer in practice is a few thousand characters): 705,360 for
+  // 20 messages. No conversation of real prompts and normal answers is cut; past it the walk
+  // stops and keeps the newer messages. The bytes read (walkBytes) are bounded separately.
+  contentChars:
+    Math.ceil(HISTORY_FILES / 2) * MAX_PROMPT_LENGTH +
+    Math.ceil(HISTORY_FILES / 2) * STREAM_LIMITS.answerTextBytes,
+  // A conversation's key file is the hex of one wrapped 32-byte key, a few hundred characters.
+  keyFileBytes: 4 * 1024,
+  // The cache of files that decrypted and validated, counted by characters (a sealed file is
+  // base64, one byte a character). A file as written is a few KB, so this holds tens of thousands.
+  cacheBytes: 128 * MIB,
+});
+
+// Worst case held by fetches in flight: a prompt reads one file at a time (its key file, if any,
+// before its walk), and the queue runs 5 handlers at once (retries share it), so 5 files at
+// HISTORY_LIMITS.fileBytes (8 MiB) are in flight at most. Reading one file holds its chunks and
+// their copy, the text, the decoded ciphertext, the plaintext and the parsed object: under 8 times
+// the file, so under 5 x 8 x 8 MiB = 320 MiB, plus the cache's 128 MiB. Each handler also keeps
+// its history, at most HISTORY_LIMITS.contentChars characters (about 1.4 MB as UTF-16), and its
+// copies in the model request. The smallest machine the oracle runs on has 4 GiB for everything.
+//
+// We store the raw ENCRYPTED string (IV + Ciphertext), and only once it decrypted with the
+// prompt's key and read as a message file: a file that does neither is fetched again next time,
+// never kept. Bounded by bytes as well as by count, since one entry can be up to 8 MiB.
 const rawMessageCache = new LRUCache({
   max: 100000,
+  maxSize: HISTORY_LIMITS.cacheBytes,
+  maxEntrySize: HISTORY_LIMITS.fileBytes,
+  sizeCalculation: (value) => Math.max(1, value.length),
   ttl: 1000 * 60 * 60 * 24, // 24 Hours (Renamed from maxAge)
 });
 
@@ -779,6 +881,10 @@ async function initializeEliza() {
       },
     });
 
+    // Before any event is handled. A failure is printed and reported by the gate, and leaves the
+    // agent unused: queryElizaOS asks again before each run, and fails over until it succeeds.
+    await agentMemoryReady(elizaOS.getAgent(senseAiAgentId)).catch(() => {});
+
     // Watch the framework's tool service: say what it connected to, and alert if the market-data
     // tools are not there. Not waited for, and not a reason to stop. The service can take
     // minutes to start, and only some answers need its tools. `follow` never rejects.
@@ -896,7 +1002,8 @@ async function getSessionKey(payload, roflEncryptedKey, conversationId) {
     }
   } else if (roflEncryptedKey && roflEncryptedKey !== "0x") {
     const cipherBlob = Buffer.from(strip0xPrefix(roflEncryptedKey), "hex");
-    return await requireDecryptor().decrypt(cipherBlob);
+    // The wrap is the sender's; the decryptor is ours, so a missing one stays a fault.
+    return await unwrapSessionKey(requireDecryptor(), cipherBlob);
   }
 
   if (conversationId) {
@@ -904,20 +1011,43 @@ async function getSessionKey(payload, roflEncryptedKey, conversationId) {
       `[Crypto] Key not in payload for convId ${conversationId}, querying storage for fallback...`,
     );
     const { chainId } = await provider.getNetwork();
-    const keyFileCID = await queryTransactionByTags([
-      { name: "Content-Type", value: "application/rofl-key" },
-      { name: "SenseAI-Key-For-Conversation", value: `${chainId}-${conversationId}` },
-    ]);
+    const keyFileCID = await queryTransactionByTags(keyFileLookupTags(chainId, conversationId));
     if (!keyFileCID) {
-      throw new Error(`Could not find Key File for conversation ${conversationId}.`);
+      // The event carried no key and the conversation has none stored: nothing can open the
+      // prompt, and that is the sender's doing. A lookup that fails throws and is handled as such.
+      throw unreadablePrompt(
+        UNREADABLE.noKey,
+        `No session key for conversation ${conversationId}: none sent, none stored.`,
+      );
     }
-    const fetchedHex = await fetchData(keyFileCID);
+    // The lookup can match a file anyone uploaded with these tags, so it gets the key file's
+    // own small limit: over it is bad input and the event is dropped.
+    const fetchedHex = await fetchData(keyFileCID, {
+      maxBytes: HISTORY_LIMITS.keyFileBytes,
+      timeoutMs: HISTORY_LIMITS.fileMs,
+    });
     return await requireDecryptor().decrypt(Buffer.from(fetchedHex, "hex"));
   }
 
   throw new Error(
     "Could not determine session key: Not in payload and no conversationId provided for fallback.",
   );
+}
+
+/**
+ * The payload of an event whose session key has been read: as text, then decrypted (EVM), or as
+ * it is (Sapphire). Once the text is had, the prompt counts as read for the unreadable-prompt
+ * notice, whatever its decryption and schema then say.
+ */
+function openPromptPayload(payload, sessionKey) {
+  if (isSapphire) {
+    promptReads.noteRead();
+    return payload;
+  }
+  const text = payloadText(payload);
+  promptReads.noteRead();
+
+  return decryptSymmetrically(text, sessionKey);
 }
 
 // --- Storage & History Helpers ---
@@ -927,8 +1057,46 @@ function decryptMessageFile(encryptedString, sessionKey) {
   return decryptSymmetrically(encryptedString, sessionKey);
 }
 
+const MESSAGE_ROLES = new Set(["user", "assistant"]);
+
+/** Does this hold what the walk reads from a MessageFile: a role, its content and its parent? */
+function isMessageFile(value) {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    !Array.isArray(value) &&
+    MESSAGE_ROLES.has(value.role) &&
+    (typeof value.content === "string" || value.content === null) &&
+    (value.parentCID === undefined ||
+      value.parentCID === null ||
+      typeof value.parentCID === "string")
+  );
+}
+
+/**
+ * A refusal at the walk's remaining bytes, not at a file's own limit: the walk has read enough.
+ * Each file is fetched with a limit of the smaller of a file's own limit and the bytes the walk
+ * has left, so a refusal below the file limit can only be the walk's budget; a refusal at the
+ * file limit means the file itself is too large.
+ */
+function isWalkBytesSpent(error) {
+  return error instanceof StoredFileTooLargeError && error.limitBytes < HISTORY_LIMITS.fileBytes;
+}
+
 /**
  * Walks backwards up the message chain on decentralised storage to reconstruct conversation history.
+ *
+ * Bounded as a whole (`HISTORY_LIMITS`): at most `files` files, `walkBytes` read from storage or
+ * the cache, and `walkMs`; each fetch gets the smaller of its own limits and what the walk has
+ * left. What ends the walk early:
+ * - the chain's end, the file count, the walk's bytes or time spent, or the contents' budget
+ *   reached: the history read so far is used;
+ * - a fetch that fails (a 404, a gateway error, a timeout, an id that is not a content id) or a
+ *   file that does not decrypt or is not a message file: the same (a branch's chain can reach
+ *   files sealed with another conversation's key), and that file is never cached. A gateway slow
+ *   for everyone so costs answers their older context, never the answers themselves;
+ * - a file over its own byte limit: thrown, as bad input, so the prompt is dropped. The oracle
+ *   never writes such a file (`storage.uploadData` refuses one).
  * @param {string} startMessageCID The CID of the latest message in the thread.
  * @param {string | null} sessionKey The key for decryption (EVM only).
  * @returns {Promise<Array<object>>} An array of message objects for the AI context.
@@ -939,62 +1107,106 @@ async function reconstructHistory(startMessageCID, sessionKey) {
     return [];
   }
 
-  // Limit history fetching to avoid infinite loops and excessive costs.
   const history = [];
   let currentCid = startMessageCID;
   let cacheHits = 0;
   let networkFetches = 0;
-  console.log(`[History] Starting reconstruction from CID: ${startMessageCID}`);
+  let bytesLeft = HISTORY_LIMITS.walkBytes;
+  let contentCharsLeft = HISTORY_LIMITS.contentChars;
+  const deadline = Date.now() + HISTORY_LIMITS.walkMs;
+  // Ids are printed only once they have a content id's shape: a parent id is the user's text.
+  console.log(`[History] Starting reconstruction from CID: ${printableContentId(startMessageCID)}`);
 
-  // Limit history fetching to avoid infinite loops and excessive costs.
-  for (let i = 0; i < AI_CONTEXT_MESSAGES_LIMIT; i += 1) {
-    if (!currentCid) {
+  for (let depth = 1; depth <= HISTORY_LIMITS.files && currentCid; depth += 1) {
+    if (bytesLeft <= 0) {
+      console.warn(`[History] The walk's ${HISTORY_LIMITS.walkBytes} bytes are spent; stopping.`);
+      break;
+    }
+    // Checked every turn, so a walk served from the cache is held to the same time as one served
+    // from storage, and ends the same way: keeping what it read.
+    const msLeft = deadline - Date.now();
+    if (msLeft <= 0) {
+      console.warn(`[History] The walk's ${HISTORY_LIMITS.walkMs} ms are spent; stopping.`);
       break;
     }
 
-    let encryptedString;
-
-    // 1. Check Cache (Hit = 0ms latency)
-    if (rawMessageCache.has(currentCid)) {
-      encryptedString = rawMessageCache.get(currentCid);
+    // 1. Check Cache (Hit = 0ms latency). It holds only files that decrypted and validated.
+    let encryptedString = rawMessageCache.get(currentCid);
+    const fromCache = encryptedString !== undefined;
+    if (fromCache) {
       cacheHits += 1;
-      // console.log(`[Cache] Hit for CID: ${currentCid.slice(0, 8)}...`);
     } else {
-      // 2. Fetch from Network (Miss = ~500ms+ latency)
-      // console.log(`[Cache] Miss for CID: ${currentCid.slice(0, 8)}...`);
+      // 2. Fetch from Network, within what the walk has left of its bytes and time.
       try {
-        encryptedString = await fetchData(currentCid);
-        // 3. Populate Cache for next time
-        rawMessageCache.set(currentCid, encryptedString);
+        encryptedString = await fetchData(currentCid, {
+          maxBytes: Math.min(HISTORY_LIMITS.fileBytes, bytesLeft),
+          timeoutMs: Math.min(HISTORY_LIMITS.fileMs, msLeft),
+        });
         networkFetches += 1;
       } catch (error) {
+        if (isWalkBytesSpent(error)) {
+          console.warn(
+            `[History] The walk's ${HISTORY_LIMITS.walkBytes} bytes are spent; stopping.`,
+          );
+          break;
+        }
+        // Over a file's own limit: bad input, and the handler drops the prompt. Anything else,
+        // a timeout included, ends the walk here.
+        if (isBadInputError(error)) throw error;
         console.error(
-          `[History] Failed to fetch CID ${currentCid} from storage.`,
+          `[History] Failed to fetch message ${depth} of the chain from storage.`,
           describedError(error),
         );
         break;
       }
     }
 
-    // 4. Decrypt (Fast CPU op)
+    if (typeof encryptedString !== "string" || encryptedString.length > bytesLeft) {
+      console.warn(`[History] Message ${depth} of the chain does not fit the walk; stopping.`);
+      break;
+    }
+    // Counted whether it came from storage or the cache: decrypting it is the walk's work too.
+    // Characters, which are bytes for the files read here: a sealed file is base64 text.
+    bytesLeft -= encryptedString.length;
+
+    // 3. Decrypt (Fast CPU op) and read it as a message file.
+    let messageFile;
     try {
-      const messageFile = decryptMessageFile(encryptedString, sessionKey);
-
-      history.unshift({
-        role: messageFile.role,
-        content: messageFile.content,
-      });
-
-      // The parentCID of a MessageFile is the CID of the parent message (whether promptMessageCID or answerMessageCID).
-      currentCid = messageFile.parentCID;
+      messageFile = decryptMessageFile(encryptedString, sessionKey);
     } catch (error) {
       // Only the kind: a failed parse quotes the start of the decrypted message.
       console.error(
-        `[History] Failed to reconstruct history at CID ${currentCid} (${errorKind(error)}). Stopping history build.`,
+        `[History] Failed to reconstruct history at message ${depth} of the chain (${errorKind(error)}). Stopping history build.`,
       );
-
       break;
     }
+    if (!isMessageFile(messageFile)) {
+      console.error(
+        `[History] Message ${depth} of the chain is not a message file. Stopping history build.`,
+      );
+      break;
+    }
+
+    // 4. Populate Cache for next time, now that it is known to be this conversation's file.
+    if (!fromCache) rawMessageCache.set(currentCid, encryptedString);
+
+    const contentChars = typeof messageFile.content === "string" ? messageFile.content.length : 0;
+    if (contentChars > contentCharsLeft) {
+      console.warn(
+        `[History] The history's ${HISTORY_LIMITS.contentChars} characters are reached; stopping.`,
+      );
+      break;
+    }
+    contentCharsLeft -= contentChars;
+
+    history.unshift({
+      role: messageFile.role,
+      content: messageFile.content,
+    });
+
+    // The parentCID of a MessageFile is the CID of the parent message (whether promptMessageCID
+    // or answerMessageCID). Its shape is checked by the storage router before it is fetched.
+    currentCid = messageFile.parentCID;
   }
 
   console.log(
@@ -1004,16 +1216,49 @@ async function reconstructHistory(startMessageCID, sessionKey) {
   return history;
 }
 
+/** The cache's size in characters and its limit (read by tests). */
+function historyCacheUsage() {
+  return { bytes: rawMessageCache.calculatedSize, maxBytes: HISTORY_LIMITS.cacheBytes };
+}
+
 // --- AI Model Query Functions ---
+
+/**
+ * The name of a conversation outside the oracle: its room in the agent framework, and its history
+ * at ChainGPT. Made from the chain, the agent contract, the conversation id and the wallet that
+ * owns the conversation (the contract only takes a conversation's prompts from its owner), so no
+ * two deployments and no two owners share one. The chain is read from the provider at most once.
+ *
+ * @param {string} conversationId
+ * @param {string} owner
+ * @returns {Promise<string>}
+ */
+async function conversationScopeOf(conversationId, owner) {
+  if (deploymentChainId === undefined) {
+    // One read for every prompt that arrives before it answers; a read that failed is made again.
+    chainIdRead ??= provider.getNetwork().finally(() => {
+      chainIdRead = undefined;
+    });
+    ({ chainId: deploymentChainId } = await chainIdRead);
+  }
+
+  return conversationScopeKey({
+    chainId: deploymentChainId,
+    agentAddress: contract?.target,
+    conversationId,
+    owner,
+  });
+}
 
 /**
  * Query the ChainGPT API for a response.
  * @param {Array<object>} conversationHistory - The full, ordered history of the conversation.
  * @param {string} conversationId - The unique on-chain ID for this conversation.
+ * @param {string} userWallet - The wallet that owns the conversation.
  * @returns {Promise<string>} The content of the AI's response, never empty.
  * @throws {Error} On a missing key, an error status, or an empty response body.
  */
-async function queryChainGPT(conversationHistory, conversationId) {
+async function queryChainGPT(conversationHistory, conversationId, userWallet) {
   console.log(`[ChainGPT] Querying ChainGPT for convId: ${conversationId}`);
   if (!process.env.CHAIN_GPT_API_KEY) {
     throw new Error("CHAIN_GPT_API_KEY is not set in the environment file.");
@@ -1026,8 +1271,12 @@ async function queryChainGPT(conversationHistory, conversationId) {
 
   const question = userPrompts[userPrompts.length - 1].content;
 
-  // Use the on-chain conversationId to generate a deterministic UUID.
-  const conversationUUID = uuidv5(conversationId.toString(), NAMESPACE_UUID);
+  // ChainGPT keeps the earlier turns under this id (`chatHistory: "on"`), so it is named for the
+  // deployment, the conversation and its owner, as the agent framework's room is.
+  const conversationUUID = uuidv5(
+    await conversationScopeOf(conversationId.toString(), userWallet),
+    NAMESPACE_UUID,
+  );
 
   const res = await fetch("https://api.chaingpt.org/chat/stream", {
     method: "POST",
@@ -1189,9 +1438,14 @@ function registerProvenanceHandlers(runtime) {
 /**
  * Query the ElizaOS third-party service with structured I/O.
  * Uses the internal ElizaOS runtime initialized in the TEE.
+ *
+ * The run happens in the conversation's own room (see elizaos/conversationRoom.js): named for
+ * the deployment, the conversation and its owner, emptied before the history is written into it
+ * and again when the run ends, whichever way it ends, and used by one run at a time.
+ *
  * @param {Array<object>} conversationHistory - The full, ordered history of the conversation.
- * @param {string} conversationId - The on-chain conversation ID, used as the room ID.
- * @param {string} userWallet - The user's wallet address for entity/room isolation.
+ * @param {string} conversationId - The on-chain conversation ID.
+ * @param {string} userWallet - The wallet that owns the conversation.
  * @returns {Promise<string>} The content of the AI's response.
  */
 async function queryElizaOS(conversationHistory, conversationId, userWallet, liveStream) {
@@ -1204,8 +1458,55 @@ async function queryElizaOS(conversationHistory, conversationId, userWallet, liv
   const runtime = elizaOS.getAgent(senseAiAgentId);
   if (!runtime) throw new Error("Eliza Agent Runtime not found");
 
-  const roomId = stringToUuid(conversationId);
-  const entityId = stringToUuid(userWallet);
+  // Throws until the agent database holds nothing an earlier process left; the next tier answers.
+  await agentMemoryReady(runtime);
+
+  const room = await conversationRoomOf(conversationId, userWallet);
+
+  return withRoomLock(room.roomId, async (hold) => {
+    // A clear that fails is printed by clearConversationRoom and costs the answer nothing.
+    await clearConversationRoom(runtime, room, "before the run");
+    try {
+      return await runInRoom(runtime, room, conversationHistory, conversationId, userWallet, stream);
+    } finally {
+      // A run the framework has timed out goes on writing into the room. The answer (here, the
+      // timeout) goes back now so the next tier can answer, while the room stays taken until that
+      // processing ends, or for LATE_RUN_WAIT_MS at most, and is emptied then.
+      const lingering = runStillGoing(runtime, room.roomId);
+      if (lingering) {
+        hold(
+          settledWithin(lingering, LATE_RUN_WAIT_MS).then(() =>
+            clearConversationRoom(runtime, room, "after the run"),
+          ),
+        );
+      } else {
+        await clearConversationRoom(runtime, room, "after the run");
+      }
+    }
+  });
+}
+
+/**
+ * A conversation's room in the agent framework, and the owner's entity in it: both named from the
+ * conversation's scope (conversationScopeOf), so neither is shared with another conversation or
+ * another owner.
+ *
+ * @returns {Promise<{ roomId: string, entityId: string }>}
+ */
+async function conversationRoomOf(conversationId, owner) {
+  const scope = await conversationScopeOf(conversationId, owner);
+  return { roomId: stringToUuid(scope), entityId: stringToUuid(`${scope}:owner`) };
+}
+
+/** One ElizaOS run in a room that queryElizaOS has emptied and holds. */
+async function runInRoom(
+  runtime,
+  { roomId, entityId },
+  conversationHistory,
+  conversationId,
+  userWallet,
+  stream,
+) {
   const agentEntityId = runtime.agentId;
   const worldId = stringToUuid("onchain-world");
   console.log(
@@ -1234,11 +1535,13 @@ async function queryElizaOS(conversationHistory, conversationId, userWallet, liv
   // We loop through the historical context reconstructed from Autonomys and insert it into PGLite.
   // This gives the stateless/ephemeral TEE the necessary context for RAG/Conversation.
   for (const msg of pastContext) {
-    // Create a deterministic ID for the historical message based on content + timestamp
-    // to avoid duplicates if this logic runs multiple times in the same session.
+    // A deterministic ID for the historical message from its room, content and timestamp, so a
+    // message repeated in the history is written once. The room is part of it because memory ids
+    // are unique across the whole database: without it, the same message in another room would
+    // be found there and left out of this one.
     const msgHash = crypto
       .createHash("sha256")
-      .update(msg.content + msg.createdAt)
+      .update(`${roomId}\n${msg.content}${msg.createdAt}`)
       .digest("hex");
     const memoryId = stringToUuid(msgHash);
 
@@ -1342,6 +1645,9 @@ async function queryElizaOS(conversationHistory, conversationId, userWallet, liv
         {
           entityId,
           roomId,
+          // The room's own world. Given none, the framework makes a world for every room it sees,
+          // named after the room, and that world would stay in the database.
+          worldId,
           content: {
             // ONLY the user's prompt. Market context arrives via providers during
             // composition — hand-building it here bypassed the framework and made the two
@@ -1737,6 +2043,37 @@ function asAnswer(text) {
   return { text, reasoning: [], sources: [] };
 }
 
+/**
+ * A tier's answer that is too large to store. Thrown inside the tier's own try, so it is that
+ * tier not answering: the next tier is asked, and when none is left the oracle's no-answer path
+ * runs. Never trimmed (what is streamed is what is stored) and never uploaded.
+ */
+class AnswerTooLargeToStoreError extends Error {
+  constructor(answerJsonBytes) {
+    super(
+      `The answer's ${answerJsonBytes} bytes of JSON are over the ${ANSWER_ALLOWANCE_BYTES} allowed to store.`,
+    );
+    this.name = "AnswerTooLargeToStoreError";
+  }
+}
+
+/**
+ * The answer, when it can be stored. Its text, as JSON in the MessageFile, must fit
+ * ANSWER_ALLOWANCE_BYTES: with the reasoning and sources the stream already holds to their
+ * limits, that keeps the file under LARGEST_WRITTEN_FILE_BYTES (storage/storedFileFetch.js), the
+ * size every reader allows. The live stream's own limit is lower (answerTextBytes, 64 KiB): an
+ * answer between the two is stored and sent without its answer frame, and the dApp shows the
+ * stored copy.
+ */
+function storableAnswer(answer) {
+  const text = typeof answer?.text === "string" ? answer.text : "";
+  const answerJsonBytes = Buffer.byteLength(JSON.stringify(text), "utf-8");
+  if (answerJsonBytes > ANSWER_ALLOWANCE_BYTES) {
+    throw new AnswerTooLargeToStoreError(answerJsonBytes);
+  }
+  return answer;
+}
+
 async function queryAIModel(conversationHistory, conversationId, userWallet, liveStream) {
   // The answer's live stream (see stream/answerStream.js); an offline one for a caller with none.
   const stream = liveStream ?? createOfflineStream();
@@ -1771,7 +2108,9 @@ async function queryAIModel(conversationHistory, conversationId, userWallet, liv
   // Direct provider bypass (used in tests and explicit operator config)
   if (aiProvider === "ChainGPT") {
     try {
-      const answer = asAnswer(await queryChainGPT(conversationHistory, conversationId));
+      const answer = storableAnswer(
+        asAnswer(await queryChainGPT(conversationHistory, conversationId, userWallet)),
+      );
       providerTally.recordServed("chaingpt");
 
       return answer;
@@ -1786,7 +2125,7 @@ async function queryAIModel(conversationHistory, conversationId, userWallet, liv
   }
   if (aiProvider === "Gemini") {
     try {
-      const answer = asAnswer(await queryGeminiDirect(conversationHistory));
+      const answer = storableAnswer(asAnswer(await queryGeminiDirect(conversationHistory)));
       // AFTER the await, never before: recording first means a throw is counted as both a
       // gemini success and a `none` failure from the catch below.
       providerTally.recordServed("gemini");
@@ -1808,7 +2147,9 @@ async function queryAIModel(conversationHistory, conversationId, userWallet, liv
   // 2. Path A: 1st Party Tradable Backend
   if (intent === "TRADABLE") {
     try {
-      const answer = asAnswer(await queryTradableAssistant(conversationHistory, userWallet));
+      const answer = storableAnswer(
+        asAnswer(await queryTradableAssistant(conversationHistory, userWallet)),
+      );
       providerTally.recordServed("tradable");
 
       return answer;
@@ -1821,7 +2162,9 @@ async function queryAIModel(conversationHistory, conversationId, userWallet, liv
   // 3. Path B: 3rd Party ElizaOS (Google Vertex/Gemini via Plugin)
   try {
     // We pass conversationId here to ensure proper room isolation in Eliza
-    const answer = await queryElizaOS(conversationHistory, conversationId, userWallet, stream);
+    const answer = storableAnswer(
+      await queryElizaOS(conversationHistory, conversationId, userWallet, stream),
+    );
     providerTally.recordServed("elizaos");
 
     return answer;
@@ -1834,6 +2177,12 @@ async function queryAIModel(conversationHistory, conversationId, userWallet, liv
       console.warn(
         "[Failover] A tool step failed in the ElizaOS run and nothing answered without it. " +
           "Answering with the direct Gemini call.",
+      );
+    } else if (err instanceof AnswerTooLargeToStoreError) {
+      // ElizaOS did answer; its answer cannot be stored, so the next tier is asked.
+      console.warn(
+        "[Failover] ElizaOS answer too large to store. Falling back to ChainGPT.",
+        describedError(err),
       );
     } else {
       /* A retired or misspelled GOOGLE_* model id surfaces here, not at startup: Gemini
@@ -1850,7 +2199,9 @@ async function queryAIModel(conversationHistory, conversationId, userWallet, liv
       // 4. Failover 1: ChainGPT. A new attempt on the stream: the steps shown so far stay.
       stream.attempt();
       try {
-        const answer = asAnswer(await queryChainGPT(conversationHistory, conversationId));
+        const answer = storableAnswer(
+          asAnswer(await queryChainGPT(conversationHistory, conversationId, userWallet)),
+        );
         // AFTER the await. Recording first means a ChainGPT throw is counted as a chaingpt
         // success AND as whatever the next catch then records (gemini or none).
         providerTally.recordServed("chaingpt");
@@ -1867,7 +2218,7 @@ async function queryAIModel(conversationHistory, conversationId, userWallet, liv
     //    this is a different failure domain from the ElizaOS path above)
     stream.attempt();
     try {
-      const answer = asAnswer(await queryGeminiDirect(conversationHistory));
+      const answer = storableAnswer(asAnswer(await queryGeminiDirect(conversationHistory)));
       providerTally.recordServed("gemini");
 
       return answer;
@@ -1973,9 +2324,7 @@ async function handlePrompt(
     const sessionKey = await getSessionKey(payload, roflEncryptedKey, conversationId.toString());
     stream = openAnswerStream(answerMessageId, sessionKey);
 
-    const decryptedData = isSapphire
-      ? payload
-      : decryptSymmetrically(ethers.toUtf8String(payload), sessionKey);
+    const decryptedData = openPromptPayload(payload, sessionKey);
 
     const clientPayload = validatePayload(decryptedData, "PromptSubmitted");
 
@@ -2098,10 +2447,9 @@ async function handlePrompt(
     let chainId;
     if (!isNewConversation && !previousMessageCID) {
       ({ chainId } = await provider.getNetwork());
-      const existingKeyCID = await queryTransactionByTags([
-        { name: "Content-Type", value: "application/rofl-key" },
-        { name: "SenseAI-Key-For-Conversation", value: `${chainId}-${conversationId}` },
-      ]);
+      const existingKeyCID = await queryTransactionByTags(
+        keyFileLookupTags(chainId, conversationId),
+      );
       conversationKeyExists = !!existingKeyCID;
       if (!conversationKeyExists) {
         console.warn(
@@ -2122,10 +2470,7 @@ async function handlePrompt(
       if (chainId === undefined) {
         ({ chainId } = await provider.getNetwork());
       }
-      const keyFileTags = [
-        { name: "Content-Type", value: "application/rofl-key" },
-        { name: "SenseAI-Key-For-Conversation", value: `${chainId}-${conversationId}` },
-      ];
+      const keyFileTags = keyFileUploadTags(chainId, conversationId);
       // For Sapphire, the sessionKey is received raw in the payload.
       // We must now encrypt it for persistent storage.
       let keyToStore;
@@ -2347,7 +2692,9 @@ async function handlePrompt(
 
     // A run no model answered was reported where the provider failed, with that provider's
     // error. A second report here would double every such failure, on each retry too.
-    if (!(error instanceof NoModelAnswerError)) {
+    // Bad input is the sender's: it is dropped by handleAndRecord with no alert, and is not
+    // reported to Sentry here either.
+    if (!(error instanceof NoModelAnswerError) && !isBadInputError(error)) {
       Sentry.captureException(error, {
         tags: { site: "handle_prompt" },
         extra: { convId: conversationId?.toString() },
@@ -2417,9 +2764,7 @@ async function handleRegeneration(
     const sessionKey = await getSessionKey(payload, roflEncryptedKey, conversationId.toString());
     stream = openAnswerStream(answerMessageId, sessionKey);
 
-    const decryptedData = isSapphire
-      ? payload
-      : decryptSymmetrically(ethers.toUtf8String(payload), sessionKey);
+    const decryptedData = openPromptPayload(payload, sessionKey);
 
     const clientPayload = validatePayload(decryptedData, "RegenerationRequested");
 
@@ -2664,9 +3009,7 @@ async function handleBranch(
       originalConversationId.toString(),
     );
 
-    const decryptedData = isSapphire
-      ? payload
-      : decryptSymmetrically(ethers.toUtf8String(payload), sessionKey);
+    const decryptedData = openPromptPayload(payload, sessionKey);
 
     const clientPayload = validatePayload(decryptedData, "BranchRequested");
 
@@ -2676,10 +3019,7 @@ async function handleBranch(
     const newTitle = branchTitle(originalTitle);
 
     const { chainId } = await provider.getNetwork();
-    const newKeyFileTags = [
-      { name: "Content-Type", value: "application/rofl-key" },
-      { name: "SenseAI-Key-For-Conversation", value: `${chainId}-${newConversationId}` },
-    ];
+    const newKeyFileTags = keyFileUploadTags(chainId, newConversationId);
     // For Sapphire, the sessionKey is received raw in the payload.
     // We must now encrypt it for persistent storage.
     let keyToStore;
@@ -2690,7 +3030,8 @@ async function handleBranch(
       keyToStore = Buffer.from(strip0xPrefix(roflEncryptedKey), "hex");
     }
 
-    await uploadData(keyToStore, newKeyFileTags);
+    // Stored as hex text, as a new conversation's key is: the reader decodes it as UTF-8 first.
+    await uploadData(Buffer.from(keyToStore.toString("hex")), newKeyFileTags);
 
     const conversationFile = createConversationFile({
       id: newConversationId.toString(),
@@ -2750,16 +3091,110 @@ async function handleBranch(
   }
 }
 
+// The newest metadata update this process has applied for each conversation (on-chain id →
+// position). The state store is the record that survives a restart; this covers a record that
+// could not be written after its transaction landed.
+const metadataAppliedInProcess = new Map();
+
+/**
+ * Where a request event sits on the chain: its block, then its log index in that block. The order
+ * a conversation's metadata updates must be applied in. Throws when either is missing: every event
+ * read from the chain, a retried one included, carries both.
+ *
+ * @returns {{ blockNumber: number, logIndex: number }}
+ */
+function chainPositionOf(event) {
+  const blockNumber = event?.blockNumber;
+  const logIndex = event?.index;
+  if (
+    !Number.isSafeInteger(blockNumber) ||
+    blockNumber < 0 ||
+    !Number.isSafeInteger(logIndex) ||
+    logIndex < 0
+  ) {
+    throw new Error(
+      "A metadata update needs its event's position on the chain (block and log index)",
+    );
+  }
+  return { blockNumber, logIndex };
+}
+
+/**
+ * The newest metadata update applied for a conversation, from the state store and this process,
+ * or null. A store that cannot be read is a RetryableError: applying without the record could
+ * undo a newer update, so the event waits for the retry queue instead.
+ */
+async function lastAppliedMetadataUpdate(conversationKey) {
+  let stored;
+  try {
+    stored = await stateStore.lastMetadataUpdate(conversationKey);
+  } catch (error) {
+    throw new RetryableError(
+      `Could not read the last metadata update applied for conversation ${conversationKey}: ${describeError(error)}`,
+      { cause: error },
+    );
+  }
+  const inProcess = metadataAppliedInProcess.get(conversationKey) ?? null;
+  if (stored && inProcess) return isLaterPosition(inProcess, stored) ? inProcess : stored;
+  return stored ?? inProcess;
+}
+
+/**
+ * Is this update at or before one already applied for its conversation? Then it is not applied:
+ * the later one is what the owner asked for last, and an equal one is this same request, already
+ * applied (a range scanned again, or a retry whose completion could not be recorded).
+ */
+async function isSupersededMetadataUpdate(conversationKey, position) {
+  const applied = await lastAppliedMetadataUpdate(conversationKey);
+  if (!applied || isLaterPosition(position, applied)) return false;
+  console.log(
+    `  Metadata update for ${conversationKey} at block ${position.blockNumber}, log ${position.logIndex} is not newer than the one applied (block ${applied.blockNumber}, log ${applied.logIndex}); skipped.`,
+  );
+  return true;
+}
+
+/**
+ * Records the update just applied. Never throws: its transaction has landed, and a throw would
+ * send the event to the retry queue and submit it again. A record that fails is kept for this
+ * process, printed and reported.
+ */
+async function recordAppliedMetadataUpdate(conversationKey, position) {
+  const inProcess = metadataAppliedInProcess.get(conversationKey);
+  if (!inProcess || isLaterPosition(position, inProcess)) {
+    metadataAppliedInProcess.set(conversationKey, position);
+  }
+  try {
+    await stateStore.recordMetadataUpdate({ conversationId: conversationKey, ...position });
+  } catch (error) {
+    console.error(
+      `  Could not record the metadata update applied for conversation ${conversationKey}; it is kept for this process only: ${describeError(error)}`,
+    );
+    Sentry.captureException(error, { tags: { site: "metadata_order_record" } });
+  }
+}
+
+/**
+ * A rename or delete of a conversation: writes the new metadata file and submits its CID.
+ *
+ * Updates of one conversation are applied in the order the chain emitted them (block, then log
+ * index). Within the process they take turns (`takeMetadataTurn` in enqueueEventWork); across a
+ * retry or a restart, an update at or before the newest one applied for the conversation (the
+ * state store's record) is skipped before anything is uploaded, and checked again inside the
+ * transaction lock. A skip needs nothing on chain: the fee was paid to the treasury when the
+ * update was requested, and nothing is held for it.
+ */
 async function handleMetadataUpdate(user, conversationId, payload, roflEncryptedKey, event) {
   console.log(
     `[EVENT] Processing MetadataUpdateRequested for convId: ${conversationId} in block ${event.blockNumber}`,
   );
   try {
-    const sessionKey = await getSessionKey(payload, roflEncryptedKey, conversationId.toString());
+    const conversationKey = conversationId.toString();
+    const position = chainPositionOf(event);
+    if (await isSupersededMetadataUpdate(conversationKey, position)) return;
 
-    const decryptedData = isSapphire
-      ? payload
-      : decryptSymmetrically(ethers.toUtf8String(payload), sessionKey);
+    const sessionKey = await getSessionKey(payload, roflEncryptedKey, conversationKey);
+
+    const decryptedData = openPromptPayload(payload, sessionKey);
 
     const clientPayload = validatePayload(decryptedData, "MetadataUpdateRequested");
 
@@ -2776,12 +3211,15 @@ async function handleMetadataUpdate(user, conversationId, payload, roflEncrypted
 
     const metadataCID = await uploadData(Buffer.from(encryptedMeta));
 
-    // This run's own submitConversationMetadata transaction once sent (see handlePrompt).
-    let sentTxHash = null;
-    try {
-      await txMutex.runExclusive(async () => {
-        console.log(`  Submitting metadata update for ${conversationId}...`);
+    await txMutex.runExclusive(async () => {
+      // Again here, where no other submission of this process runs: the record is what decides.
+      if (await isSupersededMetadataUpdate(conversationKey, position)) return;
 
+      console.log(`  Submitting metadata update for ${conversationId}...`);
+
+      // This run's own submitConversationMetadata transaction once sent (see handlePrompt).
+      let sentTxHash = null;
+      try {
         const tx = await contract.submitConversationMetadata(conversationId, metadataCID);
         sentTxHash = tx.hash;
 
@@ -2789,14 +3227,16 @@ async function handleMetadataUpdate(user, conversationId, payload, roflEncrypted
         console.log(
           `  ✅ Success! Metadata updated for conversation ${conversationId}. Tx: ${receipt.hash}`,
         );
-      });
-    } catch (submitError) {
-      // An update that was mined is done: retrying it would submit the same update again.
-      if (!(await minedDespiteFailedWait(submitError, sentTxHash))) throw submitError;
-      console.log(
-        `  ✅ Metadata update for conversation ${conversationId} was mined, though waiting for its receipt failed. Tx: ${sentTxHash}`,
-      );
-    }
+      } catch (submitError) {
+        // An update that was mined is done: retrying it would submit the same update again.
+        if (!(await minedDespiteFailedWait(submitError, sentTxHash))) throw submitError;
+        console.log(
+          `  ✅ Metadata update for conversation ${conversationId} was mined, though waiting for its receipt failed. Tx: ${sentTxHash}`,
+        );
+      }
+
+      await recordAppliedMetadataUpdate(conversationKey, position);
+    });
   } catch (error) {
     console.error(
       `Error in handleMetadataUpdate for convId ${conversationId}:`,
@@ -2903,6 +3343,37 @@ async function lostOracleRole(error) {
   }
 }
 
+// The lag alert is checked once per event, so a backlog would send one per event. One per ten
+// minutes says the same; the per-event lag is still logged.
+const LAG_ALERT_INTERVAL_MS = 10 * 60 * 1000;
+
+let lagAlerts;
+// A prompt that cannot be read is dropped as the sender's mistake, and counted. If the dApp
+// encrypts to a key this oracle does not hold, every prompt fails that way and none is answered;
+// the counts, sent at most once an hour, tell that apart from a sender or two.
+let promptReads;
+
+/** The throttles, on a clock that only goes forward; a test may give its own (initForTest). */
+function buildAlertThrottles(now = monotonicNow) {
+  lagAlerts = createAlertThrottle({ intervalMs: LAG_ALERT_INTERVAL_MS, now });
+  promptReads = createPromptReadTally({ now });
+}
+buildAlertThrottles();
+
+/**
+ * Sends the unreadable-prompt notice when one is due. Never throws: a notice that cannot be sent
+ * is logged and its counts are gone, and the event being handled is not failed or queued for it.
+ */
+async function sendPromptReadNoticeIfDue() {
+  const notice = promptReads.takeNotice();
+  if (!notice) return;
+  try {
+    await sendAlert(notice.title, notice.message);
+  } catch (error) {
+    console.error("[Alerts] The unreadable-prompt notice was not sent:", describeError(error));
+  }
+}
+
 /**
  * A wrapper for event handlers that distinguishes between retryable and fatal errors.
  * Retryable errors are saved to a queue for later processing.
@@ -2930,7 +3401,7 @@ async function handleAndRecord(eventName, handler, ...args) {
     console.log(`[Lag] ${eventName} block=${event.blockNumber} block_to_start_s=${lagInSeconds}`);
     const lagThreshold = 300; // 5 minutes
 
-    if (lagInSeconds > lagThreshold) {
+    if (lagInSeconds > lagThreshold && lagAlerts.shouldSend()) {
       await sendAlert(
         "High Oracle Processing Lag Detected",
         `The oracle is currently processing events that are over ${Math.floor(lagInSeconds / 60)} minutes old. The system is under heavy load and may not be keeping up. Consider deploying additional oracle instances to handle the demand.`,
@@ -2938,6 +3409,7 @@ async function handleAndRecord(eventName, handler, ...args) {
     }
 
     await handler(...args);
+    await sendPromptReadNoticeIfDue();
   } catch (error) {
     // 1. MALICIOUS / BAD INPUT ERRORS (Drop silently or log warning, DO NOT RETRY)
     // Membership is by TYPE now, not by message text: payloadValidator raises BadInputError on a
@@ -2947,7 +3419,12 @@ async function handleAndRecord(eventName, handler, ...args) {
       console.warn(
         `[Security] Dropping malformed/invalid payload for ${eventName} in block ${event.blockNumber}. Error: ${describeError(error)}`,
       );
-      // We do NOT throw, we do NOT alert, we do NOT queue for retry.
+      // We do NOT throw, we do NOT queue for retry, and the prompt itself raises no alert. A
+      // prompt that could not be read is counted, and the counts are sent once an hour.
+      const kind = unreadableKind(error);
+      if (kind) promptReads.noteUnreadable(kind);
+      await sendPromptReadNoticeIfDue();
+
       return;
     }
 
@@ -3088,7 +3565,7 @@ async function retryClaimedJob(job) {
     await oracleRole.ready();
 
     // Retries share the concurrency queue with fresh events.
-    await queue.add(() => handler(...event.args, event));
+    await enqueueEventWork(job.eventName, event.args, () => handler(...event.args, event));
   } catch (error) {
     const role = await lostOracleRole(error);
     if (role.lost || role.refused) {
@@ -3100,6 +3577,21 @@ async function retryClaimedJob(job) {
       console.warn(
         `[Retry] ${job.eventName} (tx ${job.transactionHash}) was refused for want of the oracle role; not counted as a failed attempt.`,
       );
+      return;
+    }
+    // Bad input stays bad: dropped, as handleAndRecord drops it on the first attempt, and never
+    // retried to exhaustion and its CRITICAL alert.
+    if (isBadInputError(error)) {
+      console.warn(
+        `[Retry] ${job.eventName} (tx ${job.transactionHash}) is bad input; dropped. Error: ${describeError(error)}`,
+      );
+      try {
+        await stateStore.completeJob(job.id);
+      } catch (storeError) {
+        console.error(
+          `[Retry] ${job.eventName} (tx ${job.transactionHash}) could not be removed from the queue: ${describeError(storeError)}`,
+        );
+      }
       return;
     }
     await recordFailedRetry(job, error);
@@ -3252,7 +3744,7 @@ async function processPastEvents(fromBlock, toBlock) {
       if (allEvents.length > 0) {
         console.log(`     Found ${allEvents.length} events in batch. Queueing...`);
 
-        const tasks = allEvents.map((event) => queue.add(() => dispatchEvent(event)));
+        const tasks = allEvents.map((event) => enqueueEvent(event));
 
         // Wait for ALL tasks in this batch to complete before updating state.
         // This ensures if the process crashes, we re-process this batch rather than skipping it.
@@ -3330,6 +3822,43 @@ function reportUndecodableLog(log) {
 }
 
 /**
+ * Hands an event's work to the work queue. A prompt or a regeneration first waits for its
+ * conversation's turn (takeRoomTurn), outside the queue: the prompts of one conversation are
+ * answered one at a time, so the ones waiting would otherwise each hold a place in the queue that
+ * another owner's prompt could use. A metadata update waits for its conversation's metadata turn
+ * (takeMetadataTurn) the same way, so one conversation's updates are applied one at a time and in
+ * the order they are handed in here, which is the chain's order for the events of a scan; it does
+ * not wait for the conversation's prompts, since it does not use the room. Gives back what the work
+ * gives.
+ *
+ * @param {string} eventName
+ * @param {ArrayLike<unknown>} args The event's arguments.
+ * @param {() => Promise<unknown>} work
+ */
+async function enqueueEventWork(eventName, args, work) {
+  if (eventName === "MetadataUpdateRequested") {
+    // (user, conversationId, …), which the contract tests pin.
+    return takeMetadataTurn(String(args[1]), () => queue.add(work));
+  }
+  if (!ROOM_EVENTS.has(eventName)) return queue.add(work);
+  // Both events start with the conversation's owner and then its id, which the contract tests pin.
+  const [owner, conversationId] = args;
+  let roomId;
+  try {
+    ({ roomId } = await conversationRoomOf(String(conversationId), owner));
+  } catch {
+    // No room can be named for it: its handler meets the same and fails its own way.
+    return queue.add(work);
+  }
+  return takeRoomTurn(roomId, () => queue.add(work));
+}
+
+/** enqueueEventWork for an event read from the chain. */
+function enqueueEvent(event) {
+  return enqueueEventWork(event.eventName, event.args, () => dispatchEvent(event));
+}
+
+/**
  * Hand one oracle-work event to its handler.
  * @param {import("ethers").EventLog} event
  */
@@ -3363,7 +3892,7 @@ async function pollEvents(startBlock) {
     roleReady: () => oracleRole.ready(),
     queryEvents: (fromBlock, toBlock) =>
       queryOracleWorkEvents(contract, fromBlock, toBlock, { onUndecodable: reportUndecodableLog }),
-    handleEvent: (event) => queue.add(() => dispatchEvent(event)),
+    handleEvent: (event) => enqueueEvent(event),
     settle: settleBatch,
     persistCursor,
     rewindCursor,
@@ -3471,12 +4000,14 @@ async function start() {
   // against this same url.
   const { chainId } = await provider.getNetwork();
   assertChainOfKeys(chainId);
+  deploymentChainId = chainId;
   ({ store: stateStore } = createStateStore({
     postgresUrl: agentStateDbUrl,
     chainId,
     contractAddress: contract.target,
     statePath: STATE_FILE_PATH,
     jobsPath: FAILED_JOBS_FILE_PATH,
+    metadataPath: METADATA_UPDATES_FILE_PATH,
   }));
   console.log(`[OracleState] Cursor and failed jobs are kept in: ${stateStore.backend}.`);
 
@@ -3595,6 +4126,8 @@ module.exports = {
   handleMetadataUpdate,
   queryAIModel,
   reconstructHistory,
+  HISTORY_LIMITS,
+  historyCacheUsage,
   parseMockDelayMs,
   hasMockDropSentinel,
   hasMockReasoningSentinel,
@@ -3612,5 +4145,6 @@ module.exports = {
   processPastEvents,
   RECEIPT_WAIT_TIMEOUT_MS,
   retryFailedJobs,
+  enqueueEventWork,
   wireAgentDbForPluginSql,
 };

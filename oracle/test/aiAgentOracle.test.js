@@ -72,7 +72,7 @@ describe("aiAgentOracle", function () {
       },
       signer: { address: "0xOracleAddress" },
       contract: {
-        target: "0xMockedContractAddress",
+        target: "0x000000000000000000000000000000000000C0dE",
         submitAnswer: sinon.stub().resolves({ wait: () => Promise.resolve({ hash: "0xTxHash" }) }),
         submitBranch: sinon.stub().resolves({ wait: () => Promise.resolve({ hash: "0xTxHash" }) }),
         submitConversationMetadata: sinon
@@ -164,6 +164,7 @@ describe("aiAgentOracle", function () {
             ...options,
             statePath: tempState.statePath,
             jobsPath: tempState.jobsPath,
+            metadataPath: tempState.metadataPath,
           }),
       },
       "./ecies": {
@@ -473,11 +474,11 @@ describe("aiAgentOracle", function () {
 
   describe("queryAIModel Dispatcher", () => {
     // Define clear, named constants for test arguments
-    const FAKE_USER_ADDRESS = "0xUser";
+    const FAKE_USER_ADDRESS = "0x00000000000000000000000000000000000000a1";
     const FAKE_CONVERSATION_ID = 1;
     const FAKE_PROMPT_MESSAGE_ID = 2;
     const FAKE_ANSWER_MESSAGE_ID = 3;
-    const FAKE_ROFL_KEY = "0xkey";
+    const FAKE_ROFL_KEY = "0x6b6579";
 
     it("falls through to the direct Gemini tier when AI_PROVIDER is unset and the upper tiers fail", async () => {
       // Routing: the generic stub's text is not JSON, so classification defaults to MARKET.
@@ -709,7 +710,7 @@ describe("aiAgentOracle", function () {
           getBlock: () => Promise.resolve({ timestamp: Date.now() }),
         };
 
-        await mockAi.handlePrompt("0xUser", 123, 456, 457, payloadBytes, "0xkey", fakeEvent);
+        await mockAi.handlePrompt("0xUser", 123, 456, 457, payloadBytes, "0x6b6579", fakeEvent);
 
         const answerCall = stubs["./formatters"].createMessageFile
           .getCalls()
@@ -747,7 +748,7 @@ describe("aiAgentOracle", function () {
           getBlock: () => Promise.resolve({ timestamp: Date.now() }),
         };
 
-        await mockAi.handlePrompt("0xUser", 123, 456, 457, payloadBytes, "0xkey", fakeEvent);
+        await mockAi.handlePrompt("0xUser", 123, 456, 457, payloadBytes, "0x6b6579", fakeEvent);
 
         const answerCall = stubs["./formatters"].createMessageFile
           .getCalls()
@@ -807,8 +808,8 @@ describe("aiAgentOracle", function () {
         createEncryptedString(
           {
             instructions: "be more concise",
-            promptMessageCID: "cid-prompt",
-            originalAnswerMessageCID: "cid-answer",
+            promptMessageCID: "bafkr6icidpromptaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            originalAnswerMessageCID: "bafkr6icidansweraaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
           },
           FAKE_SESSION_KEY,
         ),
@@ -846,7 +847,7 @@ describe("aiAgentOracle", function () {
     it("records an `answer` when handlePrompt submits", async () => {
       const { mod, recordAnswerActivity } = loadWithSpy();
 
-      await mod.handlePrompt("0xUser", 123, 456, 457, payloadFor("hello"), "0xkey", fakeEvent());
+      await mod.handlePrompt("0xUser", 123, 456, 457, payloadFor("hello"), "0x6b6579", fakeEvent());
 
       expect(recordAnswerActivity.callCount, "exactly one row per answer").to.equal(1);
       expect(recordAnswerActivity.firstCall.args[0]).to.include({
@@ -867,7 +868,7 @@ describe("aiAgentOracle", function () {
         457,
         458,
         regenPayload(),
-        "0xkey",
+        "0x6b6579",
         fakeEvent(),
       );
 
@@ -904,7 +905,7 @@ describe("aiAgentOracle", function () {
         457,
         458,
         regenPayload(),
-        "0xkey",
+        "0x6b6579",
         fakeEvent(),
       );
 
@@ -943,7 +944,7 @@ describe("aiAgentOracle", function () {
       mod.initForTest(failing);
 
       await mod
-        .handlePrompt("0xUser", 123, 456, 457, payloadFor("hello"), "0xkey", fakeEvent())
+        .handlePrompt("0xUser", 123, 456, 457, payloadFor("hello"), "0x6b6579", fakeEvent())
         .catch(() => {});
 
       expect(
@@ -965,7 +966,7 @@ describe("aiAgentOracle", function () {
       const garbage = ethers.toUtf8Bytes("not-an-encrypted-payload");
 
       await mod
-        .handlePrompt("0xUser", 123, 456, 457, garbage, "0xkey", fakeEvent())
+        .handlePrompt("0xUser", 123, 456, 457, garbage, "0x6b6579", fakeEvent())
         .catch(() => {});
 
       expect(
@@ -982,7 +983,7 @@ describe("aiAgentOracle", function () {
       const garbage = ethers.toUtf8Bytes("not-an-encrypted-payload");
 
       await mod
-        .handleRegeneration("0xUser", 123, 456, 457, 458, garbage, "0xkey", fakeEvent())
+        .handleRegeneration("0xUser", 123, 456, 457, 458, garbage, "0x6b6579", fakeEvent())
         .catch(() => {});
 
       expect(recordAnswerActivity.callCount).to.equal(0);
@@ -1015,7 +1016,7 @@ describe("aiAgentOracle", function () {
       mod.initForTest(failing);
 
       await mod
-        .handleRegeneration("0xUser", 123, 456, 457, 458, regenPayload(), "0xkey", fakeEvent())
+        .handleRegeneration("0xUser", 123, 456, 457, 458, regenPayload(), "0x6b6579", fakeEvent())
         .catch(() => {});
 
       expect(finalized.callCount, "the catch's re-check must have been reached").to.be.at.least(4);
@@ -1059,7 +1060,7 @@ describe("aiAgentOracle", function () {
       }), stubs["./ecies"]);
       mod.initForTest(dropped);
 
-      await mod.handlePrompt("0xUser", 123, 456, 457, payloadFor("hello"), "0xkey", fakeEvent());
+      await mod.handlePrompt("0xUser", 123, 456, 457, payloadFor("hello"), "0x6b6579", fakeEvent());
 
       expect(
         base.provider.getTransactionReceipt.calledWith("0xOwnTx"),
@@ -1077,7 +1078,7 @@ describe("aiAgentOracle", function () {
       const { mod, recordAnswerActivity } = loadWithSubmitFailure();
 
       await mod
-        .handlePrompt("0xUser", 123, 456, 457, payloadFor("hello"), "0xkey", fakeEvent())
+        .handlePrompt("0xUser", 123, 456, 457, payloadFor("hello"), "0x6b6579", fakeEvent())
         .catch(() => {}); // rethrows after recording, so handleAndRecord can retry
 
       expect(recordAnswerActivity.callCount).to.equal(1);
@@ -1091,7 +1092,7 @@ describe("aiAgentOracle", function () {
       const { mod, recordAnswerActivity } = loadWithSubmitFailure();
 
       await mod
-        .handleRegeneration("0xUser", 123, 456, 457, 458, regenPayload(), "0xkey", fakeEvent())
+        .handleRegeneration("0xUser", 123, 456, 457, 458, regenPayload(), "0x6b6579", fakeEvent())
         .catch(() => {});
 
       expect(recordAnswerActivity.callCount).to.equal(1);
@@ -1125,7 +1126,7 @@ describe("aiAgentOracle", function () {
       }), stubs["./ecies"]);
       mod.initForTest(cancelled);
 
-      await mod.handlePrompt("0xUser", 123, 456, 457, payloadFor("hello"), "0xkey", fakeEvent());
+      await mod.handlePrompt("0xUser", 123, 456, 457, payloadFor("hello"), "0x6b6579", fakeEvent());
 
       expect(
         recordAnswerActivity.callCount,
@@ -1148,7 +1149,7 @@ describe("aiAgentOracle", function () {
       expect(
         aiAgentOracle.shouldInitializeConversation({
           isNewConversation: false,
-          previousMessageCID: "bafyParentCid",
+          previousMessageCID: "bafkr6iparentaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         }),
       ).to.equal(false);
     });
@@ -1396,13 +1397,13 @@ describe("aiAgentOracle", function () {
         const tx = txHash(name);
         await seedFailedJob({ transactionHash: tx, logIndex: 0, blockNumber: 101 });
         mockedProvider.getTransactionReceipt.resolves({
-          logs: [{ address: "0xMockedContractAddress", index: 0, transactionHash: tx }],
+          logs: [{ address: "0x000000000000000000000000000000000000C0dE", index: 0, transactionHash: tx }],
           blockNumber: 101,
           transactionHash: tx,
         });
         mockedContract.interface.parseLog.returns({
           name: "PromptSubmitted",
-          args: ["0xUser", 1, 2, 3, payload, "key"],
+          args: ["0xUser", 1, 2, 3, payload, "0x6b6579"],
         });
         mockedProvider.getBlock.resolves({ timestamp: Date.now() });
       };
@@ -1612,7 +1613,7 @@ describe("aiAgentOracle", function () {
 
       // Define clear, named constants for all event arguments
       const USER_ADDRESS = "0xUser";
-      const ROFL_ENCRYPTED_KEY = "0xKey";
+      const ROFL_ENCRYPTED_KEY = "0x4b6579";
       const CONVERSATION_ID = 1;
 
       // Constants for PromptSubmitted
@@ -1643,8 +1644,8 @@ describe("aiAgentOracle", function () {
         createEncryptedString(
           {
             instructions: "Make it shorter",
-            promptMessageCID: "fake_cid_prompt",
-            originalAnswerMessageCID: "fake_cid_prev_answer",
+            promptMessageCID: "bafkr6ipromptaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            originalAnswerMessageCID: "bafkr6iprevansweraaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
           },
           FAKE_SESSION_KEY,
         ),
@@ -1704,6 +1705,7 @@ describe("aiAgentOracle", function () {
         eventName: "MetadataUpdateRequested",
         args: [USER_ADDRESS, CONVERSATION_ID, metadataPayload, ROFL_ENCRYPTED_KEY],
         blockNumber: 3,
+        index: 0,
         transactionIndex: 1,
         getBlock,
       };
@@ -1745,7 +1747,7 @@ describe("aiAgentOracle", function () {
       const conversationId = 1;
       const promptMessageId = 2;
       const answerMessageId = 3;
-      const roflEncryptedKey = "key";
+      const roflEncryptedKey = "0x6b6579";
 
       const fakePayload = { promptText: "hello from retry", isNewConversation: true };
       const fakePayloadBytes = ethers.toUtf8Bytes(
@@ -1765,8 +1767,8 @@ describe("aiAgentOracle", function () {
       mockedProvider.getTransactionReceipt.resolves({
         logs: [
           // Same transaction, same contract, a different log: the index must pick the right one.
-          { address: "0xMockedContractAddress", index: 0, transactionHash: tx, which: "other" },
-          { address: "0xMockedContractAddress", index: 1, transactionHash: tx, which: "ours" },
+          { address: "0x000000000000000000000000000000000000C0dE", index: 0, transactionHash: tx, which: "other" },
+          { address: "0x000000000000000000000000000000000000C0dE", index: 1, transactionHash: tx, which: "ours" },
         ],
         blockNumber: 101,
         transactionHash: tx,
@@ -1785,6 +1787,42 @@ describe("aiAgentOracle", function () {
 
       // ...and the job is gone from the queue.
       expect(await stateStore.countFailedJobs()).to.deep.equal({ pending: 0, exhausted: 0 });
+    });
+
+    it("drops a retried job whose event turns out to be bad input, instead of retrying it to exhaustion", async () => {
+      const fakePayload = {
+        promptText: "retried, then refused",
+        isNewConversation: false,
+        previousMessageCID: "not a content id",
+      };
+      const eventArgs = [
+        "0xUser",
+        1,
+        2,
+        3,
+        ethers.toUtf8Bytes(createEncryptedString(fakePayload, FAKE_SESSION_KEY)),
+        "0x6b6579",
+      ];
+      const tx = txHash("retry-bad-input");
+      await seedFailedJob({ transactionHash: tx, logIndex: 0, blockNumber: 101 });
+      const mockedProvider = stubs["./contractUtility"].initializeOracle().provider;
+      mockedProvider.getTransactionReceipt.resolves({
+        logs: [{ address: "0x000000000000000000000000000000000000C0dE", index: 0, transactionHash: tx }],
+        blockNumber: 101,
+        transactionHash: tx,
+      });
+      mockedProvider.getBlock.resolves({ timestamp: Date.now() });
+      const mockedContract = stubs["./contractUtility"].initializeOracle().contract;
+      mockedContract.interface.parseLog.returns({ name: "PromptSubmitted", args: eventArgs });
+
+      await aiAgentOracle.retryFailedJobs();
+
+      expect(mockedContract.submitAnswer.called).to.equal(false);
+      expect(await stateStore.countFailedJobs()).to.deep.equal({ pending: 0, exhausted: 0 });
+      const critical = stubs["./alerting"].sendAlert
+        .getCalls()
+        .filter((call) => String(call.args[0]).includes("CRITICAL"));
+      expect(critical).to.deep.equal([]);
     });
 
     it("should stop retrying a job after max retries, keeping it as exhausted", async () => {
@@ -1838,7 +1876,7 @@ describe("aiAgentOracle", function () {
       await seedFailedJob();
       const mockedProvider = stubs["./contractUtility"].initializeOracle().provider;
       mockedProvider.getTransactionReceipt.resolves({
-        logs: [{ address: "0xMockedContractAddress", index: 0 }],
+        logs: [{ address: "0x000000000000000000000000000000000000C0dE", index: 0 }],
       });
       const mockedContract = stubs["./contractUtility"].initializeOracle().contract;
       mockedContract.interface.parseLog.throws(
@@ -1917,7 +1955,9 @@ describe("aiAgentOracle", function () {
         await aiAgentOracle.getSessionKey(null, null, "123");
         expect.fail("Should have thrown");
       } catch (error) {
-        expect(error.message).to.include("Could not find Key File");
+        // None sent and none stored: the sender's doing.
+        expect(error.name).to.equal("BadInputError");
+        expect(error.message).to.include("No session key for conversation 123");
       }
     });
   });
@@ -1928,7 +1968,7 @@ describe("aiAgentOracle", function () {
       const conversationId = 123;
       const promptMessageId = 456;
       const answerMessageId = 457;
-      const roflEncryptedKey = "0xencryptedkey";
+      const roflEncryptedKey = "0x656e63727970746564";
 
       const clientPayload = {
         promptText: "Hello world",
@@ -1986,13 +2026,13 @@ describe("aiAgentOracle", function () {
       const conversationId = 123;
       const promptMessageId = 458;
       const answerMessageId = 459;
-      const roflEncryptedKey = "0xencryptedkey";
+      const roflEncryptedKey = "0x656e63727970746564";
 
       const clientPayload = {
         promptText: "Follow up question",
         isNewConversation: false,
         previousMessageId: "msg_457",
-        previousMessageCID: "fake_cid_prev_answer",
+        previousMessageCID: "bafkr6iprevansweraaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       };
 
       const encryptedPayloadString = createEncryptedString(clientPayload, FAKE_SESSION_KEY);
@@ -2049,7 +2089,7 @@ describe("aiAgentOracle", function () {
 
       let thrown;
       await aiAgentOracle
-        .handlePrompt("0xUser", 1, 2, 3, payloadBytes, "0xkey", fakeEvent)
+        .handlePrompt("0xUser", 1, 2, 3, payloadBytes, "0x6b6579", fakeEvent)
         .catch((error) => {
           thrown = error;
         });
@@ -2061,9 +2101,13 @@ describe("aiAgentOracle", function () {
       expect(stubs["./storage/storage"].uploadData.called).to.equal(false);
       const mockedContract = stubs["./contractUtility"].initializeOracle().contract;
       expect(mockedContract.submitAnswer.called).to.equal(false);
+      // The shared ElizaOS stand-in has no agent database, so the agent tier is refused at its
+      // sweep, and that refusal is reported on its own (agent_memory_sweep, covered in
+      // agentMemory.test.js). It is not a report about this run's answer and is left out here.
       const tags = stubs["@sentry/node"].captureException
         .getCalls()
-        .map((call) => call.args[1]?.tags?.site);
+        .map((call) => call.args[1]?.tags?.site)
+        .filter((site) => site !== "agent_memory_sweep");
       // One report per failure, from where the provider failed: the handler adds no second one.
       expect(tags).to.deep.equal(["ai_all_tiers_failed"]);
     });
@@ -2077,7 +2121,7 @@ describe("aiAgentOracle", function () {
         provider: { getNetwork: sinon.stub().resolves({ chainId: 1 }) },
         signer: { address: "0xOracleAddress" },
         contract: {
-          target: "0xMockedContractAddress",
+          target: "0x000000000000000000000000000000000000C0dE",
           submitAnswer: sinon
             .stub()
             .resolves({ wait: () => Promise.resolve({ hash: "0xTxHash" }) }),
@@ -2149,7 +2193,7 @@ describe("aiAgentOracle", function () {
         promptText: "Follow up question",
         isNewConversation: false,
         previousMessageId: "msg_457",
-        previousMessageCID: "fake_cid_prev_answer",
+        previousMessageCID: "bafkr6iprevansweraaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         sessionKey: "0x" + FAKE_SESSION_KEY.toString("hex"),
       };
       const payloadString = JSON.stringify(clientPayload);
@@ -2188,11 +2232,11 @@ describe("aiAgentOracle", function () {
       const promptMessageId = 456;
       const originalAnswerMessageId = 457;
       const newAnswerMessageId = 458;
-      const roflEncryptedKey = "0xkey";
+      const roflEncryptedKey = "0x6b6579";
       const clientPayload = {
         instructions: "Make it shorter",
-        promptMessageCID: "fake_cid_prompt",
-        originalAnswerMessageCID: "fake_cid_prev_answer",
+        promptMessageCID: "bafkr6ipromptaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        originalAnswerMessageCID: "bafkr6iprevansweraaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       };
       const payloadBytes = ethers.toUtf8Bytes(
         createEncryptedString(clientPayload, FAKE_SESSION_KEY),
@@ -2213,7 +2257,7 @@ describe("aiAgentOracle", function () {
         fakeEvent,
       );
 
-      expect(stubs["./storage/storage"].fetchData.calledOnceWith("fake_cid_prev_answer")).to.be
+      expect(stubs["./storage/storage"].fetchData.calledOnceWith("bafkr6iprevansweraaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")).to.be
         .true;
       expect(stubs["./storage/storage"].uploadData.callCount).to.equal(1);
 
@@ -2239,7 +2283,7 @@ describe("aiAgentOracle", function () {
       const originalConversationId = 123;
       const branchPointMessageId = 457;
       const newConversationId = 124;
-      const roflEncryptedKey = "0xkey";
+      const roflEncryptedKey = "0x6b6579";
       const clientPayload = { originalTitle: "My Conversation" };
       const payloadBytes = ethers.toUtf8Bytes(
         createEncryptedString(clientPayload, FAKE_SESSION_KEY),
@@ -2270,16 +2314,81 @@ describe("aiAgentOracle", function () {
       expect(metaCID).to.include("fake_cid_");
     });
 
+    describe("key files", () => {
+      const fakeEvent = (blockNumber) => ({
+        blockNumber,
+        getBlock: () => Promise.resolve({ timestamp: Date.now() }),
+      });
+      const keyUpload = () =>
+        stubs["./storage/storage"].uploadData
+          .getCalls()
+          .find((call) =>
+            (call.args[1] || []).some(
+              (tag) => tag.name === "Content-Type" && tag.value === "application/rofl-key",
+            ),
+          );
+
+      it("names a new conversation's key file after its chain and conversation", async () => {
+        const clientPayload = {
+          promptText: "Hello world",
+          isNewConversation: true,
+          previousMessageId: null,
+          previousMessageCID: null,
+        };
+        const payloadBytes = ethers.toUtf8Bytes(
+          createEncryptedString(clientPayload, FAKE_SESSION_KEY),
+        );
+
+        await aiAgentOracle.handlePrompt(
+          "0xUserAddress",
+          123,
+          456,
+          457,
+          payloadBytes,
+          "0xabcdef01",
+          fakeEvent(1),
+        );
+
+        const [body, tags] = keyUpload().args;
+        expect(tags).to.deep.include({ name: "File-Name", value: "rofl-key-1-123.txt" });
+        expect(body.toString()).to.equal("abcdef01");
+      });
+
+      it("stores a branch's key as hex text, named after its chain and new conversation", async () => {
+        const payloadBytes = ethers.toUtf8Bytes(
+          createEncryptedString({ originalTitle: "My Conversation" }, FAKE_SESSION_KEY),
+        );
+
+        await aiAgentOracle.handleBranch(
+          "0xUser",
+          123,
+          457,
+          124,
+          payloadBytes,
+          "0xabcdef01",
+          fakeEvent(4),
+        );
+
+        const [body, tags] = keyUpload().args;
+        expect(tags).to.deep.include({ name: "File-Name", value: "rofl-key-1-124.txt" });
+        expect(tags).to.deep.include({ name: "SenseAI-Key-For-Conversation", value: "1-124" });
+        // The reader decodes the file as UTF-8 and then as hex, so raw key bytes would not survive.
+        expect(Buffer.isBuffer(body)).to.equal(true);
+        expect(body.toString()).to.equal("abcdef01");
+      });
+    });
+
     it("should handle a metadata update request", async () => {
       const user = "0xUser";
       const conversationId = 123;
-      const roflEncryptedKey = "0xkey";
+      const roflEncryptedKey = "0x6b6579";
       const clientPayload = { title: "A New Title", isDeleted: true };
       const payloadBytes = ethers.toUtf8Bytes(
         createEncryptedString(clientPayload, FAKE_SESSION_KEY),
       );
       const fakeEvent = {
         blockNumber: 5,
+        index: 0,
         getBlock: () => Promise.resolve({ timestamp: Date.now() }),
       };
 
@@ -2308,12 +2417,261 @@ describe("aiAgentOracle", function () {
     });
   });
 
+  describe("metadata updates of one conversation", () => {
+    // A rename and a delete, or one update retried after a later one, must land in the order the
+    // chain emitted them: the file submitted last is the conversation's metadata on every device.
+    const OWNER = "0x1111111111111111111111111111111111111111";
+    const AGENT_ADDRESS = "0x000000000000000000000000000000000000C0dE";
+    const deferred = () => {
+      let resolve;
+      const promise = new Promise((r) => {
+        resolve = r;
+      });
+      return { promise, resolve };
+    };
+    const settle = async () => {
+      for (let i = 0; i < 20; i += 1) await new Promise((r) => setImmediate(r));
+    };
+
+    let contract;
+    let provider;
+    let uploads;
+    // What each uploaded CID holds, decrypted, so a submission can be read back as a title.
+    let uploaded;
+
+    function metadataEvent({ conversationId = 123, title, isDeleted = false, block, index = 0 }) {
+      const payload = ethers.toUtf8Bytes(
+        createEncryptedString({ title, isDeleted }, FAKE_SESSION_KEY),
+      );
+      return {
+        eventName: "MetadataUpdateRequested",
+        args: [OWNER, conversationId, payload, "0x6b6579"],
+        blockNumber: block,
+        index,
+        transactionHash: txHash(`meta-${conversationId}-${block}-${index}`),
+        getBlock: () => Promise.resolve({ timestamp: Math.floor(Date.now() / 1000) }),
+      };
+    }
+
+    /** The titles submitted on chain for a conversation, in the order they were submitted. */
+    function submitted(conversationId = 123) {
+      return contract.submitConversationMetadata
+        .getCalls()
+        .filter((call) => String(call.args[0]) === String(conversationId))
+        .map((call) => uploaded.get(call.args[1]))
+        .map((file) => (file.isDeleted ? `deleted:${file.title}` : file.title));
+    }
+
+    /** Puts a failed event in the retry queue and makes its receipt readable. */
+    async function failedEarlier(event) {
+      await stateStore.enqueueFailedJob({
+        transactionHash: event.transactionHash,
+        logIndex: event.index,
+        eventName: event.eventName,
+        blockNumber: event.blockNumber,
+        delayMs: 0,
+      });
+      provider.getTransactionReceipt.withArgs(event.transactionHash).resolves({
+        logs: [{ address: AGENT_ADDRESS, index: event.index, event }],
+        blockNumber: event.blockNumber,
+        transactionHash: event.transactionHash,
+      });
+    }
+
+    beforeEach(() => {
+      ({ contract, provider } = stubs["./contractUtility"].initializeOracle());
+      contract.isOracle.resolves(true);
+      contract.interface.parseLog.callsFake((log) =>
+        log.event ? { name: log.event.eventName, args: log.event.args } : null,
+      );
+      provider.getBlock.resolves({ timestamp: Math.floor(Date.now() / 1000) });
+      uploaded = new Map();
+      uploads = { inFlight: 0, most: 0, delays: [] };
+      stubs["./storage/storage"].uploadData.callsFake(async (buffer) => {
+        const file = decryptSymmetrically(buffer.toString(), FAKE_SESSION_KEY);
+        const cid = `fake_cid_${uploaded.size}_${file.title}_${file.isDeleted}`;
+        uploaded.set(cid, file);
+        uploads.inFlight += 1;
+        uploads.most = Math.max(uploads.most, uploads.inFlight);
+        const delay = uploads.delays.shift() ?? 0;
+        try {
+          if (typeof delay === "number") await new Promise((r) => setTimeout(r, delay));
+          else await delay;
+        } finally {
+          uploads.inFlight -= 1;
+        }
+        return cid;
+      });
+    });
+
+    it("applies two updates of one batch in chain order when the first upload is slower", async () => {
+      // The rename's upload takes longer than the delete's: run side by side, the rename would be
+      // submitted last and bring the deleted conversation back.
+      uploads.delays.push(60, 0);
+      contract.queryFilter.resolves([
+        metadataEvent({ title: "Renamed", block: 10 }),
+        metadataEvent({ title: "Renamed", isDeleted: true, block: 11 }),
+      ]);
+
+      await aiAgentOracle.processPastEvents(10, 11);
+
+      expect(submitted()).to.deep.equal(["Renamed", "deleted:Renamed"]);
+      expect(uploads.most, "the two updates never ran at once").to.equal(1);
+    });
+
+    it("orders two updates of one block by log index", async () => {
+      uploads.delays.push(60, 0);
+      contract.queryFilter.resolves([
+        metadataEvent({ title: "First", block: 10, index: 1 }),
+        metadataEvent({ title: "Second", block: 10, index: 2 }),
+      ]);
+
+      await aiAgentOracle.processPastEvents(10, 10);
+
+      expect(submitted()).to.deep.equal(["First", "Second"]);
+    });
+
+    it("does not hold up another conversation's update", async () => {
+      const slow = deferred();
+      uploads.delays.push(slow.promise, 0);
+      contract.queryFilter.resolves([
+        metadataEvent({ conversationId: 1, title: "Slow", block: 10 }),
+        metadataEvent({ conversationId: 2, title: "Quick", block: 11 }),
+      ]);
+
+      const scan = aiAgentOracle.processPastEvents(10, 11);
+      await settle();
+      await new Promise((r) => setTimeout(r, 20));
+
+      expect(submitted(2), "the other conversation is answered meanwhile").to.deep.equal(["Quick"]);
+      expect(submitted(1)).to.deep.equal([]);
+      slow.resolve();
+      await scan;
+      expect(submitted(1)).to.deep.equal(["Slow"]);
+    });
+
+    it("skips an older update retried after a newer one has landed, and completes its job", async () => {
+      const rename = metadataEvent({ title: "Renamed", block: 10 });
+      const remove = metadataEvent({ title: "Renamed", isDeleted: true, block: 11 });
+      contract.queryFilter.resolves([remove]);
+      await aiAgentOracle.processPastEvents(11, 11);
+      await failedEarlier(rename);
+      const uploadsBefore = stubs["./storage/storage"].uploadData.callCount;
+
+      await aiAgentOracle.retryFailedJobs();
+
+      expect(submitted()).to.deep.equal(["deleted:Renamed"]);
+      expect(stubs["./storage/storage"].uploadData.callCount, "nothing uploaded").to.equal(
+        uploadsBefore,
+      );
+      expect(await stateStore.countFailedJobs()).to.deep.equal({ pending: 0, exhausted: 0 });
+      expect(stubs["./alerting"].sendAlert.called, "no alert").to.equal(false);
+    });
+
+    it("skips an older update retried after a restart, once a newer one landed before it", async () => {
+      const rename = metadataEvent({ title: "Renamed", block: 10 });
+      const remove = metadataEvent({ title: "Renamed", isDeleted: true, block: 11 });
+      contract.queryFilter.resolves([remove]);
+      await aiAgentOracle.processPastEvents(11, 11);
+      await failedEarlier(rename);
+
+      // A new process: a fresh module, and a store opened again on the same files.
+      const reopened = realStateStore.createFileStateStore({
+        statePath: tempState.statePath,
+        jobsPath: tempState.jobsPath,
+        metadataPath: tempState.metadataPath,
+      });
+      const restarted = withTestKeys(proxyquire("../src/aiAgentOracle", stubs), stubs["./ecies"]);
+      restarted.initForTest({
+        ...stubs["./contractUtility"].initializeOracle(),
+        stateStore: reopened,
+      });
+
+      await restarted.retryFailedJobs();
+
+      expect(submitted()).to.deep.equal(["deleted:Renamed"]);
+      expect(await reopened.countFailedJobs()).to.deep.equal({ pending: 0, exhausted: 0 });
+    });
+
+    it("applies a newer update retried after an older one landed", async () => {
+      const rename = metadataEvent({ title: "Renamed", block: 10 });
+      const remove = metadataEvent({ title: "Renamed", isDeleted: true, block: 11 });
+      contract.queryFilter.resolves([rename]);
+      await aiAgentOracle.processPastEvents(10, 10);
+      await failedEarlier(remove);
+
+      await aiAgentOracle.retryFailedJobs();
+
+      expect(submitted()).to.deep.equal(["Renamed", "deleted:Renamed"]);
+      expect(await stateStore.countFailedJobs()).to.deep.equal({ pending: 0, exhausted: 0 });
+    });
+
+    it("does not submit an update a second time when its range is scanned again", async () => {
+      contract.queryFilter.resolves([metadataEvent({ title: "Renamed", block: 10 })]);
+
+      await aiAgentOracle.processPastEvents(10, 10);
+      await aiAgentOracle.processPastEvents(10, 10);
+
+      expect(submitted()).to.deep.equal(["Renamed"]);
+    });
+
+    it("sends an update to the retry queue when the order record cannot be read", async () => {
+      sinon.stub(stateStore, "lastMetadataUpdate").rejects(new Error("connection terminated"));
+      const rename = metadataEvent({ title: "Renamed", block: 10 });
+
+      await aiAgentOracle.handleAndRecord(
+        "MetadataUpdateRequested",
+        aiAgentOracle.handleMetadataUpdate,
+        ...rename.args,
+        rename,
+      );
+
+      expect(submitted()).to.deep.equal([]);
+      expect(await stateStore.countFailedJobs()).to.deep.equal({ pending: 1, exhausted: 0 });
+    });
+
+    it("keeps an update that landed even when its position cannot be recorded", async () => {
+      sinon.stub(stateStore, "recordMetadataUpdate").rejects(new Error("connection terminated"));
+      const sentry = stubs["@sentry/node"].captureException;
+      const remove = metadataEvent({ title: "Renamed", isDeleted: true, block: 11 });
+      const rename = metadataEvent({ title: "Renamed", block: 10 });
+
+      await aiAgentOracle.handleMetadataUpdate(...remove.args, remove);
+
+      sinon.assert.calledWithMatch(sentry, sinon.match.any, {
+        tags: { site: "metadata_order_record" },
+      });
+      // Not lost in this process: an older update met afterwards is still skipped.
+      await aiAgentOracle.handleMetadataUpdate(...rename.args, rename);
+      expect(submitted()).to.deep.equal(["deleted:Renamed"]);
+    });
+
+    it("refuses an update whose position on the chain cannot be read", async () => {
+      const event = { ...metadataEvent({ title: "Renamed", block: 10 }), index: undefined };
+
+      let error;
+      try {
+        await aiAgentOracle.handleMetadataUpdate(...event.args, event);
+      } catch (e) {
+        error = e;
+      }
+
+      expect(error?.message).to.match(/position/);
+      expect(submitted()).to.deep.equal([]);
+    });
+  });
+
   describe("branch titles stay within the title limit", () => {
     // The validator's title limit, written out so these tests do not depend on how it is named.
     const MAX_TITLE_LENGTH = 100;
     const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
     const encrypted = (obj) => ethers.toUtf8Bytes(createEncryptedString(obj, FAKE_SESSION_KEY));
-    const event = () => ({ blockNumber: 4, getBlock: () => Promise.resolve({ timestamp: Date.now() }) });
+    let eventBlock = 2000;
+    const event = () => ({
+      blockNumber: (eventBlock += 1),
+      index: 0,
+      getBlock: () => Promise.resolve({ timestamp: Date.now() }),
+    });
 
     /** Branches a conversation titled `originalTitle` and gives back the title the oracle wrote. */
     async function branchOf(originalTitle) {
@@ -2325,7 +2683,7 @@ describe("aiAgentOracle", function () {
         457,
         124,
         encrypted({ originalTitle }),
-        "0xkey",
+        "0x6b6579",
         event(),
       );
       const titles = upload
@@ -2390,7 +2748,7 @@ describe("aiAgentOracle", function () {
         "0xUser",
         124,
         encrypted({ title: written, isDeleted: true }),
-        "0xkey",
+        "0x6b6579",
         event(),
       );
 
@@ -2403,7 +2761,7 @@ describe("aiAgentOracle", function () {
       const tooLong = `Branch of ${"t".repeat(MAX_TITLE_LENGTH + 1)}`;
 
       const thrown = await aiAgentOracle
-        .handleBranch("0xUser", 123, 457, 124, encrypted({ originalTitle: tooLong }), "0xkey", event())
+        .handleBranch("0xUser", 123, 457, 124, encrypted({ originalTitle: tooLong }), "0x6b6579", event())
         .then(
           () => undefined,
           (error) => error,
@@ -2421,7 +2779,13 @@ describe("aiAgentOracle", function () {
       await require("../src/inboundPrompt").initInboundPrompt();
     });
     const encrypted = (obj) => ethers.toUtf8Bytes(createEncryptedString(obj, FAKE_SESSION_KEY));
-    const event = () => ({ blockNumber: 1, getBlock: () => Promise.resolve({ timestamp: Date.now() }) });
+    // Each event later on the chain than the last: a metadata update is applied in chain order.
+    let eventBlock = 1000;
+    const event = () => ({
+      blockNumber: (eventBlock += 1),
+      index: 0,
+      getBlock: () => Promise.resolve({ timestamp: Date.now() }),
+    });
     const components = () => stubs["./contractUtility"].initializeOracle();
 
     /**
@@ -2467,7 +2831,7 @@ describe("aiAgentOracle", function () {
           "0xUser",
           77,
           encrypted({ title: "Next", isDeleted: false }),
-          "0xkey",
+          "0x6b6579",
           event(),
         ),
       );
@@ -2491,7 +2855,7 @@ describe("aiAgentOracle", function () {
               previousMessageId: null,
               previousMessageCID: null,
             }),
-            "0xkey",
+            "0x6b6579",
             event(),
           ),
       },
@@ -2507,10 +2871,10 @@ describe("aiAgentOracle", function () {
             458,
             encrypted({
               instructions: "shorter",
-              promptMessageCID: "cid-prompt",
-              originalAnswerMessageCID: "cid-answer",
+              promptMessageCID: "bafkr6ipromptaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              originalAnswerMessageCID: "bafkr6iprevansweraaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             }),
-            "0xkey",
+            "0x6b6579",
             event(),
           ),
       },
@@ -2524,7 +2888,7 @@ describe("aiAgentOracle", function () {
             457,
             124,
             encrypted({ originalTitle: "Mine" }),
-            "0xkey",
+            "0x6b6579",
             event(),
           ),
       },
@@ -2536,7 +2900,7 @@ describe("aiAgentOracle", function () {
             "0xUser",
             123,
             encrypted({ title: "T", isDeleted: false }),
-            "0xkey",
+            "0x6b6579",
             event(),
           ),
       },
@@ -2608,7 +2972,7 @@ describe("aiAgentOracle", function () {
       const conversationId = 123;
       const promptMessageId = 456;
       const answerMessageId = 457;
-      const roflEncryptedKey = "0xkey";
+      const roflEncryptedKey = "0x6b6579";
 
       const clientPayload = { promptText: "This will fail", isNewConversation: true };
       const payloadBytes = ethers.toUtf8Bytes(
@@ -2665,7 +3029,7 @@ describe("aiAgentOracle", function () {
         blockNumber: 56696323,
         transactionHash: txHash("service-unavailable"),
         index: 7,
-        args: ["0xUser", 281, 619, 620, payloadBytes, "0xkey"],
+        args: ["0xUser", 281, 619, 620, payloadBytes, "0x6b6579"],
         getBlock: () => Promise.resolve({ timestamp: Date.now() }),
       };
       await aiAgentOracle.handleAndRecord(
@@ -2695,7 +3059,7 @@ describe("aiAgentOracle", function () {
         blockNumber: 200,
         transactionHash: txHash("no-model-answer"),
         index: 3,
-        args: ["0xUser", 77, 78, 79, payloadBytes, "0xkey"],
+        args: ["0xUser", 77, 78, 79, payloadBytes, "0x6b6579"],
         getBlock: () => Promise.resolve({ timestamp: Date.now() }),
       };
 
@@ -2720,15 +3084,18 @@ describe("aiAgentOracle", function () {
     });
 
     it("should send a critical alert for a non-retryable error", async () => {
-      // Simulate a fatal error like a decryption failure.
-      stubs["./ecies"].eciesDecrypt.rejects(new Error("Decryption failed"));
+      // A failure of the oracle's own decryption (its runtime reports it with a code), which is
+      // not the sender's doing.
+      stubs["./ecies"].eciesDecrypt.rejects(
+        Object.assign(new Error("Decryption failed"), { code: "ERR_CRYPTO_OPERATION_FAILED" }),
+      );
 
       const user = "0xUser";
       const conversationId = 1;
       const promptMessageId = 2;
       const answerMessageId = 3;
       const payload = "0xpayload";
-      const roflEncryptedKey = "0xkey";
+      const roflEncryptedKey = "0x6b6579";
 
       const fakeEvent = {
         blockNumber: 101,
@@ -2750,6 +3117,439 @@ describe("aiAgentOracle", function () {
       expect(await stateStore.countFailedJobs()).to.deep.equal({ pending: 0, exhausted: 0 });
     });
 
+    // A prompt's wrapped session key and its payload bytes are the sender's. Read with the
+    // oracle's own healthy key, anything malformed in them is bad input: dropped, with no fatal
+    // alert, no Sentry event and no `answer_failed`, however many such prompts are sent. A wrap
+    // that cannot be opened is also what every prompt looks like when the dApp wraps to a key the
+    // oracle does not hold, so that one case is said once an hour, never once per prompt.
+    describe("a wrapped key or payload the sender got wrong", () => {
+      const realEcies = require("../src/ecies");
+
+      const oraclePublicKey = () => realEcies.publicKeyFromPrivateKey(process.env.PRIVATE_KEY);
+      const wrap = (key) => realEcies.eciesEncrypt(oraclePublicKey(), key);
+      const validPayload = () =>
+        ethers.toUtf8Bytes(
+          createEncryptedString(
+            { promptText: "hello", isNewConversation: true, previousMessageCID: null },
+            FAKE_SESSION_KEY,
+          ),
+        );
+
+      const cases = {
+        "a version byte other than 1": async () => {
+          const blob = await wrap(FAKE_SESSION_KEY);
+          blob[0] = 0x02;
+          return { blob, payload: validPayload() };
+        },
+        "a wrap too short to hold a key": async () => ({
+          blob: Buffer.concat([Buffer.from([0x01]), crypto.randomBytes(92)]),
+          payload: validPayload(),
+        }),
+        "a public key that is not a point on the curve": async () => ({
+          blob: Buffer.concat([
+            Buffer.from([0x01, 0x04]),
+            Buffer.alloc(64, 0xff),
+            crypto.randomBytes(12 + 48),
+          ]),
+          payload: validPayload(),
+        }),
+        "a wrap whose authentication tag does not match": async () => {
+          const blob = await wrap(FAKE_SESSION_KEY);
+          blob[blob.length - 1] ^= 0x01;
+          return { blob, payload: validPayload() };
+        },
+        "a well-formed wrap of a 16-byte key": async () => ({
+          blob: await wrap(crypto.randomBytes(16)),
+          payload: validPayload(),
+        }),
+        "payload bytes that are not UTF-8": async () => ({
+          blob: await wrap(FAKE_SESSION_KEY),
+          payload: Uint8Array.from([0x41, 0xff, 0xfe, 0x2e, 0x42]),
+        }),
+      };
+
+      const NOTICE = /Requests Could( Not)? Be Read$/;
+      // The line of the notice each case is counted on.
+      const COUNTED_AS = {
+        "a version byte other than 1": /did not open: 1/,
+        "a wrap too short to hold a key": /did not open: 1/,
+        "a public key that is not a point on the curve": /did not open: 1/,
+        "a wrap whose authentication tag does not match": /did not open: 1/,
+        "a well-formed wrap of a 16-byte key": /not 32 bytes: 1/,
+        "payload bytes that are not UTF-8": /not UTF-8 text: 1/,
+      };
+
+      for (const [name, build] of Object.entries(cases)) {
+        it(`drops ${name} as bad input, with no fatal alert and no Sentry event`, async () => {
+          stubs["./ecies"].eciesDecrypt.callsFake(realEcies.eciesDecrypt);
+          const recordAnswerActivity = sinon.stub().resolves();
+          const mod = withTestKeys(
+            proxyquire("../src/aiAgentOracle", {
+              ...stubs,
+              "./answerActivity": { recordAnswerActivity },
+            }),
+            stubs["./ecies"],
+          );
+          mod.initForTest({ ...stubs["./contractUtility"].initializeOracle(), stateStore });
+          const { blob, payload } = await build();
+          const fakeEvent = {
+            blockNumber: 104,
+            transactionHash: txHash(`bad-input-${name}`),
+            index: 0,
+            args: ["0xUser", 1, 2, 3, payload, ethers.hexlify(blob)],
+            getBlock: () => Promise.resolve({ timestamp: Math.floor(Date.now() / 1000) }),
+          };
+
+          await mod.handleAndRecord("PromptSubmitted", mod.handlePrompt, ...fakeEvent.args, fakeEvent);
+
+          const calls = stubs["./alerting"].sendAlert.getCalls();
+          expect(calls, "the counted notice and nothing else").to.have.lengthOf(1);
+          expect(String(calls[0].args[0])).to.match(NOTICE);
+          expect(String(calls[0].args[0])).to.not.match(/^CRITICAL/);
+          expect(String(calls[0].args[1])).to.match(COUNTED_AS[name]);
+          expect(stubs["@sentry/node"].captureException.called, "no Sentry event").to.be.false;
+          expect(
+            recordAnswerActivity.getCalls().filter((c) => c.args[0]?.kind === "answer_failed"),
+            "no answer_failed",
+          ).to.have.lengthOf(0);
+          expect(await stateStore.countFailedJobs()).to.deep.equal({ pending: 0, exhausted: 0 });
+          expect(
+            stubs["./contractUtility"].initializeOracle().contract.submitAnswer.called,
+          ).to.be.false;
+        });
+      }
+
+      describe("the counted notice", () => {
+        const HOUR = 60 * 60 * 1000;
+        let clock;
+        let mod;
+        let sequence;
+
+        beforeEach(() => {
+          stubs["./ecies"].eciesDecrypt.callsFake(realEcies.eciesDecrypt);
+          clock = { ms: 1_000_000 };
+          sequence = 0;
+          mod = withTestKeys(proxyquire("../src/aiAgentOracle", stubs), stubs["./ecies"]);
+          mod.initForTest({
+            ...stubs["./contractUtility"].initializeOracle(),
+            stateStore,
+            monotonicNow: () => clock.ms,
+          });
+        });
+
+        async function send(blob, payload) {
+          sequence += 1;
+          const fakeEvent = {
+            blockNumber: 300 + sequence,
+            transactionHash: txHash(`counted-${sequence}`),
+            index: 0,
+            args: ["0xUser", 1, 2, 3, payload, ethers.hexlify(blob)],
+            getBlock: () => Promise.resolve({ timestamp: Math.floor(Date.now() / 1000) }),
+          };
+          await mod.handleAndRecord("PromptSubmitted", mod.handlePrompt, ...fakeEvent.args, fakeEvent);
+        }
+        const unopened = async () =>
+          send(...Object.values(await cases["a wrap whose authentication tag does not match"]()));
+        // Opens and decodes, then fails the schema: read, though not answered.
+        const readButNotAnswered = async () =>
+          send(
+            await wrap(FAKE_SESSION_KEY),
+            ethers.toUtf8Bytes(createEncryptedString({}, FAKE_SESSION_KEY)),
+          );
+        const notices = () =>
+          stubs["./alerting"].sendAlert
+            .getCalls()
+            .filter((c) => NOTICE.test(String(c.args[0])))
+            .map((c) => ({ title: String(c.args[0]), message: String(c.args[1]) }));
+
+        it("is sent once an hour however many prompts cannot be read, and not before", async () => {
+          await unopened();
+          await unopened();
+          await unopened();
+          expect(notices(), "the first, at once").to.have.lengthOf(1);
+
+          clock.ms += HOUR - 1;
+          await unopened();
+          expect(notices(), "held inside the hour").to.have.lengthOf(1);
+
+          clock.ms += 1;
+          await unopened();
+          expect(notices(), "sent again at the hour").to.have.lengthOf(2);
+        });
+
+        it("costs the event nothing when the notice cannot be sent", async () => {
+          stubs["./alerting"].sendAlert.rejects(new Error("alert channel down"));
+          try {
+            await unopened(); // dropped; its notice fails to send
+            clock.ms += HOUR;
+            await readButNotAnswered();
+            await unopened();
+            await readButNotAnswered(); // a handled event with a notice due
+          } finally {
+            stubs["./alerting"].sendAlert.resolves();
+          }
+
+          expect(await stateStore.countFailedJobs()).to.deep.equal({ pending: 0, exhausted: 0 });
+        });
+
+        it("is CRITICAL when none was read in the hour and three or more could not be", async () => {
+          await unopened(); // the first notice, which resets the counts
+          await unopened();
+          await unopened();
+          clock.ms += HOUR;
+          await unopened();
+
+          const [, second] = notices();
+          expect(second.title).to.match(/^CRITICAL: /);
+          expect(second.message).to.include("Requests read since the last notice: 0");
+          expect(second.message).to.include("Requests that could not be read: 3");
+          expect(second.message).to.match(/oracle public key/);
+          expect(`${second.title}\n${second.message}`).to.not.match(/0x[0-9a-f]{8,}/i);
+        });
+
+        it("is a plain notice when prompts were also read in the hour", async () => {
+          await unopened();
+          await readButNotAnswered();
+          await unopened();
+          await unopened();
+          clock.ms += HOUR;
+          await unopened();
+
+          const [, second] = notices();
+          expect(second.title).to.not.match(/^CRITICAL/);
+          expect(second.message).to.include("Requests read since the last notice: 1");
+          expect(second.message).to.include("Requests that could not be read: 3");
+        });
+
+        it("counts an event with no wrapped key and no stored key file", async () => {
+          stubs["./storage/storage"].queryTransactionByTags.resolves(null);
+          await send(Buffer.alloc(0), ethers.toUtf8Bytes("x"));
+
+          expect(notices()[0].message).to.match(/none stored: 1/);
+        });
+      });
+
+      // The read count is kept where each handler has both the session key and the payload text.
+      describe("prompts read, in every handler", () => {
+        const HANDLERS = {
+          RegenerationRequested: { handler: "handleRegeneration", before: ["0xUser", 1, 2, 3, 4] },
+          BranchRequested: { handler: "handleBranch", before: ["0xUser", 1, 2, 9] },
+          MetadataUpdateRequested: { handler: "handleMetadataUpdate", before: ["0xUser", 1] },
+          PromptSubmitted: { handler: "handlePrompt", before: ["0xUser", 1, 2, 3] },
+        };
+
+        for (const [eventName, { handler, before }] of Object.entries(HANDLERS)) {
+          it(`${eventName}: a prompt whose key and payload were read is counted as read`, async () => {
+            stubs["./ecies"].eciesDecrypt.callsFake(realEcies.eciesDecrypt);
+            const mod = withTestKeys(proxyquire("../src/aiAgentOracle", stubs), stubs["./ecies"]);
+            mod.initForTest({ ...stubs["./contractUtility"].initializeOracle(), stateStore });
+            const run = async (blob, payload, label) => {
+              const args = [...before, payload, ethers.hexlify(blob)];
+              await mod.handleAndRecord(eventName, mod[handler], ...args, {
+                blockNumber: 400,
+                transactionHash: txHash(`${eventName}-${label}`),
+                index: 0,
+                args,
+                getBlock: () => Promise.resolve({ timestamp: Math.floor(Date.now() / 1000) }),
+              });
+            };
+            // Read, then refused by the schema: no notice, nothing could not be read.
+            await run(
+              await wrap(FAKE_SESSION_KEY),
+              ethers.toUtf8Bytes(createEncryptedString({}, FAKE_SESSION_KEY)),
+              "read",
+            );
+            const blob = await wrap(FAKE_SESSION_KEY);
+            blob[blob.length - 1] ^= 0x01;
+            await run(blob, ethers.toUtf8Bytes("x"), "unread");
+
+            const [notice] = stubs["./alerting"].sendAlert
+              .getCalls()
+              .filter((c) => NOTICE.test(String(c.args[0])));
+            expect(String(notice.args[1])).to.include("Requests read since the last notice: 1");
+          });
+        }
+      });
+
+      it("still alerts when the oracle has no decryption key of its own", async () => {
+        const mod = proxyquire("../src/aiAgentOracle", stubs);
+        mod.initForTest({ ...stubs["./contractUtility"].initializeOracle(), stateStore });
+        const blob = await wrap(FAKE_SESSION_KEY);
+        const fakeEvent = {
+          blockNumber: 105,
+          transactionHash: txHash("no-oracle-key"),
+          index: 0,
+          args: ["0xUser", 1, 2, 3, validPayload(), ethers.hexlify(blob)],
+          getBlock: () => Promise.resolve({ timestamp: Math.floor(Date.now() / 1000) }),
+        };
+
+        await mod.handleAndRecord("PromptSubmitted", mod.handlePrompt, ...fakeEvent.args, fakeEvent);
+
+        sinon.assert.calledWithMatch(stubs["./alerting"].sendAlert, "CRITICAL: Oracle Fatal Error");
+      });
+    });
+
+    // Every handler reads its session key the same way. What the sender controls is the wrap; an
+    // event with none falls back to the conversation's stored key file, which the oracle wrote.
+    describe("reading the session key, in every handler", () => {
+      const realEcies = require("../src/ecies");
+      const wrap = (key) =>
+        realEcies.eciesEncrypt(realEcies.publicKeyFromPrivateKey(process.env.PRIVATE_KEY), key);
+      const somePayload = () =>
+        ethers.toUtf8Bytes(createEncryptedString({ promptText: "hello" }, FAKE_SESSION_KEY));
+
+      // Each handler's arguments before its payload and wrapped key.
+      const HANDLERS = {
+        PromptSubmitted: { handler: "handlePrompt", before: ["0xUser", 1, 2, 3] },
+        RegenerationRequested: { handler: "handleRegeneration", before: ["0xUser", 1, 2, 3, 4] },
+        BranchRequested: { handler: "handleBranch", before: ["0xUser", 1, 2, 9] },
+        MetadataUpdateRequested: { handler: "handleMetadataUpdate", before: ["0xUser", 1] },
+      };
+
+      function load() {
+        stubs["./ecies"].eciesDecrypt.callsFake(realEcies.eciesDecrypt);
+        const recordAnswerActivity = sinon.stub().resolves();
+        const mod = withTestKeys(
+          proxyquire("../src/aiAgentOracle", {
+            ...stubs,
+            "./answerActivity": { recordAnswerActivity },
+          }),
+          stubs["./ecies"],
+        );
+        mod.initForTest({ ...stubs["./contractUtility"].initializeOracle(), stateStore });
+        return { mod, recordAnswerActivity };
+      }
+
+      async function handle(mod, eventName, wrapped, label) {
+        const { handler, before } = HANDLERS[eventName];
+        const args = [...before, somePayload(), wrapped];
+        const fakeEvent = {
+          blockNumber: 120,
+          transactionHash: txHash(`${eventName}-${label}`),
+          index: 0,
+          args,
+          getBlock: () => Promise.resolve({ timestamp: Math.floor(Date.now() / 1000) }),
+        };
+        await mod.handleAndRecord(eventName, mod[handler], ...args, fakeEvent);
+      }
+
+      async function expectDroppedAsBadInput(recordAnswerActivity) {
+        const titles = stubs["./alerting"].sendAlert.getCalls().map((c) => String(c.args[0]));
+        expect(titles.filter((t) => t.startsWith("CRITICAL")), "no critical alert").to.deep.equal(
+          [],
+        );
+        expect(stubs["@sentry/node"].captureException.called, "no Sentry event").to.be.false;
+        expect(
+          recordAnswerActivity.getCalls().filter((c) => c.args[0]?.kind === "answer_failed"),
+          "no failure record",
+        ).to.have.lengthOf(0);
+        expect(await stateStore.countFailedJobs(), "no retry").to.deep.equal({
+          pending: 0,
+          exhausted: 0,
+        });
+      }
+
+      for (const eventName of Object.keys(HANDLERS)) {
+        it(`${eventName}: drops a wrap that does not open as bad input`, async () => {
+          const { mod, recordAnswerActivity } = load();
+          const blob = await wrap(FAKE_SESSION_KEY);
+          blob[blob.length - 1] ^= 0x01;
+
+          await handle(mod, eventName, ethers.hexlify(blob), "unopened");
+
+          await expectDroppedAsBadInput(recordAnswerActivity);
+        });
+
+        it(`${eventName}: drops an event with no wrapped key and no stored key file as bad input`, async () => {
+          const { mod, recordAnswerActivity } = load();
+          stubs["./storage/storage"].queryTransactionByTags.resolves(null);
+
+          await handle(mod, eventName, "0x", "no-key");
+
+          await expectDroppedAsBadInput(recordAnswerActivity);
+          expect(stubs["./storage/storage"].queryTransactionByTags.called, "the lookup ran").to.be
+            .true;
+        });
+      }
+
+      it("does not drop an event with no wrapped key when the key-file lookup itself fails", async () => {
+        const { mod } = load();
+        stubs["./storage/storage"].queryTransactionByTags.rejects(
+          new RetryableError("storage is unreachable"),
+        );
+
+        await handle(mod, "PromptSubmitted", "0x", "lookup-failed");
+
+        expect(await stateStore.countFailedJobs(), "queued for retry").to.deep.equal({
+          pending: 1,
+          exhausted: 0,
+        });
+      });
+
+      it("stays fatal when a stored key file is found but does not open: the oracle wrote it", async () => {
+        const { mod } = load();
+        const stored = await wrap(FAKE_SESSION_KEY);
+        stored[stored.length - 1] ^= 0x01;
+        stubs["./storage/storage"].queryTransactionByTags.resolves("stored-key-file-cid");
+        stubs["./storage/storage"].fetchData.resolves(stored.toString("hex"));
+
+        await handle(mod, "PromptSubmitted", "0x", "stored-key-unopened");
+
+        sinon.assert.calledWithMatch(stubs["./alerting"].sendAlert, "CRITICAL: Oracle Fatal Error");
+      });
+    });
+
+    it("sends the processing lag alert once for a run of lagging events, not once per event", async () => {
+      const handler = sinon.stub().resolves();
+      const hourOld = Math.floor(Date.now() / 1000) - 60 * 60;
+      for (const index of [0, 1, 2]) {
+        const fakeEvent = {
+          blockNumber: 200 + index,
+          transactionHash: txHash(`lagging-${index}`),
+          index,
+          getBlock: () => Promise.resolve({ timestamp: hourOld }),
+        };
+        await aiAgentOracle.handleAndRecord("PromptSubmitted", handler, fakeEvent);
+      }
+
+      expect(handler.callCount, "every event is still handled").to.equal(3);
+      const lagAlerts = stubs["./alerting"].sendAlert
+        .getCalls()
+        .filter((c) => String(c.args[0]).includes("Processing Lag"));
+      expect(lagAlerts).to.have.lengthOf(1);
+    });
+
+    it("sends the processing lag alert again ten minutes later, and not before", async () => {
+      const clock = { ms: 1_000_000 };
+      aiAgentOracle.initForTest({
+        ...stubs["./contractUtility"].initializeOracle(),
+        stateStore,
+        monotonicNow: () => clock.ms,
+      });
+      const handler = sinon.stub().resolves();
+      const hourOld = Math.floor(Date.now() / 1000) - 60 * 60;
+      const lagAlertCount = () =>
+        stubs["./alerting"].sendAlert
+          .getCalls()
+          .filter((c) => String(c.args[0]).includes("Processing Lag")).length;
+      const lagging = (index) =>
+        aiAgentOracle.handleAndRecord("PromptSubmitted", handler, {
+          blockNumber: 210 + index,
+          transactionHash: txHash(`lagging-again-${index}`),
+          index,
+          getBlock: () => Promise.resolve({ timestamp: hourOld }),
+        });
+
+      await lagging(0);
+      expect(lagAlertCount(), "the first").to.equal(1);
+      clock.ms += 10 * 60 * 1000 - 1;
+      await lagging(1);
+      expect(lagAlertCount(), "held inside ten minutes").to.equal(1);
+      clock.ms += 1;
+      await lagging(2);
+      expect(lagAlertCount(), "sent again at ten minutes").to.equal(2);
+    });
+
     it("queues an event for retry when the provider refuses a request made while handling it", async () => {
       // Reading the event's block is a provider request like any other, and the provider
       // refusing it says nothing about the event: a paid prompt must not be dropped for it.
@@ -2757,7 +3557,7 @@ describe("aiAgentOracle", function () {
         blockNumber: 102,
         transactionHash: txHash("provider-refused"),
         index: 0,
-        args: ["0xUser", 1, 2, 3, "0xpayload", "0xkey"],
+        args: ["0xUser", 1, 2, 3, "0xpayload", "0x6b6579"],
         // 500: nothing in its message is on the legacy list of retried words.
         getBlock: () => Promise.reject(refusedByProvider(500, "Internal Server Error")),
       };
@@ -2782,7 +3582,7 @@ describe("aiAgentOracle", function () {
           blockNumber: 103,
           transactionHash: txHash(`provider-${code}`),
           index: 0,
-          args: ["0xUser", 1, 2, 3, "0xpayload", "0xkey"],
+          args: ["0xUser", 1, 2, 3, "0xpayload", "0x6b6579"],
           getBlock: () => Promise.reject(Object.assign(new Error("request failed"), { code })),
         };
 
@@ -2814,7 +3614,7 @@ describe("aiAgentOracle", function () {
         blockNumber: 104,
         transactionHash: txHash(name),
         index: 0,
-        args: ["0xUser", 1, 2, 3, "0xpayload", "0xkey"],
+        args: ["0xUser", 1, 2, 3, "0xpayload", "0x6b6579"],
         getBlock: () => Promise.resolve({ timestamp: Date.now() }),
         error,
       });
@@ -2828,8 +3628,11 @@ describe("aiAgentOracle", function () {
         );
 
       it("is not printed or put in an alert when the error is fatal", async () => {
+        // With a runtime code, so it is the oracle's fault and not the sender's.
         stubs["./ecies"].eciesDecrypt.rejects(
-          new Error(`Decryption service at ${ADDRESS} refused`),
+          Object.assign(new Error(`Decryption service at ${ADDRESS} refused`), {
+            code: "ERR_CRYPTO_OPERATION_FAILED",
+          }),
         );
 
         await handle(eventFailingWith("fatal-with-address"));
@@ -2874,7 +3677,7 @@ describe("aiAgentOracle", function () {
           3,
           4,
           "0xpayload",
-          "0xkey",
+          "0x6b6579",
           event,
         );
 
@@ -3035,6 +3838,477 @@ describe("aiAgentOracle", function () {
       expect(history).to.have.lengthOf(limit);
       // The oldest message should be the 6th one in the chain (25 - 20 + 1)
       expect(history[0].content).to.equal("Message 6");
+    });
+  });
+
+  describe("history fetches are bounded", () => {
+    const errors = require("../src/errors");
+    const idFor = (n) =>
+      `bafkr6i${String(n)
+        // Not "a" for 0, the padding letter: idFor(10) must not be idFor(1).
+        .replace(/\d/g, (d) => "bcdefghijk"[d])
+        .padEnd(52, "a")}`;
+    const OTHER_KEY = crypto.randomBytes(32);
+    const message = (content, parentCID) => ({ role: "user", content, parentCID });
+    const fetchStub = () => stubs["./storage/storage"].fetchData;
+
+    function chain(length, contentFor = (i) => `Message ${i}`) {
+      for (let i = 1; i <= length; i += 1) {
+        fetchStub()
+          .withArgs(idFor(i))
+          .resolves(
+            createEncryptedString(
+              message(contentFor(i), i > 1 ? idFor(i - 1) : null),
+              FAKE_SESSION_KEY,
+            ),
+          );
+      }
+    }
+
+    // Refused at a file's own limit (not at what the walk has left).
+    function oversized() {
+      const limitBytes = aiAgentOracle.HISTORY_LIMITS.fileBytes;
+      return new errors.StoredFileTooLargeError({ limitBytes, bytesRead: limitBytes + 1 });
+    }
+
+    function callsFor(id) {
+      return fetchStub()
+        .getCalls()
+        .filter((call) => call.args[0] === id);
+    }
+
+    it("refuses the prompt as bad input when a file in the chain is over the file limit", async () => {
+      chain(1);
+      fetchStub()
+        .withArgs(idFor(2))
+        .resolves(createEncryptedString(message("newest", idFor(1)), FAKE_SESSION_KEY));
+      fetchStub().withArgs(idFor(1)).rejects(oversized());
+
+      let refused;
+      try {
+        await aiAgentOracle.reconstructHistory(idFor(2), FAKE_SESSION_KEY);
+      } catch (error) {
+        refused = error;
+      }
+
+      expect(refused, "the walk refused").to.be.an("error");
+      expect(errors.isBadInputError(refused)).to.equal(true);
+    });
+
+    it("ends the walk at a fetch that timed out, keeping the newer messages it read", async () => {
+      fetchStub()
+        .withArgs(idFor(2))
+        .resolves(createEncryptedString(message("newest", idFor(1)), FAKE_SESSION_KEY));
+      fetchStub()
+        .withArgs(idFor(1))
+        .rejects(new errors.StoredFileTimeoutError({ timeoutMs: 30000 }));
+
+      const history = await aiAgentOracle.reconstructHistory(idFor(2), FAKE_SESSION_KEY);
+
+      expect(history).to.deep.equal([{ role: "user", content: "newest" }]);
+    });
+
+    it("ends the walk, keeping what it read, once its own time is spent", async () => {
+      const limits = aiAgentOracle.HISTORY_LIMITS;
+      const bodies = new Map();
+      for (let n = 1; n <= 10; n += 1) {
+        bodies.set(
+          idFor(n),
+          createEncryptedString(
+            message(`Message ${n}`, n > 1 ? idFor(n - 1) : null),
+            FAKE_SESSION_KEY,
+          ),
+        );
+      }
+      // Each fetch takes 40 s of the walk's clock.
+      let now = 1_000_000;
+      sinon.stub(Date, "now").callsFake(() => now);
+      fetchStub().callsFake(async (id) => {
+        now += 40_000;
+        return bodies.get(id);
+      });
+
+      const history = await aiAgentOracle.reconstructHistory(idFor(10), FAKE_SESSION_KEY);
+
+      const fetches = Math.ceil(limits.walkMs / 40_000);
+      expect(fetchStub().callCount).to.equal(fetches);
+      expect(history).to.have.lengthOf(fetches);
+      expect(history[history.length - 1].content).to.equal("Message 10");
+      // The last fetch was given only what was left of the walk's time.
+      const lastTimeout = fetchStub().lastCall.args[1].timeoutMs;
+      expect(lastTimeout).to.equal(limits.walkMs - (fetches - 1) * 40_000);
+    });
+
+    it("gives every fetch of a long chain of small files the walk's remaining bytes and time", async () => {
+      const limits = aiAgentOracle.HISTORY_LIMITS;
+      chain(limits.files + 5);
+
+      const history = await aiAgentOracle.reconstructHistory(
+        idFor(limits.files + 5),
+        FAKE_SESSION_KEY,
+      );
+
+      expect(history).to.have.lengthOf(limits.files);
+      const calls = fetchStub().getCalls();
+      expect(calls).to.have.lengthOf(limits.files);
+      let previousBytes = Infinity;
+      for (const call of calls) {
+        const { maxBytes, timeoutMs } = call.args[1];
+        expect(maxBytes).to.be.at.most(limits.fileBytes).and.at.most(previousBytes);
+        expect(timeoutMs).to.be.above(0).and.at.most(limits.fileMs);
+        previousBytes = maxBytes;
+      }
+    });
+
+    it("ends a walk served from the cache once its time is spent, as it does one from storage", async () => {
+      const limits = aiAgentOracle.HISTORY_LIMITS;
+      chain(10);
+      // First walk: every file fetched once, and cached.
+      await aiAgentOracle.reconstructHistory(idFor(10), FAKE_SESSION_KEY);
+      const fetchesBefore = fetchStub().callCount;
+      // Second walk: every reading of the clock is 40 s later than the one before.
+      let now = 1_000_000;
+      sinon.stub(Date, "now").callsFake(() => {
+        now += 40_000;
+        return now;
+      });
+
+      const history = await aiAgentOracle.reconstructHistory(idFor(10), FAKE_SESSION_KEY);
+
+      expect(fetchStub().callCount, "served from the cache").to.equal(fetchesBefore);
+      expect(history.length).to.be.at.least(1).and.below(10);
+      expect(history[history.length - 1].content).to.equal("Message 10");
+      expect(history.length).to.be.at.most(Math.ceil(limits.walkMs / 40_000));
+    });
+
+    it("stops the walk, keeping what it read, once the bytes for one prompt are spent", async () => {
+      const limits = aiAgentOracle.HISTORY_LIMITS;
+      // Sealed, a file of this size is about 70% of the file limit. The bulk is in a field the
+      // walk does not hand on (as an answer's reasoning is), so the contents' own budget does
+      // not bind first.
+      const padded = (parentCID) => ({
+        ...message("short", parentCID),
+        reasoning: "x".repeat(Math.floor(limits.fileBytes * 0.5)),
+      });
+      const fileChars = createEncryptedString(padded(null), FAKE_SESSION_KEY).length;
+      const fits = Math.floor(limits.walkBytes / fileChars);
+      expect(fits, "the test's files fit the walk at least once").to.be.at.least(1);
+      expect(fits, "the walk's byte limit binds before its file count").to.be.below(limits.files);
+      // As the providers do: a body over the fetch's maxBytes is refused at that limit, so the
+      // walk meets its spent bytes as a refusal at what it has left, not as a long string.
+      const served = fetchStub();
+      const bodies = new Map();
+      for (let i = 1; i <= fits + 3; i += 1) {
+        bodies.set(
+          idFor(i),
+          createEncryptedString(padded(i > 1 ? idFor(i - 1) : null), FAKE_SESSION_KEY),
+        );
+      }
+      served.callsFake(async (id, { maxBytes }) => {
+        const body = bodies.get(id);
+        if (body.length > maxBytes) {
+          throw new errors.StoredFileTooLargeError({
+            limitBytes: maxBytes,
+            bytesRead: maxBytes + 1,
+          });
+        }
+        return body;
+      });
+
+      const history = await aiAgentOracle.reconstructHistory(idFor(fits + 3), FAKE_SESSION_KEY);
+
+      expect(history).to.have.lengthOf(fits);
+      expect(served.callCount).to.equal(fits + 1);
+      expect(served.lastCall.args[1].maxBytes).to.be.below(limits.fileBytes);
+    });
+
+    it("stops the walk, keeping the newer messages, once their content passes its own budget", async () => {
+      const limits = aiAgentOracle.HISTORY_LIMITS;
+      const each = Math.floor(limits.contentChars / 3) + 1;
+      chain(6, () => "c".repeat(each));
+
+      const history = await aiAgentOracle.reconstructHistory(idFor(6), FAKE_SESSION_KEY);
+
+      expect(history).to.have.lengthOf(2);
+      const total = history.reduce((sum, m) => sum + m.content.length, 0);
+      expect(total).to.be.at.most(limits.contentChars);
+    });
+
+    it("keeps a whole conversation of the longest prompts and of answers as long as the stream carries", async () => {
+      const limits = aiAgentOracle.HISTORY_LIMITS;
+      const promptChars = 5000;
+      const answerChars = 64 * 1024;
+      for (let i = 1; i <= limits.files; i += 1) {
+        const isAnswer = i % 2 === 0;
+        fetchStub()
+          .withArgs(idFor(i))
+          .resolves(
+            createEncryptedString(
+              {
+                role: isAnswer ? "assistant" : "user",
+                content: (isAnswer ? "a" : "p").repeat(isAnswer ? answerChars : promptChars),
+                parentCID: i > 1 ? idFor(i - 1) : null,
+              },
+              FAKE_SESSION_KEY,
+            ),
+          );
+      }
+
+      const history = await aiAgentOracle.reconstructHistory(idFor(limits.files), FAKE_SESSION_KEY);
+
+      expect(history).to.have.lengthOf(limits.files);
+    });
+
+    it("never caches a file that does not decrypt: the next prompt fetches it again", async () => {
+      fetchStub()
+        .withArgs(idFor(1))
+        .resolves(createEncryptedString(message("not this user's", null), OTHER_KEY));
+
+      expect(await aiAgentOracle.reconstructHistory(idFor(1), FAKE_SESSION_KEY)).to.deep.equal([]);
+      expect(await aiAgentOracle.reconstructHistory(idFor(1), FAKE_SESSION_KEY)).to.deep.equal([]);
+
+      expect(callsFor(idFor(1))).to.have.lengthOf(2);
+    });
+
+    it("never caches a file that decrypts but is not a message file", async () => {
+      fetchStub()
+        .withArgs(idFor(1))
+        .resolves(createEncryptedString({ role: "system", content: 7 }, FAKE_SESSION_KEY));
+
+      await aiAgentOracle.reconstructHistory(idFor(1), FAKE_SESSION_KEY);
+      await aiAgentOracle.reconstructHistory(idFor(1), FAKE_SESSION_KEY);
+
+      expect(callsFor(idFor(1))).to.have.lengthOf(2);
+    });
+
+    it("caches a file that decrypted and validated, and counts it by its size", async () => {
+      chain(2);
+
+      await aiAgentOracle.reconstructHistory(idFor(2), FAKE_SESSION_KEY);
+      await aiAgentOracle.reconstructHistory(idFor(2), FAKE_SESSION_KEY);
+
+      expect(callsFor(idFor(2))).to.have.lengthOf(1);
+      expect(callsFor(idFor(1))).to.have.lengthOf(1);
+      const cache = aiAgentOracle.historyCacheUsage();
+      expect(cache.maxBytes).to.equal(aiAgentOracle.HISTORY_LIMITS.cacheBytes);
+      expect(cache.bytes).to.be.above(0).and.below(4096);
+    });
+
+    describe("an answer too large to store", () => {
+      const {
+        ANSWER_ALLOWANCE_BYTES,
+        LARGEST_WRITTEN_FILE_BYTES,
+      } = require("../src/storage/storedFileFetch");
+      // Plain text whose JSON is over the answer's allowance.
+      const HUGE = "x".repeat(ANSWER_ALLOWANCE_BYTES + 1024);
+
+      function storedAnswers() {
+        return stubs["./storage/storage"].uploadData
+          .getCalls()
+          .map((call) => {
+            try {
+              return decryptSymmetrically(call.args[0].toString("utf-8"), FAKE_SESSION_KEY);
+            } catch {
+              return null;
+            }
+          })
+          .filter((file) => file && file.role === "assistant");
+      }
+
+      async function prompt() {
+        const payloadBytes = ethers.toUtf8Bytes(
+          createEncryptedString(
+            { promptText: "write a lot", isNewConversation: true },
+            FAKE_SESSION_KEY,
+          ),
+        );
+        // A real address: ChainGPT's conversation id is made from the owner's address, and a
+        // placeholder owner stops that tier before it is asked.
+        const owner = "0x00000000000000000000000000000000000000a1";
+        await aiAgentOracle.handlePrompt(owner, 5, 10, 11, payloadBytes, "0x6b6579", {
+          blockNumber: 1,
+          getBlock: () => Promise.resolve({ timestamp: 1 }),
+        });
+      }
+
+      it("is never uploaded, and the next tier answers in its place", async () => {
+        process.env.CHAIN_GPT_API_KEY = "fake-key";
+        stubs["node-fetch"].callsFake(async (url) => {
+          if (String(url).includes("chaingpt")) {
+            return { ok: true, text: async () => HUGE };
+          }
+          return {
+            ok: true,
+            json: async () => ({
+              candidates: [{ content: { parts: [{ text: "Mocked AI Response" }] } }],
+            }),
+            text: async () => "Mocked AI Response",
+          };
+        });
+
+        await prompt();
+
+        const chaingptAsked = stubs["node-fetch"]
+          .getCalls()
+          .some((call) => String(call.args[0]).includes("chaingpt"));
+        expect(chaingptAsked, "the oversized tier was asked").to.equal(true);
+        const [answer] = storedAnswers();
+        expect(answer, "an answer was stored").to.not.equal(undefined);
+        expect(answer.content).to.equal("Mocked AI Response");
+      });
+
+      it("is not uploaded when the only provider writes it", async () => {
+        process.env.AI_PROVIDER = "Gemini";
+        stubs["node-fetch"].resolves({
+          ok: true,
+          json: async () => ({ candidates: [{ content: { parts: [{ text: HUGE }] } }] }),
+          text: async () => HUGE,
+        });
+
+        await prompt().catch(() => {});
+
+        for (const call of stubs["./storage/storage"].uploadData.getCalls()) {
+          expect(call.args[0].length).to.be.below(ANSWER_ALLOWANCE_BYTES);
+        }
+        for (const file of storedAnswers()) {
+          expect(file.content).to.not.equal(HUGE);
+        }
+      });
+
+      it("fits every file the oracle writes under the size it will read", () => {
+        expect(aiAgentOracle.HISTORY_LIMITS.fileBytes).to.be.above(LARGEST_WRITTEN_FILE_BYTES);
+      });
+    });
+
+    describe("what the handler does with the prompt", () => {
+      function promptEvent(label, previousMessageCID) {
+        const clientPayload = {
+          promptText: "Follow up",
+          isNewConversation: false,
+          previousMessageId: "msg_1",
+          previousMessageCID,
+        };
+        const payloadBytes = ethers.toUtf8Bytes(
+          createEncryptedString(clientPayload, FAKE_SESSION_KEY),
+        );
+        return {
+          blockNumber: 77,
+          transactionHash: txHash(label),
+          index: 0,
+          args: ["0xUser", 5, 10, 11, payloadBytes, "0x6b6579"],
+          getBlock: () => Promise.resolve({ timestamp: Math.floor(Date.now() / 1000) }),
+        };
+      }
+
+      async function handle(event) {
+        await aiAgentOracle.handleAndRecord(
+          "PromptSubmitted",
+          aiAgentOracle.handlePrompt,
+          ...event.args,
+          event,
+        );
+      }
+
+      const fatalAlerts = () =>
+        stubs["./alerting"].sendAlert
+          .getCalls()
+          .filter((call) => String(call.args[0]).includes("CRITICAL"));
+
+      it("drops a prompt whose parent is over the file limit: not queued, not answered, no alert", async () => {
+        fetchStub().withArgs(idFor(9)).rejects(oversized());
+
+        await handle(promptEvent("oversized-parent", idFor(9)));
+
+        expect(await stateStore.countFailedJobs()).to.deep.equal({ pending: 0, exhausted: 0 });
+        expect(mockedContract().submitAnswer.called).to.equal(false);
+        expect(fatalAlerts()).to.deep.equal([]);
+      });
+
+      it("answers a prompt whose parent timed out, with the history read so far, and does not queue it", async () => {
+        fetchStub()
+          .withArgs(idFor(9))
+          .rejects(new errors.StoredFileTimeoutError({ timeoutMs: 30000 }));
+
+        await handle(promptEvent("slow-parent", idFor(9)));
+
+        expect(await stateStore.countFailedJobs()).to.deep.equal({ pending: 0, exhausted: 0 });
+        expect(mockedContract().submitAnswer.calledOnce).to.equal(true);
+        expect(fatalAlerts()).to.deep.equal([]);
+      });
+
+      it("queues a prompt whose key file timed out: without the key nothing can be answered", async () => {
+        stubs["./storage/storage"].queryTransactionByTags.resolves(idFor(4));
+        fetchStub()
+          .withArgs(idFor(4))
+          .rejects(new errors.StoredFileTimeoutError({ timeoutMs: 30000 }));
+        const event = promptEvent("slow-key-file", null);
+        event.args[5] = "0x";
+
+        await handle(event);
+
+        expect(await stateStore.countFailedJobs()).to.deep.equal({ pending: 1, exhausted: 0 });
+        expect(mockedContract().submitAnswer.called).to.equal(false);
+      });
+
+      it("drops a prompt whose key file is over its own limit", async () => {
+        stubs["./storage/storage"].queryTransactionByTags.resolves(idFor(4));
+        const limitBytes = aiAgentOracle.HISTORY_LIMITS.keyFileBytes;
+        fetchStub()
+          .withArgs(idFor(4))
+          .rejects(new errors.StoredFileTooLargeError({ limitBytes, bytesRead: limitBytes + 1 }));
+        const event = promptEvent("big-key-file", null);
+        event.args[5] = "0x";
+
+        await handle(event);
+
+        expect(await stateStore.countFailedJobs()).to.deep.equal({ pending: 0, exhausted: 0 });
+        expect(mockedContract().submitAnswer.called).to.equal(false);
+        expect(fatalAlerts()).to.deep.equal([]);
+      });
+
+      it("drops a prompt whose parent id is not a content id, fetches nothing and prints none of it", async () => {
+        const printed = [];
+        for (const level of ["log", "warn", "error"]) {
+          sinon
+            .stub(console, level)
+            .callsFake((...args) => printed.push(args.map(String).join(" ")));
+        }
+        const forged = `${"x".repeat(40)}\n[Oracle] forged line\n${"y".repeat(100000)}`;
+
+        await handle(promptEvent("forged-parent", forged));
+
+        expect(fetchStub().called).to.equal(false);
+        expect(await stateStore.countFailedJobs()).to.deep.equal({ pending: 0, exhausted: 0 });
+        expect(mockedContract().submitAnswer.called).to.equal(false);
+        expect(printed.join("\n")).to.not.include("forged line");
+      });
+
+      function mockedContract() {
+        return stubs["./contractUtility"].initializeOracle().contract;
+      }
+    });
+
+    it("fetches a conversation's key file with the key file's own small limit", async () => {
+      stubs["./storage/storage"].queryTransactionByTags.resolves(idFor(4));
+      fetchStub().withArgs(idFor(4)).resolves("00");
+      const clientPayload = { promptText: "hi", isNewConversation: true };
+      const payloadBytes = ethers.toUtf8Bytes(
+        createEncryptedString(clientPayload, FAKE_SESSION_KEY),
+      );
+
+      // Only the fetch's limits are under test here; what the prompt then does is not.
+      await aiAgentOracle
+        .handlePrompt("0xUser", 5, 10, 11, payloadBytes, "0x", {
+          blockNumber: 1,
+          getBlock: () => Promise.resolve({ timestamp: 1 }),
+        })
+        .catch(() => {});
+
+      const [call] = callsFor(idFor(4));
+      expect(call, "the key file was fetched").to.not.equal(undefined);
+      expect(call.args[1].maxBytes).to.equal(4 * 1024);
+      expect(call.args[1].maxBytes).to.equal(aiAgentOracle.HISTORY_LIMITS.keyFileBytes);
+      expect(call.args[1].timeoutMs).to.be.above(0);
     });
   });
 });

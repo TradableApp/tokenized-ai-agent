@@ -1,6 +1,7 @@
 const crypto = require("crypto");
 const { expect } = require("chai");
 const sinon = require("sinon");
+const { agentMemorySurface } = require("./helpers/fakeAgentMemory");
 const proxyquire = require("proxyquire").noCallThru();
 const { ethers } = require("ethers");
 
@@ -31,7 +32,7 @@ const promptPayload = (promptText, extra = {}) =>
       promptText,
       isNewConversation: false,
       previousMessageId: "1",
-      previousMessageCID: "bafy-parent",
+      previousMessageCID: "bafkr6iparentaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       ...extra,
     }),
   );
@@ -64,12 +65,17 @@ function recordingSink(events) {
 function makeEliza(scriptFor) {
   const handlers = {};
   const runtime = {
-    agentId: "agent-uuid",
+    // What the oracle confines and sweeps before the agent answers.
+    ...agentMemorySurface(),
+    agentId: "00000000-0000-4000-8000-0000000000a9",
     // The runtime's own logger, which the oracle replaces with a cleaned one.
     logger: { warn() {}, error() {}, info() {}, debug() {}, child() { return this; } },
     ensureConnection: sinon.stub().resolves(),
     createMemory: sinon.stub().resolves(),
     getMemoryById: sinon.stub().resolves(null),
+    // What the oracle empties a conversation's room with, before and after each run.
+    deleteAllMemories: sinon.stub().resolves(),
+    deleteRoom: sinon.stub().resolves(),
     composeState: sinon.stub().callsFake(async (message) => ({
       values: {},
       text: "",
@@ -121,7 +127,7 @@ function loadOracle({ scriptFor = () => ({ thoughts: [], answer: "An answer." })
 
   const uploads = [];
   const contract = {
-    target: "0xMockedContractAddress",
+    target: "0x000000000000000000000000000000000000C0dE",
     isJobFinalized: sinon.stub().resolves(false),
     submitAnswer: sinon.stub().callsFake(async () => ({
       wait: async () => {
@@ -341,7 +347,7 @@ describe("answer path and live stream", function () {
         458,
         459,
         promptPayload("How is BTC?"),
-        "0xkey",
+        "0x6b6579",
         fakeEvent(),
       );
       await oracle.flushStreamsForTest();
@@ -370,7 +376,7 @@ describe("answer path and live stream", function () {
         460,
         461,
         promptPayload("How is BTC?"),
-        "0xkey",
+        "0x6b6579",
         fakeEvent(),
       );
 
@@ -401,7 +407,7 @@ describe("answer path and live stream", function () {
         456,
         457,
         promptPayload("How is ETH?"),
-        "0xkey",
+        "0x6b6579",
         fakeEvent(),
       );
       await oracle.flushStreamsForTest();
@@ -428,8 +434,8 @@ describe("answer path and live stream", function () {
         }),
       });
 
-      await oracle.handlePrompt(USER, 9, 456, 457, promptPayload("One"), "0xkey", fakeEvent());
-      await oracle.handlePrompt(USER, 9, 458, 459, promptPayload("Two"), "0xkey", fakeEvent());
+      await oracle.handlePrompt(USER, 9, 456, 457, promptPayload("One"), "0x6b6579", fakeEvent());
+      await oracle.handlePrompt(USER, 9, 458, 459, promptPayload("Two"), "0x6b6579", fakeEvent());
 
       const alerts = stubs["./alerting"].sendAlert
         .getCalls()
@@ -451,7 +457,7 @@ describe("answer path and live stream", function () {
         }),
       });
 
-      await oracle.handlePrompt(USER, 9, 456, 457, promptPayload("How is BTC?"), "0xkey", fakeEvent());
+      await oracle.handlePrompt(USER, 9, 456, 457, promptPayload("How is BTC?"), "0x6b6579", fakeEvent());
       await oracle.flushStreamsForTest();
 
       const frames = sink.frames("457");
@@ -477,7 +483,7 @@ describe("answer path and live stream", function () {
     it("opens the run with the proof for this answer, never the key", async () => {
       const { oracle, sink } = loadOracle();
 
-      await oracle.handlePrompt(USER, 9, 456, 457, promptPayload("Hello there"), "0xkey", fakeEvent());
+      await oracle.handlePrompt(USER, 9, 456, 457, promptPayload("Hello there"), "0x6b6579", fakeEvent());
 
       const open = sink.calls.find((c) => c.method === "open");
       expect(open.id).to.equal("457");
@@ -489,7 +495,7 @@ describe("answer path and live stream", function () {
       const events = [];
       const { oracle, sink } = loadOracle({ events });
 
-      await oracle.handlePrompt(USER, 9, 456, 457, promptPayload("Hello there"), "0xkey", fakeEvent());
+      await oracle.handlePrompt(USER, 9, 456, 457, promptPayload("Hello there"), "0x6b6579", fakeEvent());
       await oracle.flushStreamsForTest();
 
       // sink.calls and the sink.* entries of `events` are pushed together, so the answer's
@@ -514,7 +520,7 @@ describe("answer path and live stream", function () {
         }),
       });
 
-      await oracle.handlePrompt(USER, 9, 456, 457, promptPayload("How is ETH?"), "0xkey", fakeEvent());
+      await oracle.handlePrompt(USER, 9, 456, 457, promptPayload("How is ETH?"), "0x6b6579", fakeEvent());
       await oracle.flushStreamsForTest();
 
       const frames = sink.frames("457");
@@ -548,7 +554,7 @@ describe("answer path and live stream", function () {
         }),
       });
 
-      await oracle.handlePrompt(USER, 9, 456, 457, promptPayload("How is BTC?"), "0xkey", fakeEvent());
+      await oracle.handlePrompt(USER, 9, 456, 457, promptPayload("How is BTC?"), "0x6b6579", fakeEvent());
       await oracle.flushStreamsForTest();
 
       const frames = sink.frames("457");
@@ -574,7 +580,7 @@ describe("answer path and live stream", function () {
         }),
       });
 
-      await oracle.handlePrompt(USER, 9, 456, 457, promptPayload("Price?"), "0xkey", fakeEvent());
+      await oracle.handlePrompt(USER, 9, 456, 457, promptPayload("Price?"), "0x6b6579", fakeEvent());
 
       const steps = sink.frames("457").filter((f) => f.type === "step");
       expect(steps.map((s) => s.data.description)).to.deep.equal(["Reading the latest market headlines."]);
@@ -593,8 +599,8 @@ describe("answer path and live stream", function () {
       });
 
       await Promise.all([
-        oracle.handlePrompt(USER, 9, 456, 457, promptPayload("alpha"), "0xkey", fakeEvent()),
-        oracle.handlePrompt(USER, 9, 458, 459, promptPayload("beta"), "0xkey", fakeEvent()),
+        oracle.handlePrompt(USER, 9, 456, 457, promptPayload("alpha"), "0x6b6579", fakeEvent()),
+        oracle.handlePrompt(USER, 9, 458, 459, promptPayload("beta"), "0x6b6579", fakeEvent()),
       ]);
       await oracle.flushStreamsForTest();
 
@@ -620,7 +626,7 @@ describe("answer path and live stream", function () {
       const revert = Object.assign(new Error("reverted"), { data: `${ALREADY_FINALIZED_SELECTOR}00` });
       contract.submitAnswer.rejects(revert);
 
-      await oracle.handlePrompt(USER, 9, 456, 457, promptPayload("Hello there"), "0xkey", fakeEvent());
+      await oracle.handlePrompt(USER, 9, 456, 457, promptPayload("Hello there"), "0x6b6579", fakeEvent());
       await oracle.flushStreamsForTest();
 
       const frames = sink.frames("457");
@@ -633,7 +639,7 @@ describe("answer path and live stream", function () {
       const { oracle, sink, contract } = loadOracle();
       contract.isJobFinalized.onFirstCall().resolves(false).onSecondCall().resolves(true);
 
-      await oracle.handlePrompt(USER, 9, 456, 457, promptPayload("Hello there"), "0xkey", fakeEvent());
+      await oracle.handlePrompt(USER, 9, 456, 457, promptPayload("Hello there"), "0x6b6579", fakeEvent());
       await oracle.flushStreamsForTest();
 
       const frames = sink.frames("457");
@@ -646,7 +652,7 @@ describe("answer path and live stream", function () {
       const { oracle, sink, contract } = loadOracle();
       contract.isJobFinalized.onThirdCall().resolves(true);
 
-      await oracle.handlePrompt(USER, 9, 456, 457, promptPayload("Hello there"), "0xkey", fakeEvent());
+      await oracle.handlePrompt(USER, 9, 456, 457, promptPayload("Hello there"), "0x6b6579", fakeEvent());
       await oracle.flushStreamsForTest();
 
       const frames = sink.frames("457");
@@ -658,7 +664,7 @@ describe("answer path and live stream", function () {
       const { oracle, sink } = loadOracle();
       const garbage = ethers.toUtf8Bytes("not.anything");
 
-      await oracle.handlePrompt(USER, 9, 456, 457, garbage, "0xkey", fakeEvent()).catch(() => {});
+      await oracle.handlePrompt(USER, 9, 456, 457, garbage, "0x6b6579", fakeEvent()).catch(() => {});
       await oracle.flushStreamsForTest();
 
       const frames = sink.frames("457");
@@ -671,7 +677,7 @@ describe("answer path and live stream", function () {
       const { oracle, sink, stubs, provider, storedAnswer } = loaded;
       receiptWaitFails(loaded, { hash: "0xOwnTx", status: 1 });
 
-      await oracle.handlePrompt(USER, 9, 456, 457, promptPayload("Hello there"), "0xkey", fakeEvent());
+      await oracle.handlePrompt(USER, 9, 456, 457, promptPayload("Hello there"), "0x6b6579", fakeEvent());
       await oracle.flushStreamsForTest();
 
       const frames = sink.frames("457");
@@ -693,7 +699,7 @@ describe("answer path and live stream", function () {
         const { oracle, sink, stubs } = loaded;
         receiptWaitFails(loaded, receipt);
 
-        await oracle.handlePrompt(USER, 9, 456, 457, promptPayload("Hello there"), "0xkey", fakeEvent());
+        await oracle.handlePrompt(USER, 9, 456, 457, promptPayload("Hello there"), "0x6b6579", fakeEvent());
         await oracle.flushStreamsForTest();
 
         const frames = sink.frames("457");
@@ -709,14 +715,14 @@ describe("answer path and live stream", function () {
 
       let thrown;
       await oracle
-        .handlePrompt(USER, 9, 456, 457, promptPayload("Hello there"), "0xkey", fakeEvent())
+        .handlePrompt(USER, 9, 456, 457, promptPayload("Hello there"), "0x6b6579", fakeEvent())
         .catch((error) => {
           thrown = error;
         });
       await oracle.flushStreamsForTest();
       expect(thrown, "the failure still reaches the retry queue").to.exist;
 
-      await oracle.handlePrompt(USER, 9, 456, 457, promptPayload("Hello there"), "0xkey", fakeEvent());
+      await oracle.handlePrompt(USER, 9, 456, 457, promptPayload("Hello there"), "0x6b6579", fakeEvent());
       await oracle.flushStreamsForTest();
 
       const frames = sink.frames("457");
@@ -737,7 +743,7 @@ describe("answer path and live stream", function () {
 
       let thrown;
       await oracle
-        .handlePrompt(USER, 9, 456, 457, promptPayload("Hello there"), "0xkey", fakeEvent())
+        .handlePrompt(USER, 9, 456, 457, promptPayload("Hello there"), "0x6b6579", fakeEvent())
         .catch((error) => {
           thrown = error;
         });
@@ -754,7 +760,7 @@ describe("answer path and live stream", function () {
 
       // The retry, once a model answers again, is a run of its own that answers.
       stubs["./geminiDirect"].queryGeminiDirect.resolves("An answer after the outage.");
-      await oracle.handlePrompt(USER, 9, 456, 457, promptPayload("Hello there"), "0xkey", fakeEvent());
+      await oracle.handlePrompt(USER, 9, 456, 457, promptPayload("Hello there"), "0x6b6579", fakeEvent());
       await oracle.flushStreamsForTest();
 
       frames = sink.frames("457");
@@ -772,7 +778,7 @@ describe("answer path and live stream", function () {
         scriptFor: () => ({ fail: new Error("model 404") }),
       });
 
-      await oracle.handlePrompt(USER, 9, 456, 457, promptPayload("Hello there"), "0xkey", fakeEvent());
+      await oracle.handlePrompt(USER, 9, 456, 457, promptPayload("Hello there"), "0x6b6579", fakeEvent());
       await oracle.flushStreamsForTest();
 
       expect(contract.submitAnswer.calledOnce).to.equal(true);
@@ -787,7 +793,7 @@ describe("answer path and live stream", function () {
         scriptFor: () => ({ thoughts: [], answer: text }),
       });
 
-      await oracle.handlePrompt(USER, 9, 456, 457, promptPayload("What is an API 404?"), "0xkey", fakeEvent());
+      await oracle.handlePrompt(USER, 9, 456, 457, promptPayload("What is an API 404?"), "0x6b6579", fakeEvent());
       await oracle.flushStreamsForTest();
 
       expect(contract.submitAnswer.calledOnce).to.equal(true);
@@ -803,7 +809,7 @@ describe("answer path and live stream", function () {
           scriptFor: () => ({ fail: new Error("model 503") }),
         });
 
-        await oracle.handlePrompt(USER, 9, 456, 457, promptPayload("Hello there"), "0xkey", fakeEvent());
+        await oracle.handlePrompt(USER, 9, 456, 457, promptPayload("Hello there"), "0x6b6579", fakeEvent());
         await oracle.flushStreamsForTest();
 
         expect(contract.submitAnswer.calledOnce).to.equal(true);
@@ -820,7 +826,7 @@ describe("answer path and live stream", function () {
       stubs["./geminiDirect"].queryGeminiDirect.rejects(new Error("Gemini is down"));
 
       const thrown = await thrownBy(() =>
-        oracle.handlePrompt(USER, 9, 456, 457, promptPayload("Hello there"), "0xkey", fakeEvent()),
+        oracle.handlePrompt(USER, 9, 456, 457, promptPayload("Hello there"), "0x6b6579", fakeEvent()),
       );
       await oracle.flushStreamsForTest();
 
@@ -833,7 +839,7 @@ describe("answer path and live stream", function () {
       const { oracle, sink, contract, uploads } = loadOracle();
 
       const thrown = await thrownBy(() =>
-        oracle.handlePrompt(USER, 9, 456, 457, promptPayload("Hello there"), "0xkey", fakeEvent()),
+        oracle.handlePrompt(USER, 9, 456, 457, promptPayload("Hello there"), "0x6b6579", fakeEvent()),
       );
       await oracle.flushStreamsForTest();
 
@@ -870,7 +876,7 @@ describe("answer path and live stream", function () {
         const { oracle, sink, contract, uploads, stubs } = setup();
 
         const thrown = await thrownBy(() =>
-          oracle.handlePrompt(USER, 9, 456, 457, promptPayload("Hello there"), "0xkey", fakeEvent()),
+          oracle.handlePrompt(USER, 9, 456, 457, promptPayload("Hello there"), "0x6b6579", fakeEvent()),
         );
         await oracle.flushStreamsForTest();
 
@@ -913,12 +919,12 @@ describe("answer path and live stream", function () {
           answer: "The same answer either way.",
         });
         const good = loadOracle({ scriptFor: script });
-        await good.oracle.handlePrompt(USER, 9, 456, 457, promptPayload("Same"), "0xkey", fakeEvent());
+        await good.oracle.handlePrompt(USER, 9, 456, 457, promptPayload("Same"), "0x6b6579", fakeEvent());
 
         const bad = loadOracle({ scriptFor: script });
         bad.oracle.setStreamSink(broken);
         const started = Date.now();
-        await bad.oracle.handlePrompt(USER, 9, 456, 457, promptPayload("Same"), "0xkey", fakeEvent());
+        await bad.oracle.handlePrompt(USER, 9, 456, 457, promptPayload("Same"), "0x6b6579", fakeEvent());
 
         expect(Date.now() - started).to.be.lessThan(3000);
         expect(bad.contract.submitAnswer.calledOnce).to.equal(true);
@@ -939,7 +945,7 @@ describe("answer path and live stream", function () {
         close() {},
       });
 
-      await oracle.handlePrompt(USER, 9, 456, 457, promptPayload("Hello there"), "0xkey", fakeEvent());
+      await oracle.handlePrompt(USER, 9, 456, 457, promptPayload("Hello there"), "0x6b6579", fakeEvent());
 
       expect(contract.submitAnswer.calledOnce).to.equal(true);
     });
@@ -949,7 +955,7 @@ describe("answer path and live stream", function () {
     it("streams and stores the reasoning sentinel's steps and sources through the stream", async () => {
       const { oracle, sink, storedAnswer } = loadOracle({ mockAi: true });
 
-      await oracle.handlePrompt(USER, 9, 456, 457, promptPayload("Explain BTC __E2E_REASONING__"), "0xkey", fakeEvent());
+      await oracle.handlePrompt(USER, 9, 456, 457, promptPayload("Explain BTC __E2E_REASONING__"), "0x6b6579", fakeEvent());
       await oracle.flushStreamsForTest();
 
       const frames = sink.frames("457");
@@ -977,7 +983,7 @@ describe("answer path and live stream", function () {
         456,
         457,
         promptPayload("Explain BTC __E2E_REASONING__ __E2E_STEP_MS__:60"),
-        "0xkey",
+        "0x6b6579",
         fakeEvent(),
       );
 
@@ -997,7 +1003,7 @@ describe("answer path and live stream", function () {
     it("re-runs once on __E2E_RERUN__: an interrupted first run, then a real second run that opens with reset retry", async () => {
       const { oracle, sink, storedAnswer, contract } = loadOracle({ mockAi: true });
 
-      await oracle.handlePrompt(USER, 9, 456, 457, promptPayload("Explain BTC __E2E_REASONING__ __E2E_RERUN__"), "0xkey", fakeEvent());
+      await oracle.handlePrompt(USER, 9, 456, 457, promptPayload("Explain BTC __E2E_REASONING__ __E2E_RERUN__"), "0x6b6579", fakeEvent());
       await oracle.flushStreamsForTest();
 
       const frames = sink.frames("457");
@@ -1016,7 +1022,7 @@ describe("answer path and live stream", function () {
     it("ends with done abandoned on the drop sentinel", async () => {
       const { oracle, sink } = loadOracle({ mockAi: true });
 
-      await oracle.handlePrompt(USER, 9, 456, 457, promptPayload("never __E2E_DROP__"), "0xkey", fakeEvent());
+      await oracle.handlePrompt(USER, 9, 456, 457, promptPayload("never __E2E_DROP__"), "0x6b6579", fakeEvent());
       await oracle.flushStreamsForTest();
 
       const frames = sink.frames("457");
@@ -1031,10 +1037,10 @@ describe("answer path and live stream", function () {
         scriptFor: () => ({ thoughts: ["Reconsidering the previous answer now."], answer: "A better answer." }),
       });
       const payload = ethers.toUtf8Bytes(
-        encryptForOracle({ promptMessageCID: "bafy-prompt", originalAnswerMessageCID: "bafy-old", instructions: "shorter" }),
+        encryptForOracle({ promptMessageCID: "bafkr6ipromptaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", originalAnswerMessageCID: "bafkr6ioldaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", instructions: "shorter" }),
       );
 
-      await oracle.handleRegeneration(USER, 9, 456, 457, 460, payload, "0xkey", fakeEvent());
+      await oracle.handleRegeneration(USER, 9, 456, 457, 460, payload, "0x6b6579", fakeEvent());
       await oracle.flushStreamsForTest();
 
       const frames = sink.frames("460");
@@ -1048,10 +1054,10 @@ describe("answer path and live stream", function () {
     // is pinned here too, so a done() dropped from one of its branches is caught.
     const regenPayload = () =>
       ethers.toUtf8Bytes(
-        encryptForOracle({ promptMessageCID: "bafy-prompt", originalAnswerMessageCID: "bafy-old", instructions: "shorter" }),
+        encryptForOracle({ promptMessageCID: "bafkr6ipromptaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", originalAnswerMessageCID: "bafkr6ioldaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", instructions: "shorter" }),
       );
     const regenerate = (oracle, payload = regenPayload()) =>
-      oracle.handleRegeneration(USER, 9, 456, 457, 460, payload, "0xkey", fakeEvent());
+      oracle.handleRegeneration(USER, 9, 456, 457, 460, payload, "0x6b6579", fakeEvent());
 
     describe("every exit ends the run", () => {
       it("ends with done abandoned and no answer frame when submitAnswer reverts with JobAlreadyFinalized", async () => {
