@@ -360,7 +360,8 @@ transfer or whose balances rebase is not supported.
      dApp's `firebase.json`, which deploys hosting only: the `submitAiFeedback` callable
      (`firebase deploy --only functions:default:submitAiFeedback`) and `firestore.rules`
      (`firebase deploy --only firestore:rules`). The testnet build's project (`--project local`)
-     is deployed from the `dev` branch, the mainnet build's (`--project prod`) from `main`. Read
+     is deployed from the `dev` branch, the mainnet build's (`--project prod`) from the `prod`
+     branch, once the change has been promoted to it. Read
      the deployed rules back before publishing a build.
    - **The testnet faucet** (test networks only): `requestTestTokens` in the `Tradable`
      repository's functions, deployed to the sandbox project only, sends the token its functions
@@ -922,8 +923,10 @@ agent and escrow" under Lessons learned).
    - the database password: it is Terraform's (`random_password.sense_ai_app` in the
      Infrastructure repository's `environments/<env>/cloud_sql.tf`), and the database user
      `senseai` and the secret `SENSE_AI_APP_SQL_PASSWORD` are shared by the oracle and
-     `sense-ai-core`. Rotate it in Terraform (`terraform apply -replace=random_password.sense_ai_app`
-     in that environment), which changes the user and adds the secret version together; then, in
+     `sense-ai-core`. Rotate it through Terraform, which changes the user and adds the secret version
+     together: where the environment is applied by hand, `terraform apply
+     -replace=random_password.sense_ai_app`; where the pipeline applies it, a pull request that
+     replaces that resource. Then, in
      the same window, run `rofl:set` and `rofl update` and restart every consumer: this oracle
      deployment and each `sense-ai-core` deployment that reads the instance. Never change the
      user's password by hand: the next `terraform apply` sets it back;
@@ -973,7 +976,7 @@ paid gas.
 
 To unblock it when Base mainnet contracts exist: fill the real addresses into
 `oracle/.env.oracle.base-mainnet` and remove `PUBLIC_KEY` from it (NOT
-`compose.base-mainnet.yaml` — that file is regenerated), run `bun run release:base-mainnet`
+`compose.base-mainnet.yaml`: that file is regenerated), run `bun run release:base-mainnet`
 (builds, pushes and pins the image), then `bun run rofl:set:base-mainnet`, then
 `bun run rofl:build:base-mainnet`. The preflight failure message names
 both the file and the command.
@@ -1072,7 +1075,7 @@ and waits for its one-hour refund.
 - [ ] **The wallet provider's client id is restricted to the app's domains.** In the thirdweb dashboard, the client id the mainnet build uses lists only the mainnet site (and no wildcard). An in-app wallet signs the session message with no prompt, so this restriction is what keeps that signature, which is the key to the user's history, to the app's own pages. Check it again whenever a domain is added.
 - [ ] **Storage mode is chosen on purpose.** `STORAGE_PROVIDER=autonomys-only` in the mainnet env file (below the delimiter) for a deployment that writes and reads Autonomys alone; left unset, the oracle also uses Irys and needs a funded `IRYS_PAYMENT_PRIVATE_KEY`. The start-up line says which mode is in force.
 - [ ] **Order of the first deploy:** contracts, the oracle (its key published on the agent), the subgraph synced to the head, the Firebase functions and rules (from the `Tradable` repository's `main` branch, `--project prod`; read the deployed rules back before publishing a build), then the dApp build (§1.2 step 9).
-- [ ] **Credentials rotated before the launch**, each new value put in only through its env file or secret store and the sync script, never on a command line: the four X API values of the social agent (`sense-ai-core`: `TWITTER_API_KEY`, `TWITTER_API_SECRET_KEY`, `TWITTER_ACCESS_TOKEN`, `TWITTER_ACCESS_TOKEN_SECRET`) and the operator's ClickUp token (`CLICKUP_API_TOKEN`). The mainnet oracle's model key is rotated the same way (a new key in its env file, then the sync script). Its database password is Terraform's and shared with `sense-ai-core`: rotate it with `terraform apply -replace=random_password.sense_ai_app` in the production environment, never by hand on the user, then in the same window run `rofl:set` and `rofl update` and restart the oracle and every `sense-ai-core` deployment that reads the instance, as in step 2 of "A fresh pair on the `base-mainnet` app".
+- [ ] **Credentials rotated before the launch**, each new value put in only through its env file or secret store and the sync script, never on a command line: the four X API values of the social agent (`sense-ai-core`: `TWITTER_API_KEY`, `TWITTER_API_SECRET_KEY`, `TWITTER_ACCESS_TOKEN`, `TWITTER_ACCESS_TOKEN_SECRET`) and the operator's ClickUp token (`CLICKUP_API_TOKEN`). The mainnet oracle's model key is rotated the same way (a new key in its env file, then the sync script). Its database password is Terraform's and shared with `sense-ai-core`: rotate it through Terraform in the production environment (a pull request that replaces `random_password.sense_ai_app`, applied by the pipeline), never by hand on the user, then in the same window run `rofl:set` and `rofl update` and restart the oracle and every `sense-ai-core` deployment that reads the instance, as in step 2 of "A fresh pair on the `base-mainnet` app".
 - [ ] **Refresh the Sapphire-mainnet trust root** (mainnet counterpart of A.1; read-only, no passphrase):
   `oasis rofl trust-root --network mainnet --paratime sapphire` → set `height` + `hash` under
   `deployments.base-mainnet.trust_root` in `rofl.yaml`. Re-verify it after `rofl:build:base-mainnet`
