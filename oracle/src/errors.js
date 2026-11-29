@@ -172,7 +172,8 @@ function isRpcErrorThatIsNotARevert(error) {
  *
  * Narrower than isTransientProviderError on purpose: a caller that waits and asks again on this
  * would ask for ever on an error no pace fixes. EIP-1474's -32005 "limit exceeded" is not taken
- * by its code, since providers also give it for a log query whose result is too large.
+ * by its code, since providers also give it for a log query whose result is too large; one whose
+ * message says rate limit is a rate limit, and is taken by that message.
  */
 function isRateLimitError(error) {
   if (error === null || typeof error !== "object") return false;
@@ -184,7 +185,8 @@ function isRateLimitError(error) {
 
   if (error.code === "UNKNOWN_ERROR") {
     const rpcError = error.error;
-    if (rpcError?.code === 429) return true;
+    // Some providers write the code as a string.
+    if (Number(rpcError?.code) === 429) return true;
     return (
       typeof rpcError?.message === "string" &&
       /rate[\s-]?limit|too many requests/i.test(rpcError.message)
