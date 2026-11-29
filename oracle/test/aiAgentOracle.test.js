@@ -1904,6 +1904,7 @@ describe("aiAgentOracle", function () {
           ROFL_ENCRYPTED_KEY,
         ],
         blockNumber: 2,
+        index: 0,
         transactionIndex: 1,
         getBlock,
       };

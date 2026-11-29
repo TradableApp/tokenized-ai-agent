@@ -3006,6 +3006,12 @@ async function handleBranch(
   );
 
   try {
+    // A branch already submitted is not done again (see isAppliedBranch), before the key is read
+    // or anything uploaded, and again inside the transaction lock.
+    const branchKey = newConversationId.toString();
+    const position = chainPositionOf(event);
+    if (await isAppliedBranch(branchKey, position)) return;
+
     const sessionKey = await getSessionKey(
       payload,
       roflEncryptedKey,
@@ -3057,12 +3063,15 @@ async function handleBranch(
       uploadData(Buffer.from(encryptedMeta)),
     ]);
 
-    // This run's own submitBranch transaction once sent (see handlePrompt).
-    let sentTxHash = null;
-    try {
-      await txMutex.runExclusive(async () => {
-        console.log(`  Submitting branch ${newConversationId}...`);
+    await txMutex.runExclusive(async () => {
+      // Again here, where no other submission of this process runs: the record is what decides.
+      if (await isAppliedBranch(branchKey, position)) return;
 
+      console.log(`  Submitting branch ${newConversationId}...`);
+
+      // This run's own submitBranch transaction once sent (see handlePrompt).
+      let sentTxHash = null;
+      try {
         const tx = await contract.submitBranch(
           user,
           originalConversationId,
@@ -3077,14 +3086,18 @@ async function handleBranch(
         console.log(
           `  ✅ Success! Branch submitted. New convId: ${newConversationId}. Tx: ${receipt.hash}`,
         );
-      });
-    } catch (submitError) {
-      // A branch that was mined is done: retrying it would submit the same branch again.
-      if (!(await minedDespiteFailedWait(submitError, sentTxHash))) throw submitError;
-      console.log(
-        `  ✅ Branch ${newConversationId} was mined, though waiting for its receipt failed. Tx: ${sentTxHash}`,
-      );
-    }
+      } catch (submitError) {
+        // A branch that was mined is done: retrying it would submit the same branch again.
+        if (!(await minedDespiteFailedWait(submitError, sentTxHash))) throw submitError;
+        console.log(
+          `  ✅ Branch ${newConversationId} was mined, though waiting for its receipt failed. Tx: ${sentTxHash}`,
+        );
+      }
+
+      // The branch wrote the new conversation's first metadata, so its request's position is that
+      // conversation's applied metadata: a later rename is after it and still applied.
+      await recordAppliedMetadataUpdate(branchKey, position);
+    });
   } catch (error) {
     console.error(
       `Error in handleBranch for convId ${originalConversationId}:`,
@@ -3116,7 +3129,7 @@ function chainPositionOf(event) {
     logIndex < 0
   ) {
     throw new Error(
-      "A metadata update needs its event's position on the chain (block and log index)",
+      "A metadata update or a branch needs its event's position on the chain (block and log index)",
     );
   }
   return { blockNumber, logIndex };
@@ -3148,10 +3161,27 @@ async function lastAppliedMetadataUpdate(conversationKey) {
  * applied (a range scanned again, or a retry whose completion could not be recorded).
  */
 async function isSupersededMetadataUpdate(conversationKey, position) {
+  return isAtOrBeforeApplied(conversationKey, position, `Metadata update for ${conversationKey}`);
+}
+
+/**
+ * Was this branch submitted already? A branch holds no escrow and the agent accepts a second
+ * submitBranch, so a range scanned again or a retry would upload and submit it again. Once
+ * submitted, its request's position is recorded under the new conversation in the record of
+ * applied metadata updates (the branch wrote that conversation's first metadata). A record at or
+ * after the request's position means it was: its own, or a rename of the new conversation, which
+ * the agent accepts only after the branch was requested (it sets the owner). A branch submitted
+ * before this record was kept has none and is handled as any other.
+ */
+async function isAppliedBranch(newConversationKey, position) {
+  return isAtOrBeforeApplied(newConversationKey, position, `Branch to ${newConversationKey}`);
+}
+
+async function isAtOrBeforeApplied(conversationKey, position, what) {
   const applied = await lastAppliedMetadataUpdate(conversationKey);
   if (!applied || isLaterPosition(position, applied)) return false;
   console.log(
-    `  Metadata update for ${conversationKey} at block ${position.blockNumber}, log ${position.logIndex} is not newer than the one applied (block ${applied.blockNumber}, log ${applied.logIndex}); skipped.`,
+    `  ${what} at block ${position.blockNumber}, log ${position.logIndex} is not newer than the one applied (block ${applied.blockNumber}, log ${applied.logIndex}); skipped.`,
   );
   return true;
 }
