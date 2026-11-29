@@ -1,15 +1,12 @@
 "use strict";
 
 /**
- * How far back a starting oracle scans: the escrow's refund window, and no further.
+ * How far back a starting oracle scans when it has no stored cursor: the escrow's refund window.
  *
- * A prompt or regeneration older than the window can be refunded by its user (`processRefund`),
- * and a refunded one is finalized on the agent, which the oracle checks before it spends anything
- * on it (`isJobFinalized` in the prompt and regeneration handlers). So the catch-up covers the
- * window and a stored cursor older than it is moved up to the window's first block. A branch or
- * a metadata update is paid for when it is sent and holds no escrow, so one older than the window
- * that the oracle had not reached is not answered and is not refunded either; the start-up
- * warning names the blocks skipped.
+ * A prompt or regeneration older than the window can be refunded by its user (`processRefund`).
+ * A stored cursor is never moved forward to the window, however old: a branch or a metadata
+ * update is paid for when it is sent and holds no escrow, so one the oracle had not reached would
+ * be neither answered nor refunded. It resumes at the next block.
  *
  * The window is a time. How many blocks it spans is measured from the chain at start-up, so the
  * same code holds on chains with different block times.
@@ -95,20 +92,14 @@ async function refundWindowBlocks({ getBlock, head, log = console }) {
 }
 
 /**
- * The first block to scan, and how many blocks after a stored cursor are skipped to reach it.
- * A cursor inside the window resumes at the next block; one older than the window resumes at
- * the window's first block; with no cursor the scan starts there too.
+ * The first block to scan: the block after a stored cursor, however old, or the window's first
+ * block when there is none.
  *
- * @param {{ cursor: number | null, windowStart: number }} options
- * @returns {{ fromBlock: number, skippedBlocks: number }}
+ * @param {{ cursor: number | null, windowStart: number | null }} options
+ * @returns {number}
  */
 function resumeFrom({ cursor, windowStart }) {
-  if (cursor === null) return { fromBlock: windowStart, skippedBlocks: 0 };
-
-  const next = cursor + 1;
-  if (next >= windowStart) return { fromBlock: next, skippedBlocks: 0 };
-
-  return { fromBlock: windowStart, skippedBlocks: windowStart - next };
+  return cursor === null ? windowStart : cursor + 1;
 }
 
 module.exports = {

@@ -4099,15 +4099,6 @@ async function start() {
   }
 
   const bootBlock = await provider.getBlockNumber();
-  // The scan covers the escrow's one-hour refund window (catchUpWindow.js), as many blocks as the
-  // chain's measured block time makes it. With no stored cursor it starts at the window's first
-  // block; a stored cursor inside the window resumes at the next block, and one older than the
-  // window is moved up to the window's first block.
-  const lookback = await refundWindowBlocks({
-    getBlock: (n) => provider.getBlock(n),
-    head: bootBlock,
-  });
-  const windowStart = Math.max(0, bootBlock - lookback);
   let resumeCursor = resume.cursor;
   if (resumeCursor !== null && resumeCursor > bootBlock) {
     // The stored block does not exist (a reverted local chain, an RPC that lags). The store only
@@ -4119,15 +4110,18 @@ async function start() {
     resumeCursor = bootBlock;
     await rewindCursor(resumeCursor);
   }
-  const { fromBlock, skippedBlocks } = resumeFrom({ cursor: resumeCursor, windowStart });
-  if (skippedBlocks > 0) {
-    console.warn(
-      `[OracleState] Stored cursor ${resumeCursor} is older than the one-hour refund window; skipping ${skippedBlocks} blocks (${resumeCursor + 1} to ${fromBlock - 1}) and resuming at block ${fromBlock}.`,
-    );
-    // Stored now, a forward move like any other, so a restart resumes from here and does not
-    // measure the skip again.
-    await persistCursor(fromBlock - 1);
-  }
+  // With no stored cursor, look back the escrow's one-hour refund window (catchUpWindow.js), as
+  // many blocks as the chain's measured block time makes it; the block time is read only then.
+  // Otherwise, start from the next block after the last processed one, however old.
+  const windowStart =
+    resumeCursor === null
+      ? Math.max(
+          0,
+          bootBlock -
+            (await refundWindowBlocks({ getBlock: (n) => provider.getBlock(n), head: bootBlock })),
+        )
+      : null;
+  const fromBlock = resumeFrom({ cursor: resumeCursor, windowStart });
   if (resume.source === "none" && fromBlock > 0) {
     // Stored now, so a restart during a wait resumes from this same block instead of measuring
     // a new look-back from a later head. Not when the cursor could not be read: one may exist,
