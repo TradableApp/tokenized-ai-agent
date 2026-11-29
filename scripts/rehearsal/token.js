@@ -96,7 +96,7 @@ async function treasuryRefusal({ escrow, safe, runner, log }) {
     return null;
   }
   return {
-    reason: `The escrow's token ${token} moves only to or from addresses its owner has listed, and the Safe ${safe} is not on its list. While the Safe is the treasury, every fee a user pays straight to the treasury would be refused: the fee for cancelling a prompt, and the fee for a branch or for a rename or delete of a conversation. (An answered prompt's fee, which the escrow pays the treasury, would still move while the escrow is listed.)`,
+    reason: `The escrow's token ${token} moves only to or from addresses its owner has listed, and the Safe ${safe} is not on its list. While the Safe is the treasury, every fee a user pays straight to the treasury would be refused: the fee for a branch and the fee for a rename or delete of a conversation. (What the escrow pays the treasury would still move while the escrow is listed: an answered prompt's fee, and a cancellation's fee, which comes out of the escrowed amount.)`,
     advice:
       "Have the token's owner list the Safe, or rehearse with a Safe that is listed, then run again.",
     // A resume refuses another Safe (`beginRun`), so that way out needs the snapshot moved.

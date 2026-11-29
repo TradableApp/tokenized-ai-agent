@@ -67,7 +67,9 @@ describe("the rehearsal's treasury step and the escrow's token", function () {
       expect(refused.message).to.not.include("fee for cancelling a prompt");
       expect(refused.message).to.include("branch");
       expect(refused.message).to.include("rename or delete");
-      expect(refused.message).to.include("a cancellation's fee, which comes out of the escrowed amount");
+      expect(refused.message).to.include(
+        "a cancellation's fee, which comes out of the escrowed amount",
+      );
       expect(refused.message).to.not.include("every payment the escrow sends to the treasury");
       expect(refused.message).to.include("rehearse with a Safe that is listed");
 
