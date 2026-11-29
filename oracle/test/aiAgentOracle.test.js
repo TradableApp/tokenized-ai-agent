@@ -2496,6 +2496,7 @@ describe("aiAgentOracle", function () {
       );
       const fakeEvent = {
         blockNumber: 4,
+        index: 0,
         getBlock: () => Promise.resolve({ timestamp: Date.now() }),
       };
 
@@ -2523,6 +2524,7 @@ describe("aiAgentOracle", function () {
     describe("key files", () => {
       const fakeEvent = (blockNumber) => ({
         blockNumber,
+        index: 0,
         getBlock: () => Promise.resolve({ timestamp: Date.now() }),
       });
       const keyUpload = () =>
@@ -2620,6 +2622,128 @@ describe("aiAgentOracle", function () {
       const uploadedContent = decryptSymmetrically(uploadArgs[0].toString(), FAKE_SESSION_KEY);
       expect(uploadedContent.title).to.equal(clientPayload.title);
       expect(uploadedContent.isDeleted).to.be.true;
+    });
+  });
+
+  describe("a branch handled twice", () => {
+    // A branch holds no escrow and the agent does not refuse a second submitBranch, so a range
+    // scanned again or a retry would upload and submit it again. Once submitted, its request's
+    // position is recorded under the new conversation, in the record metadata updates keep.
+    const USER = "0xUser";
+    const NEW_CONVERSATION = 124;
+    const encrypted = (obj) => ethers.toUtf8Bytes(createEncryptedString(obj, FAKE_SESSION_KEY));
+    const branchEvent = (blockNumber, index = 0) => ({
+      blockNumber,
+      index,
+      transactionHash: txHash(`branch-${blockNumber}-${index}`),
+      getBlock: () => Promise.resolve({ timestamp: Math.floor(Date.now() / 1000) }),
+    });
+    const branch = (oracle, event) =>
+      oracle.handleBranch(
+        USER,
+        123,
+        457,
+        NEW_CONVERSATION,
+        encrypted({ originalTitle: "My Conversation" }),
+        "0x6b6579",
+        event,
+      );
+    const rename = (oracle, event) =>
+      oracle.handleMetadataUpdate(
+        USER,
+        NEW_CONVERSATION,
+        encrypted({ title: "Renamed", isDeleted: false }),
+        "0x6b6579",
+        event,
+      );
+
+    let contract;
+    let keyReads;
+    let uploads;
+
+    beforeEach(() => {
+      ({ contract } = stubs["./contractUtility"].initializeOracle());
+      keyReads = stubs["./ecies"].eciesDecrypt;
+      uploads = stubs["./storage/storage"].uploadData;
+    });
+
+    it("processes a branch with no record as before", async () => {
+      await branch(aiAgentOracle, branchEvent(10));
+
+      expect(uploads.callCount).to.equal(3);
+      sinon.assert.calledOnce(contract.submitBranch);
+    });
+
+    it("makes no key read, no upload and no transaction for a branch already submitted", async () => {
+      await branch(aiAgentOracle, branchEvent(10));
+      const readsBefore = keyReads.callCount;
+      const uploadsBefore = uploads.callCount;
+
+      await branch(aiAgentOracle, branchEvent(10));
+
+      expect(keyReads.callCount, "no key read").to.equal(readsBefore);
+      expect(uploads.callCount, "no upload").to.equal(uploadsBefore);
+      sinon.assert.calledOnce(contract.submitBranch);
+    });
+
+    it("skips it after a restart too, from the stored record", async () => {
+      await branch(aiAgentOracle, branchEvent(10));
+      const restarted = withTestKeys(proxyquire("../src/aiAgentOracle", stubs), stubs["./ecies"]);
+      restarted.initForTest({ ...stubs["./contractUtility"].initializeOracle(), stateStore });
+      const uploadsBefore = uploads.callCount;
+
+      await branch(restarted, branchEvent(10));
+
+      expect(uploads.callCount).to.equal(uploadsBefore);
+      sinon.assert.calledOnce(contract.submitBranch);
+    });
+
+    it("submits once when the same branch is handled twice at the same time", async () => {
+      await Promise.all([
+        branch(aiAgentOracle, branchEvent(10)),
+        branch(aiAgentOracle, branchEvent(10)),
+      ]);
+
+      sinon.assert.calledOnce(contract.submitBranch);
+    });
+
+    it("is still done only once in this process when its record cannot be written", async () => {
+      sinon.stub(stateStore, "recordMetadataUpdate").rejects(new Error("connection terminated"));
+
+      await branch(aiAgentOracle, branchEvent(10));
+      await branch(aiAgentOracle, branchEvent(10));
+
+      sinon.assert.calledOnce(contract.submitBranch);
+      sinon.assert.calledWithMatch(stubs["@sentry/node"].captureException, sinon.match.any, {
+        tags: { site: "metadata_order_record" },
+      });
+    });
+
+    it("still applies a later rename of the branched conversation", async () => {
+      await branch(aiAgentOracle, branchEvent(10));
+
+      await rename(aiAgentOracle, branchEvent(11));
+
+      sinon.assert.calledOnce(contract.submitConversationMetadata);
+    });
+
+    it("still skips a rename positioned before the branch's request", async () => {
+      await branch(aiAgentOracle, branchEvent(10, 2));
+
+      // Block 10, log 1 is before block 10, log 2.
+      await rename(aiAgentOracle, branchEvent(10, 1));
+
+      sinon.assert.notCalled(contract.submitConversationMetadata);
+    });
+
+    it("skips a branch once a later rename of its conversation has been applied", async () => {
+      await branch(aiAgentOracle, branchEvent(10));
+      await rename(aiAgentOracle, branchEvent(11));
+
+      // The scan meets the branch again: the record is now the rename's, which is after it.
+      await branch(aiAgentOracle, branchEvent(10));
+
+      sinon.assert.calledOnce(contract.submitBranch);
     });
   });
 
