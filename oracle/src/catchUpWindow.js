@@ -99,7 +99,11 @@ async function refundWindowBlocks({ getBlock, head, log = console }) {
  * @returns {number}
  */
 function resumeFrom({ cursor, windowStart }) {
-  return cursor === null ? windowStart : cursor + 1;
+  if (cursor !== null) return cursor + 1;
+  if (!Number.isInteger(windowStart)) {
+    throw new Error("With no stored cursor the scan needs the window's first block.");
+  }
+  return windowStart;
 }
 
 module.exports = {
