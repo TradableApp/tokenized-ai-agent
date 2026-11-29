@@ -162,7 +162,7 @@ if [ "${staleness_skipped:-0}" != "1" ]; then
       exit 1
     fi
     if ! grep -qF "$SPLIT_DELIMITER" "$f"; then
-      echo "❌ Preflight: '$f' has no '# $SPLIT_DELIMITER' line, so its config cannot be read."
+      echo "❌ Preflight: '$f' has no '$SPLIT_DELIMITER' line, so its config cannot be read."
       echo "   Add it, then \`bun run rofl:set:${env_name}\`. No bundle was built."
       exit 1
     fi

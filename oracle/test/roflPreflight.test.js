@@ -680,6 +680,16 @@ describe("rofl-preflight.sh", function () {
       expect(out).to.not.include("✅");
     });
 
+    it("compares only the environment list: a KEY=value entry under a later key is not config", function () {
+      const compose = composeFixture(MATCHING, {
+        moreServices: ["    labels:", "      - INVENTED_LABEL=invented-label-7702"],
+      });
+      const { code, out } = runPreflight(compose, undefined, { envFiles: { specific: SPECIFIC, base: BASE } });
+
+      expect(code, out).to.equal(0);
+      expect(out).to.not.include("INVENTED_LABEL");
+    });
+
     it("keeps the time check: refuses a compose older than its env file", function () {
       const { code, out } = runPreflight(composeFixture(MATCHING), undefined, {
         envFiles: { specific: SPECIFIC, base: BASE },
