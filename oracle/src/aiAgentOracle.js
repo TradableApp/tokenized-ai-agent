@@ -3820,6 +3820,7 @@ async function processPastEvents(fromBlock, toBlock) {
  * Retry-After asked for. Any other failure is thrown to the caller.
  */
 async function queryCatchUpBatch(fromBlock, toBlock, backoff) {
+  let refusals = 0;
   while (true) {
     try {
       const events = await queryOracleWorkEvents(contract, fromBlock, toBlock, {
@@ -3833,16 +3834,40 @@ async function queryCatchUpBatch(fromBlock, toBlock, backoff) {
       console.warn(
         `  Blocks ${fromBlock}-${toBlock} refused as too many requests (${describeError(error)}); asking again in ${waitMs / 1000} s.`,
       );
+      refusals += 1;
+      if (refusals % CATCH_UP_REFUSALS_PER_ALERT === 0) {
+        await alertCatchUpRateLimited(fromBlock, toBlock, refusals);
+      }
       await catchUpSleep(waitMs);
     }
+  }
+}
+
+/**
+ * Tells the operator that the scan is held at one range. The scan keeps asking either way: the
+ * poll loop, the heartbeat and every answer wait for it, so a limit that does not lift (a quota
+ * used up, a key the provider no longer serves) must not pass unseen. An alert that cannot be
+ * sent is printed and changes nothing.
+ */
+async function alertCatchUpRateLimited(fromBlock, toBlock, refusals) {
+  const message = `The start-up catch-up is held at blocks ${fromBlock}-${toBlock}: the provider has refused that range as too many requests ${refusals} times in a row. The oracle keeps asking and answers nothing until the scan reaches the head.`;
+  try {
+    await sendAlert("Oracle Catch-up Rate-Limited", message);
+  } catch (alertError) {
+    console.error(`  Could not send the catch-up rate-limit alert: ${describeError(alertError)}`);
   }
 }
 
 // The widest block range of one log query when EVENT_BATCH_SIZE is unset.
 const DEFAULT_EVENT_BATCH_SIZE = 2000;
 
-// The catch-up's first wait after a rate-limit answer is twice this (pollBackoff doubles it).
+// A wait after a rate-limit answer is at least twice this: pollBackoff doubles its current wait,
+// which starts here and, after an answer, comes back toward it by halves.
 const CATCH_UP_BACKOFF_BASE_MS = 1000;
+
+// How many refusals of one range in a row make one alert. Ten is past any passing limit: with
+// the waits doubling from 2 s to the cap, the tenth comes after several minutes of refusals.
+const CATCH_UP_REFUSALS_PER_ALERT = 10;
 
 function sleepMs(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));

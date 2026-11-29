@@ -757,7 +757,8 @@ The metrics file gains a `settle` block (`settleMs`, `durationMs`, `fromBlock`, 
   metadata update holds no escrow and has no refund, so no block after the cursor is skipped.
 - **Catch-up pace.** Batches of `EVENT_BATCH_SIZE` blocks follow one another with no pause; only a
   rate-limit answer (HTTP 429 or a JSON-RPC rate-limit error) makes the scan wait, and it then
-  asks for the same range again. New prompts are answered only once the scan has reached the
+  asks for the same range again; a range refused ten times in a row raises the alert "Oracle
+  Catch-up Rate-Limited", and the scan keeps asking. New prompts are answered only once the scan has reached the
   head, and the scan moves `EVENT_BATCH_SIZE` blocks per log query, one query at a time, each
   waiting for its events to be handled. With `EVENT_BATCH_SIZE=10` on Base Sepolia's 200 ms blocks
   an hour of downtime is 18,000 blocks, so 1,800 queries: at 0.2 s a round trip that is about six
