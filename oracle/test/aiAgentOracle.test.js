@@ -259,6 +259,99 @@ describe("aiAgentOracle", function () {
     );
   });
 
+  describe("the catch-up scan's pace", () => {
+    let contract;
+    let sleeps;
+
+    beforeEach(() => {
+      ({ contract } = stubs["./contractUtility"].initializeOracle());
+      contract.queryFilter.resolves([]);
+      sleeps = [];
+      aiAgentOracle.initForTest({
+        ...stubs["./contractUtility"].initializeOracle(),
+        stateStore,
+        catchUpSleep: async (ms) => {
+          sleeps.push(ms);
+        },
+      });
+      process.env.EVENT_BATCH_SIZE = "10";
+    });
+
+    afterEach(() => {
+      delete process.env.EVENT_BATCH_SIZE;
+    });
+
+    const ranges = () => contract.queryFilter.getCalls().map((c) => [c.args[1], c.args[2]]);
+
+    it("makes no pause between batches while the provider answers", async () => {
+      const timers = sinon.spy(global, "setTimeout");
+
+      await aiAgentOracle.processPastEvents(1, 30);
+
+      // Three batches of 10: 1-10, 11-20, 21-30.
+      expect(ranges()).to.deep.equal([
+        [1, 10],
+        [11, 20],
+        [21, 30],
+      ]);
+      expect(sleeps, "no wait asked for").to.deep.equal([]);
+      const timed = timers.getCalls().filter((c) => Number(c.args[1]) > 0);
+      expect(timed, "no timer set between batches").to.have.lengthOf(0);
+      expect(await stateStore.loadCursor()).to.equal(30);
+    });
+
+    it("waits and asks again for a batch the provider refused as too many requests", async () => {
+      contract.queryFilter.onCall(1).rejects(refusedByProvider(429, "Too Many Requests"));
+      contract.queryFilter.onCall(2).rejects(refusedByProvider(429, "Too Many Requests"));
+
+      await aiAgentOracle.processPastEvents(1, 30);
+
+      // The refused range 11-20 is asked three times; no block is left out.
+      expect(ranges()).to.deep.equal([
+        [1, 10],
+        [11, 20],
+        [11, 20],
+        [11, 20],
+        [21, 30],
+      ]);
+      // The poll backoff from a 1 s base: 1,000 × 2 = 2,000, then 2,000 × 2 = 4,000.
+      expect(sleeps).to.deep.equal([2000, 4000]);
+      expect(await stateStore.loadCursor()).to.equal(30);
+      expect(stubs["./alerting"].sendAlert.called, "a rate limit is not a failed catch-up").to.equal(
+        false,
+      );
+    });
+
+    it("waits as long as the provider asked when that is longer", async () => {
+      contract.queryFilter
+        .onCall(0)
+        .rejects(refusedByProvider(429, "Too Many Requests", { "retry-after": "7" }));
+
+      await aiAgentOracle.processPastEvents(1, 10);
+
+      // Retry-After: 7 s is above the doubled 2 s.
+      expect(sleeps).to.deep.equal([7000]);
+      expect(ranges()).to.deep.equal([
+        [1, 10],
+        [1, 10],
+      ]);
+    });
+
+    it("still stops the start on a failure that is not a rate limit", async () => {
+      contract.queryFilter.onCall(1).rejects(refusedByProvider(503, "Service Unavailable"));
+
+      const thrown = await aiAgentOracle.processPastEvents(1, 30).then(
+        () => null,
+        (error) => error,
+      );
+
+      expect(thrown).to.be.an("error");
+      expect(sleeps).to.deep.equal([]);
+      // The cursor is where the last good batch left it.
+      expect(await stateStore.loadCursor()).to.equal(10);
+    });
+  });
+
   describe("start", () => {
     beforeEach(() => {
       process.env.EVENT_BATCH_SIZE = "10000";
@@ -276,14 +369,124 @@ describe("aiAgentOracle", function () {
       expect(await stateStore.loadCursor()).to.equal(null);
       const mockedProvider = stubs["./contractUtility"].initializeOracle().provider;
       mockedProvider.getBlockNumber.resolves(10000);
+      // Block n made at second 2n: 2-second blocks.
+      mockedProvider.getBlock.callsFake(async (n) => ({ timestamp: n * 2 }));
       const queryFilterStub = stubs["./contractUtility"].initializeOracle().contract.queryFilter;
 
       await aiAgentOracle.start();
 
-      // Assert: processPastEvents was called with the correct lookback window (8200 to 10000).
+      // Assert: processPastEvents was called with the refund window's look-back: one hour of
+      // 2-second blocks is 1,800 blocks, so 8200 to 10000.
       // We verify this by checking the arguments of its dependency, queryFilter.
       expect(queryFilterStub.firstCall.args[1]).to.equal(8200);
       expect(queryFilterStub.firstCall.args[2]).to.equal(10000);
+    });
+
+    describe("where the catch-up starts: the escrow's one-hour refund window", () => {
+      let provider;
+      let queryFilter;
+      let warnings;
+
+      beforeEach(() => {
+        ({ provider, contract: { queryFilter } } = stubs["./contractUtility"].initializeOracle());
+        provider.getBlockNumber.resolves(10000);
+        // Block n made at second n: 1-second blocks, so the hour is 3,600 blocks and its first
+        // block at head 10,000 is 10,000 - 3,600 = 6,400.
+        provider.getBlock.callsFake(async (n) => ({ timestamp: n }));
+        warnings = [];
+        const realWarn = console.warn;
+        sinon.stub(console, "warn").callsFake((...args) => {
+          warnings.push(args.join(" "));
+          return realWarn.apply(console, args);
+        });
+      });
+
+      const skipWarnings = () => warnings.filter((line) => line.includes("refund window"));
+
+      it("looks back the window's measured length with no stored cursor", async () => {
+        await aiAgentOracle.start();
+
+        expect(queryFilter.firstCall.args[1]).to.equal(6400);
+        expect(queryFilter.firstCall.args[2]).to.equal(10000);
+      });
+
+      it("moves a cursor older than the window up to the window's first block, once and saved", async () => {
+        await stateStore.advanceCursor(5000);
+        let cursorAtFirstScan;
+        queryFilter.callsFake(async () => {
+          cursorAtFirstScan ??= await stateStore.loadCursor();
+          return [];
+        });
+
+        await aiAgentOracle.start();
+
+        expect(queryFilter.firstCall.args[1]).to.equal(6400);
+        // Saved before the scan, so a restart does not measure the skip again: 6,400 - 1.
+        expect(cursorAtFirstScan).to.equal(6399);
+        // Blocks 5,001 to 6,399 are skipped: 6,400 - 5,001 = 1,399.
+        expect(skipWarnings()).to.have.lengthOf(1);
+        expect(skipWarnings()[0]).to.include("1399");
+        expect(await stateStore.loadCursor()).to.equal(10000);
+      });
+
+      it("resumes the block after a cursor inside the window", async () => {
+        await stateStore.advanceCursor(9000);
+
+        await aiAgentOracle.start();
+
+        expect(queryFilter.firstCall.args[1]).to.equal(9001);
+        expect(skipWarnings()).to.have.lengthOf(0);
+      });
+
+      it("resumes at the window's first block from the cursor just before it, with no warning", async () => {
+        await stateStore.advanceCursor(6399);
+
+        await aiAgentOracle.start();
+
+        expect(queryFilter.firstCall.args[1]).to.equal(6400);
+        expect(skipWarnings()).to.have.lengthOf(0);
+      });
+
+      it("still rewinds a cursor ahead of the head, and does not clamp it", async () => {
+        await stateStore.advanceCursor(12000);
+
+        await aiAgentOracle.start();
+
+        expect(await stateStore.loadCursor()).to.equal(10000);
+        expect(skipWarnings()).to.have.lengthOf(0);
+      });
+
+      it("looks back the window when the cursor cannot be read, and writes nothing over it", async () => {
+        await stateStore.advanceCursor(5000);
+        resumeCursorOverride = async ({ onUnavailable }) => {
+          await onUnavailable(new Error("read timed out"));
+          return { cursor: null, source: "unavailable" };
+        };
+        let cursorAtFirstScan;
+        queryFilter.callsFake(async () => {
+          cursorAtFirstScan ??= await stateStore.loadCursor();
+          return [];
+        });
+
+        try {
+          await aiAgentOracle.start();
+        } finally {
+          resumeCursorOverride = undefined;
+        }
+
+        expect(queryFilter.firstCall.args[1]).to.equal(6400);
+        expect(cursorAtFirstScan).to.equal(5000);
+      });
+
+      it("falls back to 200 ms blocks when the block time cannot be measured", async () => {
+        provider.getBlockNumber.resolves(30000);
+        provider.getBlock.rejects(new Error("header not found"));
+
+        await aiAgentOracle.start();
+
+        // 3,600,000 ms / 200 ms = 18,000 blocks: 30,000 - 18,000 = 12,000.
+        expect(queryFilter.firstCall.args[1]).to.equal(12000);
+      });
     });
 
     describe("with keys made by the ROFL key service", () => {
@@ -1281,6 +1484,8 @@ describe("aiAgentOracle", function () {
       // The head is 10,000 when the oracle boots and 20,000 by the time the role is granted.
       mockedProvider.getBlockNumber.resolves(20000);
       mockedProvider.getBlockNumber.onCall(0).resolves(10000);
+      // 2-second blocks: the one-hour look-back is 1,800 blocks.
+      mockedProvider.getBlock.callsFake(async (n) => ({ timestamp: n * 2 }));
       // What the store holds while the oracle is still waiting: a restart then must resume from
       // the same place, not from a look-back measured at the later restart.
       let cursorDuringWait;
@@ -1312,6 +1517,8 @@ describe("aiAgentOracle", function () {
         stubs["./contractUtility"].initializeOracle();
       mockedContract.queryFilter.resolves([]);
       mockedProvider.getBlockNumber.resolves(10000);
+      // 2-second blocks: the one-hour look-back is 1,800 blocks.
+      mockedProvider.getBlock.callsFake(async (n) => ({ timestamp: n * 2 }));
       // A cursor exists, but the read fails at boot while writes still work.
       await stateStore.advanceCursor(5000);
       resumeCursorOverride = async ({ onUnavailable }) => {
