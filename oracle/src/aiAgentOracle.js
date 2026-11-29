@@ -78,6 +78,7 @@ const {
   isRetryableError,
   NoModelAnswerError,
   isTransientProviderError,
+  isRateLimitError,
   StoredFileTooLargeError,
 } = require("./errors");
 const { submitTx } = require("./roflUtility");
@@ -105,6 +106,7 @@ const {
   createPollBackoff,
 } = require("./pollBackoff");
 const { describeError, describedError, errorKind } = require("./errorDescription");
+const { refundWindowBlocks, resumeFrom } = require("./catchUpWindow");
 
 // The plugin logs to the same place as the oracle: it describes its errors with the oracle's own
 // describer, which knows the secret parts of every configured address. Handed over here, when the
@@ -514,6 +516,7 @@ function initForTest(testComponents) {
   expectedChainId = testComponents.expectedChainId;
   deploymentChainId = testComponents.chainId;
   if (testComponents.monotonicNow) buildAlertThrottles(testComponents.monotonicNow);
+  catchUpSleep = testComponents.catchUpSleep ?? sleepMs;
   if (testComponents.stateStore) {
     stateStore = testComponents.stateStore;
     lastProcessedBlockInMemory = null;
@@ -3725,6 +3728,15 @@ async function processPastEvents(fromBlock, toBlock) {
   // allow as few as 5 or 10 blocks), so set EVENT_BATCH_SIZE to the endpoint's limit.
   const BATCH_SIZE = positiveIntFromEnv("EVENT_BATCH_SIZE", DEFAULT_EVENT_BATCH_SIZE);
 
+  // Batches follow one another with no pause; only a rate-limit answer makes the scan wait.
+  const backoff = createPollBackoff({
+    baseMs: CATCH_UP_BACKOFF_BASE_MS,
+    capMs: Math.max(
+      CATCH_UP_BACKOFF_BASE_MS,
+      positiveIntFromEnv("POLL_BACKOFF_CAP_MS", DEFAULT_POLL_BACKOFF_CAP_MS),
+    ),
+  });
+
   let currentStart = fromBlock;
 
   while (currentStart <= toBlock) {
@@ -3737,9 +3749,7 @@ async function processPastEvents(fromBlock, toBlock) {
 
     try {
       // One query for all four event types, already in chain order.
-      const allEvents = await queryOracleWorkEvents(contract, currentStart, currentEnd, {
-        onUndecodable: reportUndecodableLog,
-      });
+      const allEvents = await queryCatchUpBatch(currentStart, currentEnd, backoff);
 
       if (allEvents.length > 0) {
         console.log(`     Found ${allEvents.length} events in batch. Queueing...`);
@@ -3756,9 +3766,6 @@ async function processPastEvents(fromBlock, toBlock) {
 
       // Move window forward
       currentStart = currentEnd + 1;
-
-      // Optional: Small delay to be nice to the RPC
-      await new Promise((resolve) => setTimeout(resolve, 1000));
     } catch (error) {
       // Described, and the raw error not printed: a provider error carries the request address.
       const alertMessage = `Failed during historical event catch-up process between blocks ${currentStart}-${currentEnd}. The oracle may need intervention. Error: ${describeError(error)}`;
@@ -3776,8 +3783,43 @@ async function processPastEvents(fromBlock, toBlock) {
   console.log("Catch-up complete.");
 }
 
+/**
+ * The oracle-work events of one catch-up batch. A rate-limit answer is waited out and the same
+ * range asked for again, for as long as the provider keeps refusing, so no block is left out; the
+ * wait doubles from CATCH_UP_BACKOFF_BASE_MS up to the poll loop's cap and is at least what a
+ * Retry-After asked for. Any other failure is thrown to the caller.
+ */
+async function queryCatchUpBatch(fromBlock, toBlock, backoff) {
+  while (true) {
+    try {
+      const events = await queryOracleWorkEvents(contract, fromBlock, toBlock, {
+        onUndecodable: reportUndecodableLog,
+      });
+      backoff.success();
+      return events;
+    } catch (error) {
+      if (!isRateLimitError(error)) throw error;
+      const waitMs = backoff.failure(error);
+      console.warn(
+        `  Blocks ${fromBlock}-${toBlock} refused as too many requests (${describeError(error)}); asking again in ${waitMs / 1000} s.`,
+      );
+      await catchUpSleep(waitMs);
+    }
+  }
+}
+
 // The widest block range of one log query when EVENT_BATCH_SIZE is unset.
 const DEFAULT_EVENT_BATCH_SIZE = 2000;
+
+// The catch-up's first wait after a rate-limit answer is twice this (pollBackoff doubles it).
+const CATCH_UP_BACKOFF_BASE_MS = 1000;
+
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// How the catch-up waits after a rate-limit answer. A test hands in its own (initForTest).
+let catchUpSleep = sleepMs;
 
 /**
  * A positive whole number from the environment, or the default when unset. Start-up validation
@@ -4057,9 +4099,15 @@ async function start() {
   }
 
   const bootBlock = await provider.getBlockNumber();
-  // With no stored cursor, look back 1,800 blocks (about six minutes on Base's 200 ms blocks).
-  // Otherwise, start from the next block after the last processed one.
-  const lookback = 1800;
+  // The scan covers the escrow's one-hour refund window (catchUpWindow.js), as many blocks as the
+  // chain's measured block time makes it. With no stored cursor it starts at the window's first
+  // block; a stored cursor inside the window resumes at the next block, and one older than the
+  // window is moved up to the window's first block.
+  const lookback = await refundWindowBlocks({
+    getBlock: (n) => provider.getBlock(n),
+    head: bootBlock,
+  });
+  const windowStart = Math.max(0, bootBlock - lookback);
   let resumeCursor = resume.cursor;
   if (resumeCursor !== null && resumeCursor > bootBlock) {
     // The stored block does not exist (a reverted local chain, an RPC that lags). The store only
@@ -4071,7 +4119,15 @@ async function start() {
     resumeCursor = bootBlock;
     await rewindCursor(resumeCursor);
   }
-  const fromBlock = resumeCursor === null ? Math.max(0, bootBlock - lookback) : resumeCursor + 1;
+  const { fromBlock, skippedBlocks } = resumeFrom({ cursor: resumeCursor, windowStart });
+  if (skippedBlocks > 0) {
+    console.warn(
+      `[OracleState] Stored cursor ${resumeCursor} is older than the one-hour refund window; skipping ${skippedBlocks} blocks (${resumeCursor + 1} to ${fromBlock - 1}) and resuming at block ${fromBlock}.`,
+    );
+    // Stored now, a forward move like any other, so a restart resumes from here and does not
+    // measure the skip again.
+    await persistCursor(fromBlock - 1);
+  }
   if (resume.source === "none" && fromBlock > 0) {
     // Stored now, so a restart during a wait resumes from this same block instead of measuring
     // a new look-back from a later head. Not when the cursor could not be read: one may exist,

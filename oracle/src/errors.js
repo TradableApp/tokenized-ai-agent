@@ -162,6 +162,39 @@ function isRpcErrorThatIsNotARevert(error) {
 }
 
 /**
+ * Did the chain provider refuse a request because it was asked too often?
+ *
+ * Two shapes, both from ethers:
+ * - SERVER_ERROR for an HTTP 429. ethers retries a 429 itself a few times first; when it stops it
+ *   reports the response as 599 with the 429 in its status text (`info.responseStatus`).
+ * - UNKNOWN_ERROR for a JSON-RPC error answered in the body (see TRANSIENT_PROVIDER_CODES), when
+ *   that error's code is 429 or its message says rate limit or too many requests.
+ *
+ * Narrower than isTransientProviderError on purpose: a caller that waits and asks again on this
+ * would ask for ever on an error no pace fixes. EIP-1474's -32005 "limit exceeded" is not taken
+ * by its code, since providers also give it for a log query whose result is too large.
+ */
+function isRateLimitError(error) {
+  if (error === null || typeof error !== "object") return false;
+
+  if (error.code === "SERVER_ERROR") {
+    if (error.response?.statusCode === 429) return true;
+    return /\b429\b/.test(String(error.info?.responseStatus ?? ""));
+  }
+
+  if (error.code === "UNKNOWN_ERROR") {
+    const rpcError = error.error;
+    if (rpcError?.code === 429) return true;
+    return (
+      typeof rpcError?.message === "string" &&
+      /rate[\s-]?limit|too many requests/i.test(rpcError.message)
+    );
+  }
+
+  return false;
+}
+
+/**
  * A file was not uploaded because it is larger than the largest file the oracle writes
  * (`LARGEST_WRITTEN_FILE_BYTES`), which is what every reader of stored files allows for. A file
  * over it would be refused by the next prompt that reads it, so it is never written.
@@ -191,4 +224,5 @@ module.exports = {
   StoredFileTimeoutError,
   StoredFileWriteRefusedError,
   isTransientProviderError,
+  isRateLimitError,
 };

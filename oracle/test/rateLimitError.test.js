@@ -59,9 +59,9 @@ describe("isRateLimitError — a provider saying it was asked too often", () => 
   it("is not a result or range the provider refuses whatever the pace", () => {
     // EIP-1474's -32005 "limit exceeded" is also how a provider refuses a query whose result is
     // too large; asking again at any pace gets the same answer.
-    expect(isRateLimitError(rpcBodyError(-32005, "query returned more than 10000 results"))).to.equal(
-      false,
-    );
+    expect(
+      isRateLimitError(rpcBodyError(-32005, "query returned more than 10000 results")),
+    ).to.equal(false);
     expect(isRateLimitError(rpcBodyError(-32600, "block range is too wide"))).to.equal(false);
   });
 
