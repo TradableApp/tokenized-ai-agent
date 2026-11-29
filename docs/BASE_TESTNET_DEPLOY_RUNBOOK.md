@@ -927,8 +927,9 @@ agent and escrow" under Lessons learned).
      together: where the environment is applied by hand, `terraform apply
      -replace=random_password.sense_ai_app`; where the pipeline applies it, a pull request that
      replaces that resource. Then, in
-     the same window, run `rofl:set` and `rofl update` and restart every consumer: this oracle
-     deployment and each `sense-ai-core` deployment that reads the instance. Never change the
+     the same window, push the new password to every consumer and restart it: for this oracle
+     deployment, steps 5 and 7 below (`rofl:set:sepolia-on-mainnet`, then the `rofl update`); for
+     each `sense-ai-core` deployment that reads the instance, its own `rofl:set` and update. Never change the
      user's password by hand: the next `terraform apply` sets it back;
    - the model key, `GOOGLE_GENERATIVE_AI_API_KEY`: a new key from the provider, written above
      the delimiter in the env file, and the old key revoked once the oracle runs on the new one.
@@ -938,7 +939,7 @@ agent and escrow" under Lessons learned).
 3. **Trust root.** `oasis rofl trust-root --network mainnet --paratime sapphire` and set `height`
    and `hash` under `deployments.base-mainnet.trust_root` in `rofl.yaml` (the app runs on Sapphire
    mainnet, so A.1's testnet root is not this one).
-4. **Image.** `bun run image:build:base-testnet`, then `! bun run image:push:base-testnet`, which
+4. **Image.** `bun run image:build:base-testnet`, then `bun run image:push:base-testnet`, which
    pins the digest in `compose.base-testnet.yaml` (A.3 to A.4b).
 5. **`bun run rofl:set:sepolia-on-mainnet`. Not optional.** It pushes the secrets to the
    `base-mainnet` deployment, removes the ones the env files no longer list, and regenerates the
