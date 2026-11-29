@@ -332,8 +332,14 @@ describe("start-up check — STORAGE_PROVIDER", () => {
   });
 
   it("does not ask about the value under mock storage, which never reads it for a provider", () => {
-    expect(problemsOf(env({ USE_MOCK_STORAGE: "true", STORAGE_PROVIDER: "autonomys" }))).to.equal(
-      null,
-    );
+    // Mock storage is refused on a deployed network, so this runs on a local one, where the
+    // oracle takes its key from PRIVATE_KEY (a Hardhat development account's key).
+    const local = {
+      NETWORK_NAME: "base-localnet",
+      PRIVATE_KEY: "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d",
+    };
+    expect(
+      problemsOf(env({ ...local, USE_MOCK_STORAGE: "true", STORAGE_PROVIDER: "autonomys" })),
+    ).to.equal(null);
   });
 });

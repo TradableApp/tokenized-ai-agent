@@ -743,7 +743,7 @@ describe("answer path and live stream", function () {
 
       let thrown;
       await oracle
-        .handlePrompt(USER, 9, 456, 457, promptPayload("Hello there"), "0xkey", fakeEvent())
+        .handlePrompt(USER, 9, 456, 457, promptPayload("Hello there"), "0x6b6579", fakeEvent())
         .catch((error) => {
           thrown = error;
         });
@@ -760,7 +760,7 @@ describe("answer path and live stream", function () {
 
       // The retry, once a model answers again, is a run of its own that answers.
       stubs["./geminiDirect"].queryGeminiDirect.resolves("An answer after the outage.");
-      await oracle.handlePrompt(USER, 9, 456, 457, promptPayload("Hello there"), "0xkey", fakeEvent());
+      await oracle.handlePrompt(USER, 9, 456, 457, promptPayload("Hello there"), "0x6b6579", fakeEvent());
       await oracle.flushStreamsForTest();
 
       frames = sink.frames("457");
@@ -778,7 +778,7 @@ describe("answer path and live stream", function () {
         scriptFor: () => ({ fail: new Error("model 404") }),
       });
 
-      await oracle.handlePrompt(USER, 9, 456, 457, promptPayload("Hello there"), "0xkey", fakeEvent());
+      await oracle.handlePrompt(USER, 9, 456, 457, promptPayload("Hello there"), "0x6b6579", fakeEvent());
       await oracle.flushStreamsForTest();
 
       expect(contract.submitAnswer.calledOnce).to.equal(true);
@@ -793,7 +793,7 @@ describe("answer path and live stream", function () {
         scriptFor: () => ({ thoughts: [], answer: text }),
       });
 
-      await oracle.handlePrompt(USER, 9, 456, 457, promptPayload("What is an API 404?"), "0xkey", fakeEvent());
+      await oracle.handlePrompt(USER, 9, 456, 457, promptPayload("What is an API 404?"), "0x6b6579", fakeEvent());
       await oracle.flushStreamsForTest();
 
       expect(contract.submitAnswer.calledOnce).to.equal(true);
@@ -809,7 +809,7 @@ describe("answer path and live stream", function () {
           scriptFor: () => ({ fail: new Error("model 503") }),
         });
 
-        await oracle.handlePrompt(USER, 9, 456, 457, promptPayload("Hello there"), "0xkey", fakeEvent());
+        await oracle.handlePrompt(USER, 9, 456, 457, promptPayload("Hello there"), "0x6b6579", fakeEvent());
         await oracle.flushStreamsForTest();
 
         expect(contract.submitAnswer.calledOnce).to.equal(true);
@@ -826,7 +826,7 @@ describe("answer path and live stream", function () {
       stubs["./geminiDirect"].queryGeminiDirect.rejects(new Error("Gemini is down"));
 
       const thrown = await thrownBy(() =>
-        oracle.handlePrompt(USER, 9, 456, 457, promptPayload("Hello there"), "0xkey", fakeEvent()),
+        oracle.handlePrompt(USER, 9, 456, 457, promptPayload("Hello there"), "0x6b6579", fakeEvent()),
       );
       await oracle.flushStreamsForTest();
 
@@ -839,7 +839,7 @@ describe("answer path and live stream", function () {
       const { oracle, sink, contract, uploads } = loadOracle();
 
       const thrown = await thrownBy(() =>
-        oracle.handlePrompt(USER, 9, 456, 457, promptPayload("Hello there"), "0xkey", fakeEvent()),
+        oracle.handlePrompt(USER, 9, 456, 457, promptPayload("Hello there"), "0x6b6579", fakeEvent()),
       );
       await oracle.flushStreamsForTest();
 
@@ -876,7 +876,7 @@ describe("answer path and live stream", function () {
         const { oracle, sink, contract, uploads, stubs } = setup();
 
         const thrown = await thrownBy(() =>
-          oracle.handlePrompt(USER, 9, 456, 457, promptPayload("Hello there"), "0xkey", fakeEvent()),
+          oracle.handlePrompt(USER, 9, 456, 457, promptPayload("Hello there"), "0x6b6579", fakeEvent()),
         );
         await oracle.flushStreamsForTest();
 
