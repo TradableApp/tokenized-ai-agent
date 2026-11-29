@@ -51,6 +51,14 @@ describe("isRateLimitError — a provider saying it was asked too often", () => 
     expect(isRateLimitError(rpcBodyError(-32000, "Too Many Requests"))).to.equal(true);
   });
 
+  it("is a JSON-RPC error whose code 429 is written as a string", () => {
+    expect(isRateLimitError(rpcBodyError("429", "quota exceeded"))).to.equal(true);
+  });
+
+  it("is a -32005 whose message says rate limit: the message decides, not the code", () => {
+    expect(isRateLimitError(rpcBodyError(-32005, "rate limit exceeded"))).to.equal(true);
+  });
+
   it("is not a 503 or any other refusal", () => {
     expect(isRateLimitError(refusedByProvider(503, "Service Unavailable"))).to.equal(false);
     expect(isRateLimitError(refusedByProvider(401, "Unauthorized"))).to.equal(false);
