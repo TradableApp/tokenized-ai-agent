@@ -4,6 +4,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { expect } = chai;
+const { initFixtureRepo, commitChange } = require("./helpers/gitFixture");
 
 // Guards `scripts/rofl-preflight.sh`, the last gate before an ORC bundle exists.
 //
@@ -32,15 +33,27 @@ const AGENT_DB_LINE = "- POSTGRES_AGENT_DATABASE=oracle_agent";
 const DIGEST = `sha256:${"0123456789abcdef".repeat(4)}`;
 const PINNED_IMAGE = `ghcr.io/tradableapp/tokenized-ai-agent@${DIGEST}`;
 
+// The commit the pinned image was built from, written by pin-image-digest.sh beside the digest.
+// The fixture repository's HEAD stands in for this token when the compose is written.
+const HEAD = "__HEAD__";
+const builtFromLine = (sha) => `# image-built-from: ${sha}`;
+
 /** Wraps config lines in enough compose shape to exercise the bounded scan, not a stub. */
 function composeFixture(
   configLines,
-  { marker = MARKER, omitAgentDb = false, secretLines = [], imageLine = `image: ${PINNED_IMAGE}`, moreServices = [] } = {},
+  {
+    marker = MARKER,
+    omitAgentDb = false,
+    secretLines = [],
+    imageLine = `image: ${PINNED_IMAGE}`,
+    moreServices = [],
+    builtFrom = [builtFromLine(HEAD)],
+  } = {},
 ) {
   return [
     "services:",
     "  oracle:",
-    ...(imageLine === null ? [] : [`    ${imageLine}`]),
+    ...(imageLine === null ? [] : [...builtFrom.map((l) => `    ${l}`), `    ${imageLine}`]),
     "    environment:",
     "      # === 🔐 ROFL SECRETS ===",
     "      - PRIVATE_KEY=${PRIVATE_KEY:-}",
@@ -59,10 +72,35 @@ function composeFixture(
   ].join("\n");
 }
 
-function runPreflight(contents, name = "compose.base-testnet.yaml", { env = process.env, mode } = {}) {
+/**
+ * Writes the compose into a fixture repository (its HEAD replaces HEAD in the text) and runs the
+ * preflight on it. `envFiles` writes oracle/.env.oracle.<env> (`specific`) and oracle/.env.oracle
+ * (`base`), invented values only, an hour older than the compose unless `composeOlder` is set.
+ * `afterCommit(dir)` changes the repository before the run.
+ */
+function runPreflight(
+  contents,
+  name = "compose.base-testnet.yaml",
+  { env = process.env, mode, repo = true, envFiles, composeOlder = false, afterCommit } = {},
+) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ta-preflight-"));
+  const sha = repo ? initFixtureRepo(dir) : "0".repeat(40);
+  if (afterCommit) afterCommit(dir);
   const file = path.join(dir, name);
-  fs.writeFileSync(file, contents);
+  fs.writeFileSync(file, contents.split(HEAD).join(sha));
+  if (envFiles) {
+    const envName = name.replace(/^compose\./, "").replace(/\.yaml$/, "");
+    fs.mkdirSync(path.join(dir, "oracle"), { recursive: true });
+    const written = [];
+    if (envFiles.specific !== undefined) written.push([path.join(dir, "oracle", `.env.oracle.${envName}`), envFiles.specific]);
+    if (envFiles.base !== undefined) written.push([path.join(dir, "oracle", ".env.oracle"), envFiles.base]);
+    const now = Date.now() / 1000;
+    for (const [envPath, text] of written) {
+      fs.writeFileSync(envPath, text);
+      fs.utimesSync(envPath, now - 3600, now - 3600);
+    }
+    fs.utimesSync(file, composeOlder ? now - 7200 : now, composeOlder ? now - 7200 : now);
+  }
   if (mode !== undefined) fs.chmodSync(file, mode);
 
   try {
@@ -558,5 +596,192 @@ describe("rofl-preflight.sh", function () {
 
     expect(code).to.equal(0);
     expect(out).to.include("staleness check skipped");
+  });
+  describe("the compose's plaintext config is the one the env files generate", function () {
+    // image:push rewrites the compose after rofl:set, so the compose can be newer than an env file
+    // it no longer matches. The values below the delimiter are compared, not the file times.
+    const DELIMITER = "# === 📄 ORC BUNDLE CONFIGURATION (PLAINTEXT) ===";
+    const envText = (secrets, config) => [...secrets, DELIMITER, ...config, ""].join("\n");
+    const SPECIFIC = envText(["PRIVATE_KEY=0xinvented-secret-value"], [
+      "POSTGRES_AGENT_DATABASE=oracle_agent",
+      "LOG_LEVEL=invented-level-4410",
+      'mcp=""',
+    ]);
+    const BASE = envText(["API_TOKEN=invented-token-9087"], ["MODEL_NAME=invented-model-3321", "LOG_LEVEL=base-loses-5512"]);
+    const MATCHING = ["- LOG_LEVEL=invented-level-4410", "- mcp=", "- MODEL_NAME=invented-model-3321"];
+
+    it("passes a compose whose config is what the env files generate, base file included", function () {
+      const { code, out } = runPreflight(composeFixture(MATCHING), undefined, { envFiles: { specific: SPECIFIC, base: BASE } });
+
+      expect(code, out).to.equal(0);
+      expect(out).to.not.include("skipped");
+    });
+
+    it("refuses a value that differs, naming the key and never either value", function () {
+      const compose = composeFixture(["- LOG_LEVEL=stale-level-0071", "- mcp=", "- MODEL_NAME=invented-model-3321"]);
+      const { code, out } = runPreflight(compose, undefined, { envFiles: { specific: SPECIFIC, base: BASE } });
+
+      expect(code).to.equal(1);
+      expect(out).to.include("LOG_LEVEL");
+      expect(out).to.include("bun run rofl:set:base-testnet");
+      for (const value of ["stale-level-0071", "invented-level-4410", "base-loses-5512"]) expect(out).to.not.include(value);
+    });
+
+    it("refuses a config key the env files have and the compose lacks", function () {
+      const { code, out } = runPreflight(composeFixture(["- LOG_LEVEL=invented-level-4410", "- mcp="]), undefined, {
+        envFiles: { specific: SPECIFIC, base: BASE },
+      });
+
+      expect(code).to.equal(1);
+      expect(out).to.include("MODEL_NAME");
+      expect(out).to.include("bun run rofl:set:base-testnet");
+      expect(out).to.not.include("invented-model-3321");
+    });
+
+    it("refuses a config key the compose has and the env files lack", function () {
+      const { code, out } = runPreflight(composeFixture([...MATCHING, "- RETIRED_SETTING=left-behind-6650"]), undefined, {
+        envFiles: { specific: SPECIFIC, base: BASE },
+      });
+
+      expect(code).to.equal(1);
+      expect(out).to.include("RETIRED_SETTING");
+      expect(out).to.not.include("left-behind-6650");
+    });
+
+    it("refuses a key listed twice in the compose", function () {
+      const { code, out } = runPreflight(composeFixture([...MATCHING, "- MODEL_NAME=invented-model-3321"]), undefined, {
+        envFiles: { specific: SPECIFIC, base: BASE },
+      });
+
+      expect(code).to.equal(1);
+      expect(out).to.include("MODEL_NAME");
+    });
+
+    it("does not expect in the config a key the env-specific file holds as a secret", function () {
+      // The generator reads the env-specific file first and takes each key once, so a key above its
+      // delimiter is never written as plaintext, even where the base file has it below.
+      const specific = envText(["PRIVATE_KEY=0xinvented-secret-value", "MODEL_NAME=invented-secret-1180"], [
+        "POSTGRES_AGENT_DATABASE=oracle_agent",
+        "LOG_LEVEL=invented-level-4410",
+        'mcp=""',
+      ]);
+      const { code, out } = runPreflight(composeFixture(["- LOG_LEVEL=invented-level-4410", "- mcp="]), undefined, {
+        envFiles: { specific, base: BASE },
+      });
+
+      expect(code, out).to.equal(0);
+    });
+
+    it("refuses, naming the file, when the base env file is missing", function () {
+      const { code, out } = runPreflight(composeFixture(MATCHING), undefined, { envFiles: { specific: SPECIFIC } });
+
+      expect(code).to.equal(1);
+      expect(out).to.include("oracle/.env.oracle");
+      expect(out).to.not.include("✅");
+    });
+
+    it("compares only the environment list: a KEY=value entry under a later key is not config", function () {
+      const compose = composeFixture(MATCHING, {
+        moreServices: ["    labels:", "      - INVENTED_LABEL=invented-label-7702"],
+      });
+      const { code, out } = runPreflight(compose, undefined, { envFiles: { specific: SPECIFIC, base: BASE } });
+
+      expect(code, out).to.equal(0);
+      expect(out).to.not.include("INVENTED_LABEL");
+    });
+
+    it("keeps the time check: refuses a compose older than its env file", function () {
+      const { code, out } = runPreflight(composeFixture(MATCHING), undefined, {
+        envFiles: { specific: SPECIFIC, base: BASE },
+        composeOlder: true,
+      });
+
+      expect(code).to.equal(1);
+      expect(out).to.include("is older than");
+      expect(out).to.include("bun run rofl:set:base-testnet");
+    });
+  });
+
+  describe("the pinned image was built from the oracle code being deployed", function () {
+    const refusesBuiltFrom = ({ code, out }, why) => {
+      expect(code, out).to.equal(1);
+      expect(out).to.include("image-built-from");
+      expect(out).to.match(why);
+      expect(out).to.include("bun run image:build:base-testnet");
+      expect(out).to.include("bun run image:push:base-testnet");
+      expect(out).to.not.include("✅");
+    };
+
+    it("passes when the recorded commit is HEAD", function () {
+      const { code, out } = runPreflight(composeFixture(["- LOG_LEVEL=warn"]));
+
+      expect(code, out).to.equal(0);
+    });
+
+    it("passes when only files the image does not copy changed since the recorded commit", function () {
+      const { code, out } = runPreflight(composeFixture(["- LOG_LEVEL=warn"]), undefined, {
+        afterCommit: (dir) => commitChange(dir, "docs/notes.md"),
+      });
+
+      expect(code, out).to.equal(0);
+    });
+
+    for (const changed of [
+      "oracle/src/index.js",
+      "oracle/packages/sense-ai-brain/index.js",
+      "Dockerfile.oracle",
+      ".dockerignore",
+      "packages/shared-schema/index.ts",
+      "contracts/Agent.sol",
+    ]) {
+      it(`refuses when ${changed} changed since the recorded commit`, function () {
+        refusesBuiltFrom(
+          runPreflight(composeFixture(["- LOG_LEVEL=warn"]), undefined, { afterCommit: (dir) => commitChange(dir, changed) }),
+          /built from other oracle code/,
+        );
+      });
+    }
+
+    it("refuses a compose with no record of the commit", function () {
+      refusesBuiltFrom(runPreflight(composeFixture(["- LOG_LEVEL=warn"], { builtFrom: [] })), /no .*image-built-from/);
+    });
+
+    it("refuses a record that is not 40 lower-case hex characters", function () {
+      const hex = "0123456789abcdef".repeat(3).slice(0, 40);
+      for (const value of [hex.slice(1), `${hex}0`, hex.toUpperCase(), `${hex.slice(1)}g`, "", `${hex} extra`, "HEAD"]) {
+        refusesBuiltFrom(
+          runPreflight(composeFixture(["- LOG_LEVEL=warn"], { builtFrom: [`# image-built-from: ${value}`] })),
+          /malformed/,
+        );
+      }
+    });
+
+    it("refuses records naming two different commits", function () {
+      refusesBuiltFrom(
+        runPreflight(
+          composeFixture(["- LOG_LEVEL=warn"], { builtFrom: [builtFromLine(HEAD), builtFromLine("a".repeat(40))] }),
+        ),
+        /different commits/,
+      );
+    });
+
+    it("refuses a commit the repository does not know", function () {
+      refusesBuiltFrom(
+        runPreflight(composeFixture(["- LOG_LEVEL=warn"], { builtFrom: [builtFromLine("b".repeat(40))] })),
+        /not a commit in this repository/,
+      );
+    });
+
+    it("refuses a compose outside a git repository", function () {
+      refusesBuiltFrom(runPreflight(composeFixture(["- LOG_LEVEL=warn"]), undefined, { repo: false }), /git repository/);
+    });
+
+    it("names the release command for a mainnet compose", function () {
+      const { code, out } = runPreflight(composeFixture(["- LOG_LEVEL=warn"], { builtFrom: [] }), "compose.base-mainnet.yaml");
+
+      expect(code).to.equal(1);
+      expect(out).to.include("image-built-from");
+      expect(out).to.include("bun run release:base-mainnet");
+    });
   });
 });

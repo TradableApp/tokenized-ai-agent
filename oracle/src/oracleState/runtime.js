@@ -72,7 +72,8 @@ function defaultSleep(ms) {
 }
 
 /**
- * The block the oracle last finished, or null when it has to fall back to a recent-block lookback.
+ * The block the oracle last finished, or null when it has to fall back to the look-back over the
+ * refund window (catchUpWindow.js).
  *
  * Never throws: a database that cannot be read at start-up must not stop the oracle from
  * answering new prompts. But it does not give up quickly either. Falling back is not free — the

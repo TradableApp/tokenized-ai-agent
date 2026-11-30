@@ -440,6 +440,12 @@ notes that used to sit on A.8/A.9 predate it. Read-only commands (`rofl trust-ro
   fixes which image the enclave runs; A.6's preflight refuses a compose that names an image by tag
   alone. If the push succeeded and the pin did not (the registry did not answer, buildx missing),
   run `bun run image:pin:base-testnet` on its own; it changes nothing when the digest is already there.
+  The pin also writes `# image-built-from: <commit>` (HEAD; it refuses while the oracle, the
+  Dockerfile, `.dockerignore`, the shared schema or the contracts have uncommitted changes), and
+  A.6's preflight refuses a compose with no such line, or whose commit holds other oracle code than
+  HEAD, and one whose plaintext config differs from what `oracle/.env.oracle{,.base-testnet}`
+  generate (it names the key; run `rofl:set:base-testnet`). The committed compose files have no
+  such line yet, so the preflight refuses them until the next image build and push.
   ⚠️ **Check the first deploy from a pinned file on a testnet machine.** A default buildx push makes
   an image index (the image manifest plus a provenance attestation), so the digest pinned is the
   index's. The Base Sepolia verification run (sense-ai-e2e `docs/BASE_SEPOLIA_VERIFICATION.md`)
@@ -750,8 +756,22 @@ The metrics file gains a `settle` block (`settleMs`, `durationMs`, `fromBlock`, 
   each scanned batch and read once at start-up. It survives a machine restart and a
   `--wipe-storage` deploy. (Before this, it was a file on the volume and a restart lost it.)
 - **Cold start.** With no stored cursor, or a database that cannot be read (which also raises an
-  alert), the oracle replays `[head − 1800, head]` (six minutes on Base at 200 ms blocks).
-  Otherwise it resumes at the stored block + 1.
+  alert), the oracle scans the escrow's one-hour refund window: `[head − N, head]`, where N is the
+  hour in blocks at the block time measured from the chain at start-up (18,000 on Base Sepolia's
+  200 ms blocks, and 18,000 too whenever the block time cannot be measured).
+- **Stored cursor.** The oracle resumes at the stored block + 1, however old it is: a branch or a
+  metadata update holds no escrow and has no refund, so no block after the cursor is skipped.
+- **Catch-up pace.** Batches of `EVENT_BATCH_SIZE` blocks follow one another with no pause; only a
+  rate-limit answer (HTTP 429 or a JSON-RPC rate-limit error) makes the scan wait, and it then
+  asks for the same range again; a range refused ten times in a row raises the alert "Oracle
+  Catch-up Rate-Limited", and the scan keeps asking. New prompts are answered only once the scan has reached the
+  head, and the scan moves `EVENT_BATCH_SIZE` blocks per log query, one query at a time, each
+  waiting for its events to be handled. With `EVENT_BATCH_SIZE=10` on Base Sepolia's 200 ms blocks
+  an hour of downtime is 18,000 blocks, so 1,800 queries: at 0.2 s a round trip that is about six
+  minutes of scanning before answering resumes, longer when the RPC rate-limits or the range holds
+  events.
+- **Branch replay.** A branch already submitted is skipped before its key is read, from the
+  record kept with the metadata updates (`oracle_state.oracle_metadata_updates`).
 - **Duplicate guard.** Before sending, the oracle checks `isJobFinalized` and skips finalised
   jobs (in `handlePrompt` and the regeneration handler, once before the model is asked and again
   inside the transaction lock). If that read errors it logs and proceeds anyway, which is why

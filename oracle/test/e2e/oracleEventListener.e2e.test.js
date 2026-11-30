@@ -415,7 +415,7 @@ describe("E2E: Oracle Event Listener", function () {
 
       await aiAgentOracle.start();
 
-      // Should process from 10001 to 10005 — not re-process 8200-10000
+      // Should process from 10001 to 10005 — not re-process the first start's look-back
       const queryFilterCall = mockedOracleComponents.contract.queryFilter.firstCall;
       expect(queryFilterCall.args[1]).to.equal(10001);
       expect(queryFilterCall.args[2]).to.equal(10005);
@@ -469,10 +469,12 @@ describe("E2E: Oracle Event Listener", function () {
 
     it("uses lookback window on fresh start (nothing stored)", async function () {
       mockedOracleComponents.provider.getBlockNumber.resolves(10000);
+      // Block n made at second 2n: 2-second blocks.
+      mockedOracleComponents.provider.getBlock.callsFake(async (n) => ({ timestamp: n * 2 }));
 
       await aiAgentOracle.start();
 
-      // Lookback is 1800 blocks from latest
+      // The look-back is the escrow's one-hour refund window: 3,600 s / 2 s = 1,800 blocks
       const queryFilterCall = mockedOracleComponents.contract.queryFilter.firstCall;
       expect(queryFilterCall.args[1]).to.equal(8200);
       expect(queryFilterCall.args[2]).to.equal(10000);

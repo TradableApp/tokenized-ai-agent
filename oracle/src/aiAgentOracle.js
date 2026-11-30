@@ -78,6 +78,7 @@ const {
   isRetryableError,
   NoModelAnswerError,
   isTransientProviderError,
+  isRateLimitError,
   StoredFileTooLargeError,
 } = require("./errors");
 const { submitTx } = require("./roflUtility");
@@ -105,6 +106,7 @@ const {
   createPollBackoff,
 } = require("./pollBackoff");
 const { describeError, describedError, errorKind } = require("./errorDescription");
+const { refundWindowBlocks, resumeFrom } = require("./catchUpWindow");
 
 // The plugin logs to the same place as the oracle: it describes its errors with the oracle's own
 // describer, which knows the secret parts of every configured address. Handed over here, when the
@@ -514,6 +516,7 @@ function initForTest(testComponents) {
   expectedChainId = testComponents.expectedChainId;
   deploymentChainId = testComponents.chainId;
   if (testComponents.monotonicNow) buildAlertThrottles(testComponents.monotonicNow);
+  catchUpSleep = testComponents.catchUpSleep ?? sleepMs;
   if (testComponents.stateStore) {
     stateStore = testComponents.stateStore;
     lastProcessedBlockInMemory = null;
@@ -3005,6 +3008,12 @@ async function handleBranch(
   );
 
   try {
+    // A branch already submitted is not done again (see isAppliedBranch), before the key is read
+    // or anything uploaded, and again inside the transaction lock.
+    const branchKey = newConversationId.toString();
+    const position = chainPositionOf(event);
+    if (await isAppliedBranch(branchKey, position)) return;
+
     const sessionKey = await getSessionKey(
       payload,
       roflEncryptedKey,
@@ -3056,12 +3065,15 @@ async function handleBranch(
       uploadData(Buffer.from(encryptedMeta)),
     ]);
 
-    // This run's own submitBranch transaction once sent (see handlePrompt).
-    let sentTxHash = null;
-    try {
-      await txMutex.runExclusive(async () => {
-        console.log(`  Submitting branch ${newConversationId}...`);
+    await txMutex.runExclusive(async () => {
+      // Again here, where no other submission of this process runs: the record is what decides.
+      if (await isAppliedBranch(branchKey, position)) return;
 
+      console.log(`  Submitting branch ${newConversationId}...`);
+
+      // This run's own submitBranch transaction once sent (see handlePrompt).
+      let sentTxHash = null;
+      try {
         const tx = await contract.submitBranch(
           user,
           originalConversationId,
@@ -3076,14 +3088,18 @@ async function handleBranch(
         console.log(
           `  ✅ Success! Branch submitted. New convId: ${newConversationId}. Tx: ${receipt.hash}`,
         );
-      });
-    } catch (submitError) {
-      // A branch that was mined is done: retrying it would submit the same branch again.
-      if (!(await minedDespiteFailedWait(submitError, sentTxHash))) throw submitError;
-      console.log(
-        `  ✅ Branch ${newConversationId} was mined, though waiting for its receipt failed. Tx: ${sentTxHash}`,
-      );
-    }
+      } catch (submitError) {
+        // A branch that was mined is done: retrying it would submit the same branch again.
+        if (!(await minedDespiteFailedWait(submitError, sentTxHash))) throw submitError;
+        console.log(
+          `  ✅ Branch ${newConversationId} was mined, though waiting for its receipt failed. Tx: ${sentTxHash}`,
+        );
+      }
+
+      // The branch wrote the new conversation's first metadata, so its request's position is that
+      // conversation's applied metadata: a later rename is after it and still applied.
+      await recordAppliedMetadataUpdate(branchKey, position);
+    });
   } catch (error) {
     console.error(
       `Error in handleBranch for convId ${originalConversationId}:`,
@@ -3115,7 +3131,7 @@ function chainPositionOf(event) {
     logIndex < 0
   ) {
     throw new Error(
-      "A metadata update needs its event's position on the chain (block and log index)",
+      "A metadata update or a branch needs its event's position on the chain (block and log index)",
     );
   }
   return { blockNumber, logIndex };
@@ -3147,10 +3163,27 @@ async function lastAppliedMetadataUpdate(conversationKey) {
  * applied (a range scanned again, or a retry whose completion could not be recorded).
  */
 async function isSupersededMetadataUpdate(conversationKey, position) {
+  return isAtOrBeforeApplied(conversationKey, position, `Metadata update for ${conversationKey}`);
+}
+
+/**
+ * Was this branch submitted already? Nothing on the chain marks a branch as done, so the oracle
+ * keeps its own record, and a range scanned again or a retry does not do the branch again. Once
+ * submitted, its request's position is recorded under the new conversation in the record of
+ * applied metadata updates (the branch wrote that conversation's first metadata). A record at or
+ * after the request's position means it was: its own, or a rename of the new conversation, which
+ * the agent accepts only after the branch was requested (it sets the owner). A branch submitted
+ * before this record was kept has none and is handled as any other.
+ */
+async function isAppliedBranch(newConversationKey, position) {
+  return isAtOrBeforeApplied(newConversationKey, position, `Branch to ${newConversationKey}`);
+}
+
+async function isAtOrBeforeApplied(conversationKey, position, what) {
   const applied = await lastAppliedMetadataUpdate(conversationKey);
   if (!applied || isLaterPosition(position, applied)) return false;
   console.log(
-    `  Metadata update for ${conversationKey} at block ${position.blockNumber}, log ${position.logIndex} is not newer than the one applied (block ${applied.blockNumber}, log ${applied.logIndex}); skipped.`,
+    `  ${what} at block ${position.blockNumber}, log ${position.logIndex} is not newer than the one applied (block ${applied.blockNumber}, log ${applied.logIndex}); skipped.`,
   );
   return true;
 }
@@ -3727,6 +3760,15 @@ async function processPastEvents(fromBlock, toBlock) {
   // allow as few as 5 or 10 blocks), so set EVENT_BATCH_SIZE to the endpoint's limit.
   const BATCH_SIZE = positiveIntFromEnv("EVENT_BATCH_SIZE", DEFAULT_EVENT_BATCH_SIZE);
 
+  // Batches follow one another with no pause; only a rate-limit answer makes the scan wait.
+  const backoff = createPollBackoff({
+    baseMs: CATCH_UP_BACKOFF_BASE_MS,
+    capMs: Math.max(
+      CATCH_UP_BACKOFF_BASE_MS,
+      positiveIntFromEnv("POLL_BACKOFF_CAP_MS", DEFAULT_POLL_BACKOFF_CAP_MS),
+    ),
+  });
+
   let currentStart = fromBlock;
 
   while (currentStart <= toBlock) {
@@ -3739,9 +3781,7 @@ async function processPastEvents(fromBlock, toBlock) {
 
     try {
       // One query for all four event types, already in chain order.
-      const allEvents = await queryOracleWorkEvents(contract, currentStart, currentEnd, {
-        onUndecodable: reportUndecodableLog,
-      });
+      const allEvents = await queryCatchUpBatch(currentStart, currentEnd, backoff);
 
       if (allEvents.length > 0) {
         console.log(`     Found ${allEvents.length} events in batch. Queueing...`);
@@ -3758,9 +3798,6 @@ async function processPastEvents(fromBlock, toBlock) {
 
       // Move window forward
       currentStart = currentEnd + 1;
-
-      // Optional: Small delay to be nice to the RPC
-      await new Promise((resolve) => setTimeout(resolve, 1000));
     } catch (error) {
       // Described, and the raw error not printed: a provider error carries the request address.
       const alertMessage = `Failed during historical event catch-up process between blocks ${currentStart}-${currentEnd}. The oracle may need intervention. Error: ${describeError(error)}`;
@@ -3778,8 +3815,68 @@ async function processPastEvents(fromBlock, toBlock) {
   console.log("Catch-up complete.");
 }
 
+/**
+ * The oracle-work events of one catch-up batch. A rate-limit answer is waited out and the same
+ * range asked for again, for as long as the provider keeps refusing, so no block is left out; the
+ * wait doubles from CATCH_UP_BACKOFF_BASE_MS up to the poll loop's cap and is at least what a
+ * Retry-After asked for. Any other failure is thrown to the caller.
+ */
+async function queryCatchUpBatch(fromBlock, toBlock, backoff) {
+  let refusals = 0;
+  while (true) {
+    try {
+      const events = await queryOracleWorkEvents(contract, fromBlock, toBlock, {
+        onUndecodable: reportUndecodableLog,
+      });
+      backoff.success();
+      return events;
+    } catch (error) {
+      if (!isRateLimitError(error)) throw error;
+      const waitMs = backoff.failure(error);
+      console.warn(
+        `  Blocks ${fromBlock}-${toBlock} refused as too many requests (${describeError(error)}); asking again in ${waitMs / 1000} s.`,
+      );
+      refusals += 1;
+      if (refusals % CATCH_UP_REFUSALS_PER_ALERT === 0) {
+        await alertCatchUpRateLimited(fromBlock, toBlock, refusals);
+      }
+      await catchUpSleep(waitMs);
+    }
+  }
+}
+
+/**
+ * Tells the operator that the scan is held at one range. The scan keeps asking either way: the
+ * poll loop, the heartbeat and every answer wait for it, so a limit that does not lift (a quota
+ * used up, a key the provider no longer serves) must not pass unseen. An alert that cannot be
+ * sent is printed and changes nothing.
+ */
+async function alertCatchUpRateLimited(fromBlock, toBlock, refusals) {
+  const message = `The start-up catch-up is held at blocks ${fromBlock}-${toBlock}: the provider has refused that range as too many requests ${refusals} times in a row. The oracle keeps asking and answers nothing until the scan reaches the head.`;
+  try {
+    await sendAlert("Oracle Catch-up Rate-Limited", message);
+  } catch (alertError) {
+    console.error(`  Could not send the catch-up rate-limit alert: ${describeError(alertError)}`);
+  }
+}
+
 // The widest block range of one log query when EVENT_BATCH_SIZE is unset.
 const DEFAULT_EVENT_BATCH_SIZE = 2000;
+
+// A wait after a rate-limit answer is at least twice this: pollBackoff doubles its current wait,
+// which starts here and, after an answer, comes back toward it by halves.
+const CATCH_UP_BACKOFF_BASE_MS = 1000;
+
+// How many refusals of one range in a row make one alert. Ten is past any passing limit: with
+// the waits doubling from 2 s to the cap, the tenth comes after several minutes of refusals.
+const CATCH_UP_REFUSALS_PER_ALERT = 10;
+
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// How the catch-up waits after a rate-limit answer. A test hands in its own (initForTest).
+let catchUpSleep = sleepMs;
 
 /**
  * A positive whole number from the environment, or the default when unset. Start-up validation
@@ -4047,7 +4144,7 @@ async function start() {
       Sentry.captureException(error, { tags: { site: "cursor_read_failed" } });
       await sendAlert(
         "Oracle could not read its stored cursor",
-        `The oracle started but could not read where it left off (${describeError(error)}). It is resuming from a recent-block lookback, so prompts submitted before that window and not yet answered will be missed until they are refunded. Check the oracle_agent database.`,
+        `The oracle started but could not read where it left off (${describeError(error)}). It is resuming from a look-back over the one-hour refund window, so prompts submitted before that window and not yet answered will be missed until they are refunded. Check the oracle_agent database.`,
       );
     },
   });
@@ -4059,9 +4156,6 @@ async function start() {
   }
 
   const bootBlock = await provider.getBlockNumber();
-  // With no stored cursor, look back 1,800 blocks (about six minutes on Base's 200 ms blocks).
-  // Otherwise, start from the next block after the last processed one.
-  const lookback = 1800;
   let resumeCursor = resume.cursor;
   if (resumeCursor !== null && resumeCursor > bootBlock) {
     // The stored block does not exist (a reverted local chain, an RPC that lags). The store only
@@ -4073,7 +4167,18 @@ async function start() {
     resumeCursor = bootBlock;
     await rewindCursor(resumeCursor);
   }
-  const fromBlock = resumeCursor === null ? Math.max(0, bootBlock - lookback) : resumeCursor + 1;
+  // With no stored cursor, look back the escrow's one-hour refund window (catchUpWindow.js), as
+  // many blocks as the chain's measured block time makes it; the block time is read only then.
+  // Otherwise, start from the next block after the last processed one, however old.
+  const windowStart =
+    resumeCursor === null
+      ? Math.max(
+          0,
+          bootBlock -
+            (await refundWindowBlocks({ getBlock: (n) => provider.getBlock(n), head: bootBlock })),
+        )
+      : null;
+  const fromBlock = resumeFrom({ cursor: resumeCursor, windowStart });
   if (resume.source === "none" && fromBlock > 0) {
     // Stored now, so a restart during a wait resumes from this same block instead of measuring
     // a new look-back from a later head. Not when the cursor could not be read: one may exist,
@@ -4096,7 +4201,9 @@ async function start() {
   const latestBlock = await provider.getBlockNumber();
 
   // 1. Catch Up Phase
-  // Note: processPastEvents stores the cursor as it goes.
+  // Note: processPastEvents stores the cursor as it goes. It scans every block from the cursor to
+  // this head before the poll loop starts, EVENT_BATCH_SIZE blocks per log query and one query at
+  // a time, so after a long stop new prompts wait for the whole scan.
   await processPastEvents(fromBlock, latestBlock);
 
   // Ensure state is synced to latest before starting poll (redundant safety save)
