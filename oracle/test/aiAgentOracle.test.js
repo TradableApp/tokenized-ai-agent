@@ -2680,7 +2680,7 @@ describe("aiAgentOracle", function () {
           expect(stubs["./storage/storage"].queryTransactionByTags.called).to.equal(false);
         });
 
-        it("uploads no key file for a new conversation", async () => {
+        it("uploads no key file for a new conversation when the agent address is missing", async () => {
           const payloadBytes = ethers.toUtf8Bytes(
             createEncryptedString(
               {
@@ -2986,8 +2986,13 @@ describe("aiAgentOracle", function () {
       ]);
 
       const scan = aiAgentOracle.processPastEvents(10, 11);
-      await settle();
-      await new Promise((r) => setTimeout(r, 20));
+      // Waits for the quick update itself, up to two seconds, not for a fixed time: the slow
+      // upload is held open until this test lets it go, so only a held-up scan can time this out.
+      const deadline = Date.now() + 2000;
+      while (submitted(2).length === 0 && Date.now() < deadline) {
+        await settle();
+        await new Promise((r) => setTimeout(r, 5));
+      }
 
       expect(submitted(2), "the other conversation is answered meanwhile").to.deep.equal(["Quick"]);
       expect(submitted(1)).to.deep.equal([]);

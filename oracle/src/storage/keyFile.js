@@ -46,8 +46,13 @@ function keyFileLookupTags(chainId, agentAddress, conversationId) {
 
 /** The tags a key file is uploaded with: the lookup tags and its fixed name. */
 function keyFileUploadTags(chainId, agentAddress, conversationId) {
-  const lookupTags = keyFileLookupTags(chainId, agentAddress, conversationId);
-  return [...lookupTags, { name: FILE_NAME_TAG, value: keyFileName(lookupTags[1].value) }];
+  return [
+    ...keyFileLookupTags(chainId, agentAddress, conversationId),
+    {
+      name: FILE_NAME_TAG,
+      value: keyFileName(keyForConversation(chainId, agentAddress, conversationId)),
+    },
+  ];
 }
 
 module.exports = {
