@@ -1939,9 +1939,10 @@ describe("aiAgentOracle", function () {
       // Assert that the fallback to storage was used.
       expect(stubs["./storage/storage"].queryTransactionByTags.calledOnce).to.be.true;
       const queryArgs = stubs["./storage/storage"].queryTransactionByTags.firstCall.args[0];
+      // Chain, the agent contract (lower case) and the conversation.
       expect(queryArgs).to.deep.include({
         name: "SenseAI-Key-For-Conversation",
-        value: `1-${convId}`,
+        value: `1-0x000000000000000000000000000000000000c0de-${convId}`,
       });
 
       expect(stubs["./storage/storage"].fetchData.calledOnceWith("fake_key_cid")).to.be.true;
@@ -2328,7 +2329,10 @@ describe("aiAgentOracle", function () {
             ),
           );
 
-      it("names a new conversation's key file after its chain and conversation", async () => {
+      const AGENT_LOWER = "0x000000000000000000000000000000000000c0de";
+      const keyFor = (conversationId) => `1-${AGENT_LOWER}-${conversationId}`;
+
+      it("names a new conversation's key file after its chain, agent and conversation", async () => {
         const clientPayload = {
           promptText: "Hello world",
           isNewConversation: true,
@@ -2350,11 +2354,15 @@ describe("aiAgentOracle", function () {
         );
 
         const [body, tags] = keyUpload().args;
-        expect(tags).to.deep.include({ name: "File-Name", value: "rofl-key-1-123.txt" });
+        expect(tags).to.deep.include({
+          name: "File-Name",
+          value: `rofl-key-${keyFor(123)}.txt`,
+        });
+        expect(tags).to.deep.include({ name: "SenseAI-Key-For-Conversation", value: keyFor(123) });
         expect(body.toString()).to.equal("abcdef01");
       });
 
-      it("stores a branch's key as hex text, named after its chain and new conversation", async () => {
+      it("stores a branch's key as hex text, named after its chain, agent and new conversation", async () => {
         const payloadBytes = ethers.toUtf8Bytes(
           createEncryptedString({ originalTitle: "My Conversation" }, FAKE_SESSION_KEY),
         );
@@ -2370,11 +2378,89 @@ describe("aiAgentOracle", function () {
         );
 
         const [body, tags] = keyUpload().args;
-        expect(tags).to.deep.include({ name: "File-Name", value: "rofl-key-1-124.txt" });
-        expect(tags).to.deep.include({ name: "SenseAI-Key-For-Conversation", value: "1-124" });
+        expect(tags).to.deep.include({
+          name: "File-Name",
+          value: `rofl-key-${keyFor(124)}.txt`,
+        });
+        expect(tags).to.deep.include({ name: "SenseAI-Key-For-Conversation", value: keyFor(124) });
         // The reader decodes the file as UTF-8 and then as hex, so raw key bytes would not survive.
         expect(Buffer.isBuffer(body)).to.equal(true);
         expect(body.toString()).to.equal("abcdef01");
+      });
+
+      it("looks for a parentless conversation's key file by its chain, agent and conversation", async () => {
+        const clientPayload = {
+          promptText: "Hello again",
+          isNewConversation: false,
+          previousMessageId: null,
+          previousMessageCID: null,
+        };
+        const payloadBytes = ethers.toUtf8Bytes(
+          createEncryptedString(clientPayload, FAKE_SESSION_KEY),
+        );
+
+        await aiAgentOracle.handlePrompt(
+          "0xUserAddress",
+          125,
+          458,
+          459,
+          payloadBytes,
+          "0xabcdef01",
+          fakeEvent(5),
+        );
+
+        const lookup = stubs["./storage/storage"].queryTransactionByTags.firstCall.args[0];
+        expect(lookup).to.deep.include({
+          name: "SenseAI-Key-For-Conversation",
+          value: keyFor(125),
+        });
+      });
+
+      describe("with no agent address", () => {
+        let savedTarget;
+        beforeEach(() => {
+          const { contract } = stubs["./contractUtility"].initializeOracle();
+          savedTarget = contract.target;
+          contract.target = undefined;
+        });
+        afterEach(() => {
+          stubs["./contractUtility"].initializeOracle().contract.target = savedTarget;
+        });
+
+        it("refuses the key fallback rather than looking up a name shared by every agent", async () => {
+          stubs["./storage/storage"].queryTransactionByTags.resolves("fake_key_cid");
+
+          let caught;
+          try {
+            await aiAgentOracle.getSessionKey(null, null, "123");
+          } catch (error) {
+            caught = error;
+          }
+
+          expect(caught, "the lookup throws").to.be.instanceOf(Error);
+          expect(caught.message).to.match(/agent/i);
+          expect(stubs["./storage/storage"].queryTransactionByTags.called).to.equal(false);
+        });
+
+        it("uploads no key file for a new conversation", async () => {
+          const payloadBytes = ethers.toUtf8Bytes(
+            createEncryptedString(
+              {
+                promptText: "Hello world",
+                isNewConversation: true,
+                previousMessageId: null,
+                previousMessageCID: null,
+              },
+              FAKE_SESSION_KEY,
+            ),
+          );
+
+          await aiAgentOracle
+            .handlePrompt("0xUserAddress", 126, 460, 461, payloadBytes, "0xabcdef01", fakeEvent(6))
+            .catch(() => {});
+
+          expect(keyUpload(), "no key file uploaded").to.equal(undefined);
+        });
       });
     });
 

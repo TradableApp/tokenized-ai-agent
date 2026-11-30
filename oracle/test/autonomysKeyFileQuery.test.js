@@ -8,10 +8,12 @@ const { expect } = require("chai");
 const sinon = require("sinon");
 const proxyquire = require("proxyquire").noCallThru();
 
-const KEY_LOOKUP_TAGS = [
-  { name: "Content-Type", value: "application/rofl-key" },
-  { name: "SenseAI-Key-For-Conversation", value: "8453-7" },
-];
+const { keyFileLookupTags } = require("../src/storage/keyFile");
+
+const AGENT = "0x00000000000000000000000000000000000AbCdE";
+const AGENT_LOWER = AGENT.toLowerCase();
+const KEY_LOOKUP_TAGS = keyFileLookupTags(8453, AGENT, 7);
+const KEY_FILE_NAME = `rofl-key-8453-${AGENT_LOWER}-7.txt`;
 
 describe("autonomys.queryTransactionByTags — key files", () => {
   let autonomys;
@@ -52,13 +54,30 @@ describe("autonomys.queryTransactionByTags — key files", () => {
   it("searches the account's files for the key file's own name", async () => {
     await autonomys.queryTransactionByTags(KEY_LOOKUP_TAGS);
 
-    expect(search.calledOnceWith("rofl-key-8453-7.txt")).to.equal(true);
+    expect(search.calledOnceWith(KEY_FILE_NAME)).to.equal(true);
+  });
+
+  it("does not find a file under the name used before the agent address was part of it", async () => {
+    search.resolves([{ name: "rofl-key-8453-7.txt", headCid: "cid-of-old-name" }]);
+
+    expect(await autonomys.queryTransactionByTags(KEY_LOOKUP_TAGS)).to.equal(null);
+  });
+
+  it("does not find another agent's key file for the same chain and conversation", async () => {
+    search.resolves([
+      {
+        name: "rofl-key-8453-0x1111111111111111111111111111111111111111-7.txt",
+        headCid: "cid-of-other-agent",
+      },
+    ]);
+
+    expect(await autonomys.queryTransactionByTags(KEY_LOOKUP_TAGS)).to.equal(null);
   });
 
   it("returns the file whose name is exactly the key file's, not the first result", async () => {
     search.resolves([
-      { name: "rofl-key-8453-70.txt", headCid: "cid-of-70" },
-      { name: "rofl-key-8453-7.txt", headCid: "cid-of-7" },
+      { name: `rofl-key-8453-${AGENT_LOWER}-70.txt`, headCid: "cid-of-70" },
+      { name: KEY_FILE_NAME, headCid: "cid-of-7" },
     ]);
 
     expect(await autonomys.queryTransactionByTags(KEY_LOOKUP_TAGS)).to.equal("cid-of-7");
@@ -66,8 +85,8 @@ describe("autonomys.queryTransactionByTags — key files", () => {
 
   it("finds nothing when no result has exactly that name", async () => {
     search.resolves([
-      { name: "rofl-key-8453-70.txt", headCid: "cid-of-70" },
-      { name: "8453-7", headCid: "cid-named-like-the-tag" },
+      { name: `rofl-key-8453-${AGENT_LOWER}-70.txt`, headCid: "cid-of-70" },
+      { name: `8453-${AGENT_LOWER}-7`, headCid: "cid-named-like-the-tag" },
       { headCid: "cid-with-no-name" },
     ]);
 
