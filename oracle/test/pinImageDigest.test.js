@@ -4,6 +4,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { expect } = chai;
+const { git, initFixtureRepo, commitChange, SOURCE_FILES } = require("./helpers/gitFixture");
 
 // Guards `scripts/pin-image-digest.sh`, which writes into a compose file the digest of the image
 // it names, and `scripts/release-mainnet.sh`, which ends by calling it. The digest lookup is
@@ -11,7 +12,9 @@ const { expect } = chai;
 //
 // A pinned image is named by its digest alone (the registry transport refuses a reference with a
 // tag and a digest), and the tag the digest was read from is kept in a `# pinned from :<tag>`
-// comment on the line above, which is where the next run reads the tag to look up again.
+// comment on the line above, which is where the next run reads the tag to look up again. Above
+// that, `# image-built-from: <commit>` records the commit the image was built from, so each
+// fixture directory is also a git repository (helpers/gitFixture.js).
 
 const REPO_ROOT = path.join(__dirname, "..", "..");
 const PIN = path.join(REPO_ROOT, "scripts", "pin-image-digest.sh");
@@ -35,12 +38,20 @@ function compose(imageLines) {
   ].join("\n");
 }
 
-/** The two lines the pin script writes. */
-const pinned = (tag, hex, name = IMAGE) => [`# pinned from :${tag}`, `image: ${name}@sha256:${hex}`];
+/**
+ * The lines the pin script writes: the commit the image was built from (left out when `sha` is
+ * not given, the form written before the commit was recorded), the tag and the digest.
+ */
+const pinned = (tag, hex, sha, name = IMAGE) => [
+  ...(sha ? [`# image-built-from: ${sha}`] : []),
+  `# pinned from :${tag}`,
+  `image: ${name}@sha256:${hex}`,
+];
 
 /** A temp dir holding the compose file and a lookup stub that prints `answer` and logs its argument. */
 function setup(contents, { answer = `sha256:${HEX_A}`, exitCode = 0, name = "compose.base-testnet.yaml" } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ta-pin-"));
+  const sha = initFixtureRepo(dir);
   const file = path.join(dir, name);
   fs.writeFileSync(file, contents);
   const log = path.join(dir, "lookup.log");
@@ -50,7 +61,7 @@ function setup(contents, { answer = `sha256:${HEX_A}`, exitCode = 0, name = "com
     ["#!/bin/bash", `printf '%s\\n' "$*" >> '${log}'`, `printf '%s\\n' '${answer}'`, `exit ${exitCode}`, ""].join("\n"),
     { mode: 0o755 },
   );
-  return { dir, file, log, stub };
+  return { dir, file, log, stub, sha };
 }
 
 function pin({ file, stub }, extraEnv = {}) {
@@ -61,6 +72,14 @@ function pin({ file, stub }, extraEnv = {}) {
   return { code: result.status, out: `${result.stdout}${result.stderr}` };
 }
 
+/** The files in the fixture directory other than the repository's own. */
+const outsideFixtureRepo = ({ dir }) => {
+  const repoEntries = new Set([".git", ...Object.keys(SOURCE_FILES).map((name) => name.split("/")[0])]);
+  return fs
+    .readdirSync(dir)
+    .filter((name) => !repoEntries.has(name))
+    .sort();
+};
 const lookedUp = ({ log }) => (fs.existsSync(log) ? fs.readFileSync(log, "utf8").trim().split("\n") : []);
 const read = ({ file }) => fs.readFileSync(file, "utf8");
 
@@ -70,7 +89,7 @@ describe("pin-image-digest.sh", function () {
     const { code, out } = pin(t);
 
     expect(code, out).to.equal(0);
-    expect(read(t)).to.equal(compose(pinned("base-testnet", HEX_A)));
+    expect(read(t)).to.equal(compose(pinned("base-testnet", HEX_A, t.sha)));
     expect(lookedUp(t)).to.deep.equal([`${IMAGE}:base-testnet`]);
   });
 
@@ -79,7 +98,7 @@ describe("pin-image-digest.sh", function () {
     const { code, out } = pin(t);
 
     expect(code, out).to.equal(0);
-    expect(read(t)).to.equal(compose(pinned("base-testnet", HEX_A)));
+    expect(read(t)).to.equal(compose(pinned("base-testnet", HEX_A, t.sha)));
     expect(lookedUp(t)).to.deep.equal([`${IMAGE}:base-testnet`]);
   });
 
@@ -89,7 +108,7 @@ describe("pin-image-digest.sh", function () {
     const { code, out } = pin(t);
 
     expect(code, out).to.equal(0);
-    expect(read(t)).to.equal(compose(pinned("0.2.0", HEX_A)));
+    expect(read(t)).to.equal(compose(pinned("0.2.0", HEX_A, t.sha)));
     expect(lookedUp(t)).to.deep.equal([`${IMAGE}:0.2.0`]);
   });
 
@@ -98,7 +117,7 @@ describe("pin-image-digest.sh", function () {
     const { code, out } = pin(t);
 
     expect(code, out).to.equal(0);
-    expect(read(t)).to.equal(compose(pinned("base-testnet", HEX_A)));
+    expect(read(t)).to.equal(compose(pinned("base-testnet", HEX_A, t.sha)));
     expect(lookedUp(t)).to.deep.equal([`${IMAGE}:base-testnet`]);
   });
 
@@ -107,7 +126,7 @@ describe("pin-image-digest.sh", function () {
     const { code, out } = pin(t);
 
     expect(code, out).to.equal(0);
-    expect(read(t)).to.equal(compose(["# Pushed by the release script.", ...pinned("base-mainnet-latest", HEX_A)]));
+    expect(read(t)).to.equal(compose(["# Pushed by the release script.", ...pinned("base-mainnet-latest", HEX_A, t.sha)]));
   });
 
   it("changes nothing on a second run", function () {
@@ -131,7 +150,11 @@ describe("pin-image-digest.sh", function () {
 
     expect(code, out).to.equal(0);
     expect(read(t)).to.equal(
-      compose(["# pinned from :base-testnet", `image: ${IMAGE}@sha256:${HEX_A}   # pushed by image:push`]).replace(/\n/g, "\r\n"),
+      compose([
+        `# image-built-from: ${t.sha}`,
+        "# pinned from :base-testnet",
+        `image: ${IMAGE}@sha256:${HEX_A}   # pushed by image:push`,
+      ]).replace(/\n/g, "\r\n"),
     );
     expect(fs.statSync(t.file).mode & 0o777).to.equal(0o644);
     // And a second run on the CRLF file reads its own record back.
@@ -145,8 +168,10 @@ describe("pin-image-digest.sh", function () {
 
     expect(code, out).to.equal(0);
     const text = read(t);
-    expect(text).to.include(`    # pinned from :base-testnet\n    image: ${IMAGE}@sha256:${HEX_A}\n`);
-    expect(text).to.include(`  sidecar:\n    # pinned from :1\n    image: localhost:5000/sidecar@sha256:${HEX_A}\n`);
+    expect(text).to.include(`    # image-built-from: ${t.sha}\n    # pinned from :base-testnet\n    image: ${IMAGE}@sha256:${HEX_A}\n`);
+    expect(text).to.include(
+      `  sidecar:\n    # image-built-from: ${t.sha}\n    # pinned from :1\n    image: localhost:5000/sidecar@sha256:${HEX_A}\n`,
+    );
     expect(lookedUp(t)).to.deep.equal([`${IMAGE}:base-testnet`, "localhost:5000/sidecar:1"]);
   });
 
@@ -158,7 +183,7 @@ describe("pin-image-digest.sh", function () {
     expect(code).to.not.equal(0);
     expect(out).to.include(`${IMAGE}:base-testnet`);
     expect(read(t)).to.equal(before);
-    expect(fs.readdirSync(t.dir).sort()).to.deep.equal(["compose.base-testnet.yaml", "lookup.log", "lookup.sh"]);
+    expect(outsideFixtureRepo(t)).to.deep.equal(["compose.base-testnet.yaml", "lookup.log", "lookup.sh"]);
   });
 
   it("leaves the file untouched when the lookup returns something that is not a digest", function () {
@@ -313,7 +338,7 @@ describe("pin-image-digest.sh", function () {
       );
 
       expect(code, out).to.equal(0);
-      expect(read(t)).to.equal(compose(pinned("base-testnet", HEX_A)));
+      expect(read(t)).to.equal(compose(pinned("base-testnet", HEX_A, t.sha)));
       expect(lookedUp(t)).to.deep.equal([
         "buildx version",
         `buildx imagetools inspect ${IMAGE}:base-testnet --format {{json .Manifest}}`,
@@ -360,6 +385,131 @@ describe("pin-image-digest.sh", function () {
       expect(read(t)).to.equal(before);
     });
   });
+  describe("the commit the image was built from", function () {
+    const PREFLIGHT = path.join(REPO_ROOT, "scripts", "rofl-preflight.sh");
+    const MARKER = "# === 📄 ORC BUNDLE CONFIGURATION (PLAINTEXT) ===";
+    /** A compose the preflight reads in full: secrets, the marker and a usable config. */
+    const bundleable = (imageLines) =>
+      [
+        "services:",
+        "  oracle:",
+        ...[].concat(imageLines).map((l) => `    ${l}`),
+        "    environment:",
+        "      - PRIVATE_KEY=${PRIVATE_KEY:-}",
+        `      ${MARKER}`,
+        "      - POSTGRES_AGENT_DATABASE=oracle_agent",
+        "      - mcp=",
+        "",
+      ].join("\n");
+    const preflight = ({ file }) => {
+      const result = spawnSync("bash", [PREFLIGHT, file], { encoding: "utf8" });
+      return { code: result.status, out: `${result.stdout}${result.stderr}` };
+    };
+
+    it("records HEAD above the tag it pinned from", function () {
+      const t = setup(compose(`image: ${IMAGE}:base-testnet`));
+      const { code, out } = pin(t);
+
+      expect(code, out).to.equal(0);
+      expect(t.sha).to.match(/^[0-9a-f]{40}$/);
+      expect(read(t)).to.equal(compose(pinned("base-testnet", HEX_A, t.sha)));
+    });
+
+    it("writes what the preflight accepts, and the preflight refuses it once the oracle code moves on", function () {
+      const t = setup(bundleable(`image: ${IMAGE}:base-testnet`));
+      expect(pin(t).code).to.equal(0);
+
+      const before = preflight(t);
+      expect(before.code, before.out).to.equal(0);
+
+      commitChange(t.dir, "oracle/src/index.js");
+      const after = preflight(t);
+      expect(after.code, after.out).to.equal(1);
+      expect(after.out).to.include("built from other oracle code");
+    });
+
+    it("keeps the recorded commit when the digest has not changed, so a pin cannot vouch for code the image lacks", function () {
+      const t = setup(compose(`image: ${IMAGE}:base-testnet`));
+      expect(pin(t).code).to.equal(0);
+      const once = read(t);
+      commitChange(t.dir, "oracle/src/index.js");
+
+      const { code, out } = pin(t);
+
+      expect(code, out).to.equal(0);
+      expect(read(t)).to.equal(once);
+    });
+
+    it("records the new HEAD when the digest changed", function () {
+      const t = setup(compose(`image: ${IMAGE}:base-testnet`), { answer: `sha256:${HEX_B}` });
+      expect(pin(t).code).to.equal(0);
+      const later = commitChange(t.dir, "oracle/src/index.js");
+      fs.writeFileSync(t.stub, ["#!/bin/bash", `printf '%s\\n' 'sha256:${HEX_A}'`, ""].join("\n"), { mode: 0o755 });
+
+      const { code, out } = pin(t);
+
+      expect(code, out).to.equal(0);
+      expect(read(t)).to.equal(compose(pinned("base-testnet", HEX_A, later)));
+    });
+
+    it("replaces a record of another commit rather than adding a second", function () {
+      const t = setup(compose([`# image-built-from: ${"c".repeat(40)}`, ...pinned("base-testnet", HEX_B)]));
+      const { code, out } = pin(t);
+
+      expect(code, out).to.equal(0);
+      expect(read(t)).to.equal(compose(pinned("base-testnet", HEX_A, t.sha)));
+    });
+
+    for (const [what, change] of [
+      ["a changed tracked file under oracle/", (dir) => fs.writeFileSync(path.join(dir, "oracle/src/index.js"), "edited\n")],
+      ["a new file under oracle/", (dir) => fs.writeFileSync(path.join(dir, "oracle/src/extra.js"), "new\n")],
+      ["a changed Dockerfile.oracle", (dir) => fs.writeFileSync(path.join(dir, "Dockerfile.oracle"), "FROM scratch\n")],
+      ["a changed .dockerignore", (dir) => fs.writeFileSync(path.join(dir, ".dockerignore"), "*\n")],
+      ["a changed file under packages/shared-schema", (dir) => fs.writeFileSync(path.join(dir, "packages/shared-schema/index.ts"), "x\n")],
+      ["a changed file under contracts/", (dir) => fs.writeFileSync(path.join(dir, "contracts/Agent.sol"), "// x\n")],
+      ["a staged change", (dir) => {
+        fs.writeFileSync(path.join(dir, "oracle/src/index.js"), "staged\n");
+        git(dir, ["add", "oracle/src/index.js"]);
+      }],
+    ]) {
+      it(`refuses, looking nothing up and writing nothing, with ${what}`, function () {
+        const before = compose(`image: ${IMAGE}:base-testnet`);
+        const t = setup(before);
+        change(t.dir);
+
+        const { code, out } = pin(t);
+
+        expect(code, out).to.not.equal(0);
+        expect(out).to.include("uncommitted changes");
+        expect(out).to.include("Nothing was written");
+        expect(read(t)).to.equal(before);
+        expect(lookedUp(t)).to.deep.equal([]);
+      });
+    }
+
+    it("pins with uncommitted changes only outside what the image copies", function () {
+      const t = setup(compose(`image: ${IMAGE}:base-testnet`));
+      fs.writeFileSync(path.join(t.dir, "docs/notes.md"), "edited\n");
+
+      const { code, out } = pin(t);
+
+      expect(code, out).to.equal(0);
+      expect(read(t)).to.equal(compose(pinned("base-testnet", HEX_A, t.sha)));
+    });
+
+    it("refuses outside a git repository", function () {
+      const before = compose(`image: ${IMAGE}:base-testnet`);
+      const t = setup(before);
+      fs.rmSync(path.join(t.dir, ".git"), { recursive: true, force: true });
+
+      const { code, out } = pin(t);
+
+      expect(code, out).to.not.equal(0);
+      expect(out).to.include("git repository");
+      expect(read(t)).to.equal(before);
+      expect(lookedUp(t)).to.deep.equal([]);
+    });
+  });
 });
 
 describe("release-mainnet.sh", function () {
@@ -390,7 +540,7 @@ describe("release-mainnet.sh", function () {
     const { code, out, docker } = release(t, "0.2.0");
 
     expect(code, out).to.equal(0);
-    expect(read(t)).to.equal(mainnetCompose(pinned("0.2.0", HEX_A)));
+    expect(read(t)).to.equal(mainnetCompose(pinned("0.2.0", HEX_A, t.sha)));
     expect(fs.readFileSync(path.join(t.dir, "rofl.yaml"), "utf8")).to.include("version: 0.2.0");
     expect(docker).to.deep.equal([`build --platform linux/amd64 -t ${IMAGE}:0.2.0 -f Dockerfile.oracle .`, `push ${IMAGE}:0.2.0`]);
     expect(lookedUp(t)).to.deep.equal([`${IMAGE}:0.2.0`]);
@@ -413,7 +563,7 @@ describe("release-mainnet.sh", function () {
     const { code, out, docker } = release(t, "0.2.0");
 
     expect(code, out).to.equal(0);
-    expect(read(t)).to.equal(mainnetCompose(pinned("0.2.0", HEX_A)));
+    expect(read(t)).to.equal(mainnetCompose(pinned("0.2.0", HEX_A, t.sha)));
     expect(docker).to.deep.equal([`build --platform linux/amd64 -t ${IMAGE}:0.2.0 -f Dockerfile.oracle .`, `push ${IMAGE}:0.2.0`]);
     expect(lookedUp(t)).to.deep.equal([`${IMAGE}:0.2.0`]);
   });

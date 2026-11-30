@@ -1,8 +1,9 @@
 /**
  * Lists the escrow and its treasury on a fee token that moves only to or from addresses its
  * owner has listed (a transfer passes when either end is listed). Unlisted, the escrow cannot
- * take or pay out a prompt's payment, and every fee a user pays straight to the treasury (a
- * cancellation, a branch, a rename or delete) is refused. An account that is the token's owner
+ * take or pay out a prompt's payment (an answered prompt's fee and a cancellation's fee among
+ * them, both sent by the escrow), and the treasury cannot receive a fee a user pays straight to it
+ * (a branch, a rename or delete). An account that is the token's owner
  * is exempt only while it stays the owner, and the token cannot say whether it is also listed by
  * name, so such an account is listed again on every run (setTransferExempt is idempotent) and
  * stays listed when ownership moves; --check reports it as exempt as the owner and passes.

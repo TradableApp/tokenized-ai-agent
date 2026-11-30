@@ -28,6 +28,17 @@
 #   public repo. Any literal value in the plaintext block fails; it belongs above the
 #   delimiter, where it is injected as ${POSTGRES_HOST:-}.
 #
+#   IMAGE AND CODE APART — the digest fixes which image runs, not which code it holds. The pin
+#   records the commit the image was built from (`# image-built-from: <commit>`, rofl-image-source.sh),
+#   and this refuses a missing, malformed or unknown record, or one whose oracle code differs from
+#   HEAD, so a bundle cannot carry an image built from other oracle code than the one deployed.
+#
+#   CONFIG APART FROM ITS ENV FILES — the plaintext config is generated from
+#   oracle/.env.oracle.<env> and oracle/.env.oracle, and a later pin rewrites the compose, so a
+#   newer file time proves nothing. Each config key and value is compared with what
+#   rofl-set-secrets.sh would write from those files (rofl-env-sections.sh, the reader it uses), and
+#   a refusal names the key, never a value.
+#
 #   IMAGES BY TAG — the bundle measures this file, not the image it names, so every `image:`
 #   must be pinned as <name>@sha256:<64 lower-case hex>, with no tag beside the digest: the
 #   registry transport does not take both (rofl-image-refs.sh). The digest is written by
@@ -42,6 +53,8 @@ COMPOSE_FILE="${1:?usage: rofl-preflight.sh <compose-file>}"
 
 . "$(dirname "$0")/rofl-config-patterns.sh"
 . "$(dirname "$0")/rofl-image-refs.sh"
+. "$(dirname "$0")/rofl-image-source.sh"
+. "$(dirname "$0")/rofl-env-sections.sh"
 failures=""
 
 # IMAGES PINNED BY DIGEST. The bundle measures this file, not the image it names, so the enclave
@@ -74,6 +87,41 @@ if [ -n "$unpinned" ]; then
   exit 1
 fi
 
+# THE IMAGE WAS BUILT FROM THE ORACLE CODE AT HEAD. The pin records the commit it was built from;
+# a missing, malformed or unknown record, or other code at HEAD under the paths the image copies,
+# is a refusal, so the bundle cannot name an image of older or newer oracle code.
+built_from_refusal=""
+if ! repo_root="$(rofl_repo_root "$COMPOSE_FILE")" || [ -z "$repo_root" ]; then
+  built_from_refusal="'$COMPOSE_FILE' is not in a git repository, so its '$ROFL_BUILT_FROM_PREFIX' record cannot be checked"
+elif ! built_from="$(rofl_built_from_commit "$COMPOSE_FILE")"; then
+  case "$built_from" in
+    missing) built_from_refusal="'$COMPOSE_FILE' has no '$ROFL_BUILT_FROM_PREFIX <commit>' line recording the commit its image was built from" ;;
+    different) built_from_refusal="'$COMPOSE_FILE' has '$ROFL_BUILT_FROM_PREFIX' lines naming different commits" ;;
+    *) built_from_refusal="'$COMPOSE_FILE' has a malformed '$ROFL_BUILT_FROM_PREFIX' line (it must be followed by one space and 40 lower-case hex characters)" ;;
+  esac
+elif ! git -C "$repo_root" cat-file -e "${built_from}^{commit}" 2> /dev/null; then
+  built_from_refusal="its '$ROFL_BUILT_FROM_PREFIX $built_from' record names something that is not a commit in this repository"
+else
+  diff_status=0
+  git -C "$repo_root" diff --quiet "$built_from" HEAD -- "${ROFL_IMAGE_SOURCE_PATHS[@]}" 2> /dev/null || diff_status=$?
+  if [ "$diff_status" -eq 1 ]; then
+    built_from_refusal="the pinned image was built from other oracle code: ${ROFL_IMAGE_SOURCE_PATHS[*]} differ between its '$ROFL_BUILT_FROM_PREFIX $built_from' record and HEAD"
+  elif [ "$diff_status" -ne 0 ]; then
+    built_from_refusal="the oracle code at its '$ROFL_BUILT_FROM_PREFIX $built_from' record could not be compared with HEAD"
+  fi
+fi
+if [ -n "$built_from_refusal" ]; then
+  image_env="$(basename "$COMPOSE_FILE" .yaml)"; image_env="${image_env#compose.}"
+  echo "❌ Preflight: $built_from_refusal — refusing to build an ORC bundle."
+  case "$image_env" in
+    *mainnet) echo "   Build, push and pin the image for this code with \`bun run release:${image_env}\`," ;;
+    testnet|base-testnet) echo "   Build, push and pin the image for this code with \`bun run image:build:${image_env} && bun run image:push:${image_env}\`," ;;
+    *) echo "   Build and push the image for this code, then run \`bash scripts/pin-image-digest.sh $COMPOSE_FILE\`," ;;
+  esac
+  echo "   then commit the compose file. No bundle was built."
+  exit 1
+fi
+
 # Scan ONLY the plaintext config block, not the whole YAML. The `- ` prefix alone also
 # matches ports:, volumes: and any future service list, so a volume like
 # `- /data/store?x=1:/container` would be parsed as a key/value pair and could trip the
@@ -100,6 +148,38 @@ elif [ "$env_file" -nt "$COMPOSE_FILE" ]; then
   echo "   config into the bundle. Run \`bun run rofl:set:${env_name}\` first. No bundle was built."
   exit 1
 fi
+
+# The time check above cannot see a compose rewritten after the env file changed (a pin rewrites
+# it), so the config itself is compared, read from the env files exactly as rofl-set-secrets.sh
+# reads them. Nothing from either file is printed but key names.
+generated_pairs=""
+if [ "${staleness_skipped:-0}" != "1" ]; then
+  base_env_file="$(dirname "$COMPOSE_FILE")/oracle/.env.oracle"
+  for f in "$env_file" "$base_env_file"; do
+    if [ ! -f "$f" ]; then
+      echo "❌ Preflight: '$f' not found, so the config in '$COMPOSE_FILE' cannot be compared with the"
+      echo "   files it is generated from. Restore it, then \`bun run rofl:set:${env_name}\`. No bundle was built."
+      exit 1
+    fi
+    if ! grep -qF "$SPLIT_DELIMITER" "$f"; then
+      echo "❌ Preflight: '$f' has no '$SPLIT_DELIMITER' line, so its config cannot be read."
+      echo "   Add it, then \`bun run rofl:set:${env_name}\`. No bundle was built."
+      exit 1
+    fi
+  done
+  rofl_env_reset
+  process_file "$env_file"      # env-specific wins
+  process_file "$base_env_file" # base fills gaps
+  while IFS= read -r generated_line; do
+    if rofl_config_pair "$generated_line"; then
+      generated_pairs+="E"$'\037'"${ROFL_PAIR_KEY}"$'\037'"${ROFL_PAIR_VALUE}"$'\n'
+    fi
+  done <<< "$(printf '%b' "$CONFIG_YAML")"
+  # The secrets read with them are not needed here.
+  rofl_env_reset
+fi
+compose_pairs=""
+in_compose_env=false
 
 in_config_block=false
 config_keys_seen=""
@@ -143,7 +223,7 @@ while IFS= read -r line; do
   # scan. The file was then read to EOF with `failures` empty and the script exited 0: the
   # silent pass this whole check was added to close, reintroduced by the fix for it.
   trimmed="${trimmed%"${trimmed##*[^[:space:]]}"}"
-  if [[ "$trimmed" == "$ORC_MARKER" ]]; then in_config_block=true; continue; fi
+  if [[ "$trimmed" == "$ORC_MARKER" ]]; then in_config_block=true; in_compose_env=true; continue; fi
   # Explicit string test rather than `$in_config_block || continue`: that idiom only works
   # because `true`/`false` happen to be executable builtins, so any other value would be run as
   # a command. No live bug, but a trap for whoever patches this next.
@@ -164,15 +244,20 @@ while IFS= read -r line; do
   # hand-edited `-  mcp=#` (two spaces) was admitted and then yielded key=" mcp" — bypassing the
   # mcp rule and every keyed check below it. Widening the regex without widening the extraction
   # created that gap; deriving both from one match closes the class rather than the instance.
-  [[ "$trimmed" =~ ^-[[:space:]]+([A-Za-z_][A-Za-z0-9_]*)= ]] || continue
+  # The environment list ends at the next key, as rofl-set-secrets.sh reads it when it rewrites it.
+  [[ "$trimmed" =~ ^[A-Za-z0-9_-]+: ]] && in_compose_env=false
+  # rofl_config_pair (rofl-config-patterns.sh) is that match, and trims trailing whitespace off the
+  # value, so a hand-edited `- KEY="MAX"   ` is still seen as quoted: without it, rofl_is_quoted
+  # fails its `'"'*'"'` pattern because the value does not END in a quote. sense-ai-core's
+  # TypeScript parseEnvFile already trimmed, so the two validators disagreed on exactly the
+  # hand-edited case this gate exists for.
+  rofl_config_pair "$trimmed" || continue
 
-  key="${BASH_REMATCH[1]}"
-  val="${trimmed#*=}"
-  # Trailing whitespace off, so a hand-edited `- KEY="MAX"   ` is still seen as quoted: without
-  # it, rofl_is_quoted fails its `'"'*'"'` pattern because the value does not END in a quote.
-  # sense-ai-core's TypeScript parseEnvFile already trimmed, so the two validators disagreed on
-  # exactly the hand-edited case this gate exists for.
-  val="${val%"${val##*[^[:space:]]}"}"
+  key="$ROFL_PAIR_KEY"
+  val="$ROFL_PAIR_VALUE"
+  if [[ "$in_compose_env" == "true" ]]; then
+    compose_pairs+="C"$'\037'"${key}"$'\037'"${val}"$'\n'
+  fi
 
   # `mcp` is exempt from the quote and placeholder rules because bare-empty is its CORRECT
   # form — but exempting it outright also exempted it from every check, so a hand-edited compose
@@ -229,6 +314,36 @@ while IFS= read -r line; do
   fi
 done < "$COMPOSE_FILE"
 
+# Every config key the env files generate, with the same value, and no other: a difference names
+# the key only. A key listed twice in the compose is a difference too.
+if [ "${staleness_skipped:-0}" != "1" ]; then
+  config_differences="$(printf '%s%s' "$generated_pairs" "$compose_pairs" | awk -F '\037' '
+    NF >= 2 {
+      key = $2; val = substr($0, length($1 $2) + 3)
+      keys[key] = 1
+      n[$1, key]++
+      v[$1, key] = val
+    }
+    END {
+      for (key in keys) {
+        if (!(("E", key) in n)) print key " is in the compose but not in the env files"
+        else if (!(("C", key) in n)) print key " is in the env files but not in the compose"
+        else if (n["C", key] > 1) print key " is listed more than once in the compose"
+        else if (v["E", key] != v["C", key]) print key " has another value in the compose than the env files give"
+      }
+    }
+  ' | sort)"
+  if [ -n "$config_differences" ]; then
+    echo "❌ Preflight: the config in '$COMPOSE_FILE' is not the one oracle/.env.oracle{,.${env_name}} generate."
+    while IFS= read -r difference; do
+      echo "  ✗ $difference (values not shown)"
+    done <<< "$config_differences"
+    echo "   The compose is generated from those files: run \`bun run rofl:set:${env_name}\`, then commit it."
+    echo "   No bundle was built."
+    exit 1
+  fi
+fi
+
 # POSTGRES_AGENT_DATABASE must be present and non-empty in the bundled config.
 #
 # It is load-bearing: without it plugin-sql falls through to PGLite, whose schema is never
@@ -270,7 +385,7 @@ fi
 # success line is what gets read, so an unconditional ✅ made a run where the staleness guard
 # never executed look fully verified.
 if [ "${staleness_skipped:-0}" = "1" ]; then
-  echo "✅ Preflight: '$COMPOSE_FILE' names every image by digest and has no placeholder, quoted or inline-comment values (⚠️ staleness check skipped — env file absent)."
+  echo "✅ Preflight: '$COMPOSE_FILE' names every image by digest, built from the oracle code at HEAD, and has no placeholder, quoted or inline-comment values (⚠️ staleness check skipped, and the config not compared with its env files — env file absent)."
 else
-  echo "✅ Preflight: '$COMPOSE_FILE' names every image by digest and has no placeholder, quoted or inline-comment values."
+  echo "✅ Preflight: '$COMPOSE_FILE' names every image by digest, built from the oracle code at HEAD, has the config its env files generate, and has no placeholder, quoted or inline-comment values."
 fi

@@ -475,6 +475,12 @@ notes that used to sit on A.8/A.9 predate it. Read-only commands (`rofl trust-ro
   fixes which image the enclave runs; A.6's preflight refuses a compose that names an image by tag
   alone. If the push succeeded and the pin did not (the registry did not answer, buildx missing),
   run `bun run image:pin:base-testnet` on its own; it changes nothing when the digest is already there.
+  The pin also writes `# image-built-from: <commit>` (HEAD; it refuses while the oracle, the
+  Dockerfile, `.dockerignore`, the shared schema or the contracts have uncommitted changes), and
+  A.6's preflight refuses a compose with no such line, or whose commit holds other oracle code than
+  HEAD, and one whose plaintext config differs from what `oracle/.env.oracle{,.base-testnet}`
+  generate (it names the key; run `rofl:set:base-testnet`). The committed compose files have no
+  such line yet, so the preflight refuses them until the next image build and push.
   ⚠️ **Check the first deploy from a pinned file on a testnet machine.** A default buildx push makes
   an image index (the image manifest plus a provenance attestation), so the digest pinned is the
   index's. The Base Sepolia verification run (sense-ai-e2e `docs/BASE_SEPOLIA_VERIFICATION.md`)

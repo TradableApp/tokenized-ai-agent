@@ -59,12 +59,17 @@ describe("the rehearsal's treasury step and the escrow's token", function () {
         /is not on its list[\s\S]*Nothing (was|would be) sent/,
       );
 
-      // The payments that fail are the fees a user pays straight to the treasury; the escrow's
-      // own payment to the treasury still moves, the escrow being listed.
+      // The payments that fail are the fees a user pays straight to the treasury: a branch's and
+      // a rename's or delete's. What the escrow pays the treasury still moves, the escrow being
+      // listed: an answered prompt's fee, and a cancellation's fee, which comes out of the
+      // escrowed amount.
       const refused = await forward(fixture, { snapshotFile, dryRun }).catch((error) => error);
-      expect(refused.message).to.include("fee for cancelling a prompt");
+      expect(refused.message).to.not.include("fee for cancelling a prompt");
       expect(refused.message).to.include("branch");
       expect(refused.message).to.include("rename or delete");
+      expect(refused.message).to.include(
+        "a cancellation's fee, which comes out of the escrowed amount",
+      );
       expect(refused.message).to.not.include("every payment the escrow sends to the treasury");
       expect(refused.message).to.include("rehearse with a Safe that is listed");
 
