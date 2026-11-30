@@ -208,26 +208,10 @@ _Addresses of a deployed pair are filled on deploy day; none is committed here._
 > (`list-fee-token-exempt:<network>`) follow, in the order of
 > [the runbook's "Fresh pair, in order"](docs/BASE_TESTNET_DEPLOY_RUNBOOK.md#12-fresh-pair-in-order).
 
-> `DEPLOY_MODE` in the env file says what the deploy does: `fresh` deploys a new pair and refuses
-> while either `AI_AGENT_CONTRACT_ADDRESS` or `AI_AGENT_ESCROW_CONTRACT_ADDRESS` is set;
-> `upgrade` upgrades the pair both name and refuses unless both are set. The mode and the two
-> addresses are read from the env file alone, and so, for a fresh pair on a live network, are the
-> token, treasury, expected symbol, the four `INITIAL_*_FEE` (whole numbers of wei) and the
-> domain. A fresh pair on a live network refuses a set `ORACLE_ADDRESS`: the deploy wallet is its
-> first oracle, since the oracle's signer is derived from the new agent's address. The token is
-> checked and the plan, fees included, is printed before anything is sent;
-> `deploy:base-testnet:dry` / `deploy:base-mainnet:dry` print that plan and send nothing.
-> `DRY_RUN` and `DEPLOY_MAINNET_CONFIRMED` are read from what is typed on the command line alone,
-> and a line for either in the env file or the root `.env` that contradicts it stops the script.
-> A fresh pair is read back at the block that mined its link after the deploy; the
-> oracle hand-over (`authorize-oracle:<network>`, whose `ORACLE_ADDRESS` and `ANSWER_TX_HASH`
-> are set in the env file, never typed before the command) and the fee token listing
-> (`list-fee-token-exempt:<network>`) follow, in the order of
-> [the runbook's "Fresh pair, in order"](docs/BASE_TESTNET_DEPLOY_RUNBOOK.md#12-fresh-pair-in-order).
-
 > **Base mainnet** uses the same script with `.env.base-mainnet`, but `deploy:base-mainnet` refuses
 > to run while any of `TOKEN_CONTRACT_ADDRESS`, `AI_AGENT_CONTRACT_ADDRESS`,
-> `AI_AGENT_ESCROW_CONTRACT_ADDRESS`, `TREASURY_ADDRESS` is a placeholder, and unless
+> `AI_AGENT_ESCROW_CONTRACT_ADDRESS`, `TREASURY_ADDRESS` that is set is a placeholder or not an
+> address (a fresh pair leaves both pair addresses empty), and unless
 > `DEPLOY_MAINNET_CONFIRMED=1` is typed before the command (exactly `1`, mirroring
 > `REHEARSAL_MAINNET_CONFIRMED` for the admin rehearsal; never a line in an env file):
 > `DEPLOY_MAINNET_CONFIRMED=1 bun run deploy:base-mainnet`. Testnet,
@@ -250,14 +234,13 @@ On a deployed network the oracle's signing key and its encryption key are both m
 
 Package the Oracle into a TEE container for verifiable execution. The ROFL app is registered on Oasis Sapphire (where ROFL apps live; `rofl.yaml`), and the oracle inside it serves the contracts on Base.
 
-### 1. Create ROFL Account
+### 1. The ROFL Apps
 
-**Important:** ROFL requires `secp256k1` keys. Do not use the default Oasis wallet type.
-
-```bash
-oasis wallet create rofl_admin --file.algorithm secp256k1-bip44
-oasis rofl create --network testnet --deployment base-testnet --account rofl_admin
-```
+The ROFL apps exist: `rofl.yaml` names each deployment's `app_id`, administered by the
+`oasis_testnet` and `oasis_mainnet` CLI accounts (secp256k1 keys; ROFL does not take the default
+Oasis wallet type). Never run `rofl create` for a deployment `rofl.yaml` already has: it stakes
+100 TEST/ROSE and makes a new app with other keys. `bun run rofl:create:<deployment>` is only for
+a new deployment.
 
 ### 2. Build & Push Image
 
@@ -274,26 +257,18 @@ above; `bun run image:pin:base-testnet` does it on its own).
 The bundle measures the compose file, so the digest is what fixes which image runs, and the
 bundle build below refuses a compose that names an image by tag alone. Commit the changed file.
 
-### 3. Build ROFL Bundle
+### 3. Sync, Bundle, Update & Deploy
 
-Creates the canonical `.orc` file containing the TEE policy.
+In this order:
 
-```bash
-bun run rofl:build:base-testnet
-```
+1. `bun run rofl:set:base-testnet` pushes the secrets and regenerates the compose from the env
+   files. Run it before every build whose settings changed.
+2. `bun run rofl:build:base-testnet` creates the `.orc` bundle containing the TEE policy.
+3. `bun run oasis:unlock rofl update --deployment base-testnet --account oasis_testnet --gas-limit 200000`
+   (`rofl:update:base-testnet` re-runs step 1 first).
+4. `bun run rofl:deploy:base-testnet` rents or reuses the machine.
 
-### 4. Update Secrets & Deploy
-
-Injects your `.env` variables securely into the TEE and launches the machine.
-
-```bash
-# Encrypts and sets secrets on-chain
-bun run rofl:set:base-testnet
-bun run rofl:update:base-testnet
-
-# Deploys the machine instance
-bun run rofl:deploy:base-testnet
-```
+A build made before `rofl:set` bundles the old settings.
 
 ---
 
@@ -314,8 +289,9 @@ This script will:
 After running the release script, proceed with manual deployment to ensure safety:
 
 ```bash
+bun run rofl:set:base-mainnet
 bun run rofl:build:base-mainnet
-bun run rofl:update:base-mainnet
+bun run oasis:unlock rofl update --deployment base-mainnet --account oasis_mainnet --gas-limit 200000
 bun run rofl:deploy:base-mainnet
 ```
 
