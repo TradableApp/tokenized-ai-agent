@@ -1011,7 +1011,9 @@ async function getSessionKey(payload, roflEncryptedKey, conversationId) {
       `[Crypto] Key not in payload for convId ${conversationId}, querying storage for fallback...`,
     );
     const { chainId } = await provider.getNetwork();
-    const keyFileCID = await queryTransactionByTags(keyFileLookupTags(chainId, conversationId));
+    const keyFileCID = await queryTransactionByTags(
+      keyFileLookupTags(chainId, contract.target, conversationId),
+    );
     if (!keyFileCID) {
       // The event carried no key and the conversation has none stored: nothing can open the
       // prompt, and that is the sender's doing. A lookup that fails throws and is handled as such.
@@ -2443,12 +2445,12 @@ async function handlePrompt(
     // shouldInitializeConversation.
     let conversationKeyExists;
     // Fetched once and shared between the orphan-backstop key lookup and the init block below,
-    // so the two `${chainId}-${conversationId}` tag values can't diverge.
+    // so the two key file tag values can't diverge.
     let chainId;
     if (!isNewConversation && !previousMessageCID) {
       ({ chainId } = await provider.getNetwork());
       const existingKeyCID = await queryTransactionByTags(
-        keyFileLookupTags(chainId, conversationId),
+        keyFileLookupTags(chainId, contract.target, conversationId),
       );
       conversationKeyExists = !!existingKeyCID;
       if (!conversationKeyExists) {
@@ -2470,7 +2472,7 @@ async function handlePrompt(
       if (chainId === undefined) {
         ({ chainId } = await provider.getNetwork());
       }
-      const keyFileTags = keyFileUploadTags(chainId, conversationId);
+      const keyFileTags = keyFileUploadTags(chainId, contract.target, conversationId);
       // For Sapphire, the sessionKey is received raw in the payload.
       // We must now encrypt it for persistent storage.
       let keyToStore;
@@ -3019,7 +3021,7 @@ async function handleBranch(
     const newTitle = branchTitle(originalTitle);
 
     const { chainId } = await provider.getNetwork();
-    const newKeyFileTags = keyFileUploadTags(chainId, newConversationId);
+    const newKeyFileTags = keyFileUploadTags(chainId, contract.target, newConversationId);
     // For Sapphire, the sessionKey is received raw in the payload.
     // We must now encrypt it for persistent storage.
     let keyToStore;

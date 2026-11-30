@@ -2008,7 +2008,7 @@ describe("aiAgentOracle", function () {
       });
       expect(keyUploadArgs[1]).to.deep.include({
         name: "SenseAI-Key-For-Conversation",
-        value: `1-${conversationId}`,
+        value: `1-0x000000000000000000000000000000000000c0de-${conversationId}`,
       });
 
       const mockedContract = stubs["./contractUtility"].initializeOracle().contract;

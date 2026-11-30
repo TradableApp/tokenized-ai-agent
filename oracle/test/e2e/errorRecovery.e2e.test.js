@@ -21,7 +21,8 @@ describe("E2E: Error Recovery", function () {
   let clock;
   const SESSION_KEY = crypto.randomBytes(32);
   const BASE_RETRY_DELAY_MS = 30 * 1000;
-  const CONTRACT_TARGET = "0xMockedContractAddress";
+  // The mocked agent contract's address (`helpers.js`), which its logs come from.
+  const CONTRACT_TARGET = "0x000000000000000000000000000000000000C0dE";
 
   beforeEach(() => {
     clock = { ms: Date.parse("2026-11-12T00:00:00Z") };
