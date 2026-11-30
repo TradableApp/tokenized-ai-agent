@@ -11,7 +11,11 @@ const { retryAfterMs } = require("./pollBackoff");
  * blocks with one log query, hands every event to its handler, waits for all of them, and only
  * then moves and saves the cursor. Anything that fails before that point leaves the cursor
  * where it was, so the same range is scanned again on the next pass: a refused request can
- * delay an event but cannot skip it. Handlers are idempotent, so a repeat is safe.
+ * delay an event but cannot skip it. A repeat costs at most a read for the handlers that check
+ * first: a prompt or regeneration whose answer is finalized on the agent (`isJobFinalized`), and
+ * a metadata update or branch at or before the position recorded as applied for its
+ * conversation, are skipped before anything is read from storage or uploaded. The record is what
+ * makes a repeat a skip: a metadata update or branch with no record is handled as new.
  *
  * `tick()` resolves with the milliseconds to wait before the next pass and never rejects:
  *   - the base interval when the pass reached the head;
