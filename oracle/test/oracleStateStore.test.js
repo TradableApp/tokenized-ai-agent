@@ -272,6 +272,75 @@ function behavesLikeAStateStore(setup) {
     });
   });
 
+  describe("an event queued to run again (requeueForRerun)", () => {
+    // An operator asks for a dropped branch, rename or delete to be done again. The row is the
+    // same pointer the retry pass already reads: the oracle re-reads the event from the chain.
+    const rerun = (overrides = {}) =>
+      job({ eventName: "BranchRequested", delayMs: undefined, ...overrides });
+
+    it("queues an event with no row, due at once and with no attempts", async () => {
+      const outcome = await ctx.store.requeueForRerun(rerun());
+
+      expect(outcome).to.equal("queued");
+      const [claimed] = await ctx.store.claimDueJobs({ limit: 10, leaseMs: MINUTE });
+      expect(claimed).to.include({
+        transactionHash: TX_A,
+        logIndex: 3,
+        eventName: "BranchRequested",
+        blockNumber: 100,
+        attempts: 0,
+      });
+    });
+
+    it("puts an exhausted event back to waiting, its attempts and error cleared, due at once", async () => {
+      await ctx.store.enqueueFailedJob(rerun());
+      const [claimed] = await ctx.store.claimDueJobs({ limit: 10, leaseMs: MINUTE });
+      await ctx.store.exhaustJob(claimed.id, { error: "gave up" });
+
+      const outcome = await ctx.store.requeueForRerun(rerun());
+
+      expect(outcome).to.equal("requeued");
+      expect(await ctx.store.countFailedJobs()).to.deep.equal({ pending: 1, exhausted: 0 });
+      const [again] = await ctx.store.claimDueJobs({ limit: 10, leaseMs: MINUTE });
+      expect(again).to.include({ transactionHash: TX_A, logIndex: 3, attempts: 0 });
+      expect(again.lastError).to.equal(null);
+    });
+
+    it("leaves an event already waiting as it is", async () => {
+      await ctx.store.enqueueFailedJob(rerun({ delayMs: 10 * MINUTE }));
+
+      const outcome = await ctx.store.requeueForRerun(rerun());
+
+      expect(outcome).to.equal("already-queued");
+      expect(await ctx.store.countFailedJobs()).to.deep.equal({ pending: 1, exhausted: 0 });
+      expect(await ctx.store.claimDueJobs({ limit: 10, leaseMs: MINUTE })).to.have.length(0);
+    });
+
+    it("treats the same transaction hash in another letter case as the same event", async () => {
+      await ctx.store.requeueForRerun(rerun());
+
+      const outcome = await ctx.store.requeueForRerun(
+        rerun({ transactionHash: TX_A.toUpperCase().replace("0X", "0x") }),
+      );
+
+      expect(outcome).to.equal("already-queued");
+      expect(await ctx.store.countFailedJobs()).to.deep.equal({ pending: 1, exhausted: 0 });
+    });
+
+    it("rejects what does not identify an on-chain event, as a queued failure does", async () => {
+      for (const bad of [{ transactionHash: "0x1234" }, { logIndex: -1 }, { eventName: "" }]) {
+        let error;
+        try {
+          await ctx.store.requeueForRerun(rerun(bad));
+        } catch (e) {
+          error = e;
+        }
+        expect(error, JSON.stringify(bad)).to.be.instanceOf(TypeError);
+      }
+      expect(await ctx.store.countFailedJobs()).to.deep.equal({ pending: 0, exhausted: 0 });
+    });
+  });
+
   describe("metadata updates", () => {
     const at = (blockNumber, logIndex, conversationId = "7") => ({
       conversationId,
