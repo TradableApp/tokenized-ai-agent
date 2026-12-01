@@ -20,7 +20,13 @@
  *   completeJob(id)                      → the retry worked: forget the (pending) job
  *   rescheduleJob(id, { delayMs, error }) → the retry failed: count it, try again later
  *   exhaustJob(id, { error })            → out of attempts: keep the row, never hand it out again
- *                                          (nothing changes an exhausted job afterwards)
+ *                                          (only requeueForRerun changes an exhausted job afterwards)
+ *   requeueForRerun({...})               → an operator asks for an event to be run again
+ *                                          (scripts/rerun-dropped-request.js): "queued" (no row:
+ *                                          one is added, due now), "requeued" (an exhausted job
+ *                                          is waiting again, due now, attempts and error
+ *                                          cleared) or "already-queued" (a waiting job is left
+ *                                          as it is)
  *   listExhaustedJobs()                  → the jobs given up on, for whoever follows them up
  *   countFailedJobs()                    → { pending, exhausted }
  *   lastMetadataUpdate(conversationId)   → { blockNumber, logIndex } of the newest metadata update
@@ -283,6 +289,52 @@ function createPostgresStateStore({ db, chainId, contractAddress, now = () => ne
         .where(and(theseJobs, eq(jobs.id, id), eq(jobs.status, "pending")));
     },
 
+    async requeueForRerun(job) {
+      const j = normalizeJob({ ...job, delayMs: 0 });
+      const at = now();
+      const inserted = await db
+        .insert(jobs)
+        .values({
+          chainId: chain,
+          contractAddress: address,
+          transactionHash: j.transactionHash,
+          logIndex: j.logIndex,
+          eventName: j.eventName,
+          blockNumber: j.blockNumber,
+          nextAttemptAt: at,
+          createdAt: at,
+          updatedAt: at,
+        })
+        .onConflictDoNothing({
+          target: [jobs.chainId, jobs.contractAddress, jobs.transactionHash, jobs.logIndex],
+        })
+        .returning({ id: jobs.id });
+      if (inserted.length > 0) return "queued";
+
+      // The row exists. Only a job given up on goes back; one still waiting keeps its schedule.
+      const requeued = await db
+        .update(jobs)
+        .set({
+          status: "pending",
+          attempts: 0,
+          nextAttemptAt: at,
+          lastError: null,
+          eventName: j.eventName,
+          blockNumber: j.blockNumber,
+          updatedAt: at,
+        })
+        .where(
+          and(
+            theseJobs,
+            eq(jobs.transactionHash, j.transactionHash),
+            eq(jobs.logIndex, j.logIndex),
+            eq(jobs.status, "exhausted"),
+          ),
+        )
+        .returning({ id: jobs.id });
+      return requeued.length > 0 ? "requeued" : "already-queued";
+    },
+
     async listExhaustedJobs() {
       const rows = await db
         .select({
@@ -515,6 +567,44 @@ function createFileStateStore({ statePath, jobsPath, metadataPath, now = () => n
           job.lastError = errorText(error);
         }),
       );
+    },
+
+    async requeueForRerun(job) {
+      const j = normalizeJob({ ...job, delayMs: 0 });
+      return exclusive(async () => {
+        const list = await readJobs();
+        const existing = list.find(
+          (entry) => entry.transactionHash === j.transactionHash && entry.logIndex === j.logIndex,
+        );
+        const at = now().getTime();
+        if (!existing) {
+          list.push({
+            id: crypto.randomUUID(),
+            transactionHash: j.transactionHash,
+            logIndex: j.logIndex,
+            eventName: j.eventName,
+            blockNumber: j.blockNumber,
+            status: "pending",
+            attempts: 0,
+            nextAttemptAt: at,
+            lastError: null,
+          });
+          await writeJobs(list);
+          return "queued";
+        }
+        if (existing.status !== "exhausted") return "already-queued";
+        // The file backend rewrites its list in place (see updateJob); this is the same.
+        Object.assign(existing, {
+          status: "pending",
+          attempts: 0,
+          nextAttemptAt: at,
+          lastError: null,
+          eventName: j.eventName,
+          blockNumber: j.blockNumber,
+        });
+        await writeJobs(list);
+        return "requeued";
+      });
     },
 
     async listExhaustedJobs() {

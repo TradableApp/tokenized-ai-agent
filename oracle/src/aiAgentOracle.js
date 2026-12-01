@@ -83,6 +83,13 @@ const {
 } = require("./errors");
 const { submitTx } = require("./roflUtility");
 const { sendAlert } = require("./alerting");
+const {
+  RUNBOOK_SECTION,
+  conversationIdOf,
+  droppedRequestAlert,
+  isDirectFeeEvent,
+  resolvedRequestNotice,
+} = require("./droppedRequestAlert");
 const { createAlertThrottle, monotonicNow } = require("./alertThrottle");
 const {
   payloadText,
@@ -2992,6 +2999,11 @@ function branchTitle(originalTitle) {
   return cut;
 }
 
+/**
+ * A branch: writes the new conversation's key, conversation and metadata files and submits their
+ * CIDs. Gives back "applied", or "already-applied" when the branch was submitted before (the
+ * retry pass tells the operator which).
+ */
 async function handleBranch(
   user,
   originalConversationId,
@@ -3010,7 +3022,8 @@ async function handleBranch(
     // or anything uploaded, and again inside the transaction lock.
     const branchKey = newConversationId.toString();
     const position = chainPositionOf(event);
-    if (await isAppliedBranch(branchKey, position)) return;
+    const alreadyApplied = await isAppliedBranch(branchKey, position);
+    if (alreadyApplied) return alreadyApplied;
 
     const sessionKey = await getSessionKey(
       payload,
@@ -3063,9 +3076,10 @@ async function handleBranch(
       uploadData(Buffer.from(encryptedMeta)),
     ]);
 
-    await txMutex.runExclusive(async () => {
+    return await txMutex.runExclusive(async () => {
       // Again here, where no other submission of this process runs: the record is what decides.
-      if (await isAppliedBranch(branchKey, position)) return;
+      const appliedMeanwhile = await isAppliedBranch(branchKey, position);
+      if (appliedMeanwhile) return appliedMeanwhile;
 
       console.log(`  Submitting branch ${newConversationId}...`);
 
@@ -3097,6 +3111,7 @@ async function handleBranch(
       // The branch wrote the new conversation's first metadata, so its request's position is that
       // conversation's applied metadata: a later rename is after it and still applied.
       await recordAppliedMetadataUpdate(branchKey, position);
+      return "applied";
     });
   } catch (error) {
     console.error(
@@ -3159,6 +3174,8 @@ async function lastAppliedMetadataUpdate(conversationKey) {
  * Is this update at or before one already applied for its conversation? Then it is not applied:
  * the later one is what the owner asked for last, and an equal one is this same request, already
  * applied (a range scanned again, or a retry whose completion could not be recorded).
+ *
+ * @returns {Promise<false | "already-applied" | "superseded">}
  */
 async function isSupersededMetadataUpdate(conversationKey, position) {
   return isAtOrBeforeApplied(conversationKey, position, `Metadata update for ${conversationKey}`);
@@ -3174,16 +3191,28 @@ async function isSupersededMetadataUpdate(conversationKey, position) {
  * before this record was kept has none and is handled as any other.
  */
 async function isAppliedBranch(newConversationKey, position) {
-  return isAtOrBeforeApplied(newConversationKey, position, `Branch to ${newConversationKey}`);
+  const found = await isAtOrBeforeApplied(
+    newConversationKey,
+    position,
+    `Branch to ${newConversationKey}`,
+  );
+  // Either record means the branch was submitted (see above).
+  return found ? "already-applied" : false;
 }
 
+/**
+ * False when the position is after the one applied (or none is). Otherwise what it is to the one
+ * applied: "already-applied" for the same position, "superseded" for an earlier one.
+ *
+ * @returns {Promise<false | "already-applied" | "superseded">}
+ */
 async function isAtOrBeforeApplied(conversationKey, position, what) {
   const applied = await lastAppliedMetadataUpdate(conversationKey);
   if (!applied || isLaterPosition(position, applied)) return false;
   console.log(
     `  ${what} at block ${position.blockNumber}, log ${position.logIndex} is not newer than the one applied (block ${applied.blockNumber}, log ${applied.logIndex}); skipped.`,
   );
-  return true;
+  return isLaterPosition(applied, position) ? "superseded" : "already-applied";
 }
 
 /**
@@ -3215,6 +3244,9 @@ async function recordAppliedMetadataUpdate(conversationKey, position) {
  * state store's record) is skipped before anything is uploaded, and checked again inside the
  * transaction lock. A skip needs nothing on chain: the fee was paid to the treasury when the
  * update was requested, and nothing is held for it.
+ *
+ * Gives back "applied", "already-applied" (this same update was applied before) or "superseded"
+ * (a later update of the conversation was): the retry pass tells the operator which.
  */
 async function handleMetadataUpdate(user, conversationId, payload, roflEncryptedKey, event) {
   console.log(
@@ -3223,7 +3255,8 @@ async function handleMetadataUpdate(user, conversationId, payload, roflEncrypted
   try {
     const conversationKey = conversationId.toString();
     const position = chainPositionOf(event);
-    if (await isSupersededMetadataUpdate(conversationKey, position)) return;
+    const skipped = await isSupersededMetadataUpdate(conversationKey, position);
+    if (skipped) return skipped;
 
     const sessionKey = await getSessionKey(payload, roflEncryptedKey, conversationKey);
 
@@ -3244,9 +3277,10 @@ async function handleMetadataUpdate(user, conversationId, payload, roflEncrypted
 
     const metadataCID = await uploadData(Buffer.from(encryptedMeta));
 
-    await txMutex.runExclusive(async () => {
+    return await txMutex.runExclusive(async () => {
       // Again here, where no other submission of this process runs: the record is what decides.
-      if (await isSupersededMetadataUpdate(conversationKey, position)) return;
+      const skippedMeanwhile = await isSupersededMetadataUpdate(conversationKey, position);
+      if (skippedMeanwhile) return skippedMeanwhile;
 
       console.log(`  Submitting metadata update for ${conversationId}...`);
 
@@ -3269,6 +3303,7 @@ async function handleMetadataUpdate(user, conversationId, payload, roflEncrypted
       }
 
       await recordAppliedMetadataUpdate(conversationKey, position);
+      return "applied";
     });
   } catch (error) {
     console.error(
@@ -3457,6 +3492,8 @@ async function handleAndRecord(eventName, handler, ...args) {
       const kind = unreadableKind(error);
       if (kind) promptReads.noteUnreadable(kind);
       await sendPromptReadNoticeIfDue();
+      // A branch, rename or delete has no refund to fall back on: its one alert, below.
+      await alertDroppedRequest({ eventName, event, args, reason: "bad-input" });
 
       return;
     }
@@ -3518,8 +3555,35 @@ async function handleAndRecord(eventName, handler, ...args) {
       Sentry.captureException(error, {
         tags: { site: "handle_and_record_fatal", eventName, blockNumber: event.blockNumber },
       });
-      await sendAlert("CRITICAL: Oracle Fatal Error", alertMessage);
+      // A branch, rename or delete gets its own alert instead, which names the event.
+      if (isDirectFeeEvent(eventName)) {
+        await alertDroppedRequest({ eventName, event, args, reason: "not-retryable" });
+      } else {
+        await sendAlert("CRITICAL: Oracle Fatal Error", alertMessage);
+      }
     }
+  }
+}
+
+/**
+ * The one alert for a branch, rename or delete given up on (droppedRequestAlert.js); nothing for
+ * any other event. `event` is the chain event when it was read, and `args` its arguments; the
+ * fallbacks are what the retry queue's row holds. Never throws: the give-up it reports stands
+ * whether or not the alert goes out.
+ */
+async function alertDroppedRequest({ eventName, event, args, job, reason }) {
+  const alert = droppedRequestAlert({
+    eventName,
+    transactionHash: event?.transactionHash ?? job?.transactionHash,
+    logIndex: event?.index ?? job?.logIndex,
+    conversationId: conversationIdOf(args ?? event?.args),
+    reason,
+  });
+  if (!alert) return;
+  try {
+    await sendAlert(alert.title, alert.message);
+  } catch (alertError) {
+    console.error(`Could not send the dropped-request alert: ${describeError(alertError)}`);
   }
 }
 
@@ -3586,19 +3650,24 @@ const RETRY_HANDLERS = {
 /** Retry one claimed job and record what happened to it. Never throws. */
 async function retryClaimedJob(job) {
   console.log(`[Retry] Retrying job for event: ${job.eventName} from block ${job.blockNumber}`);
+  // The event once read from the chain again, for the alert or notice that names it.
+  let event = null;
+  let outcome;
   try {
     const handler = RETRY_HANDLERS[job.eventName];
     if (!handler) {
       throw new Error(`No handler for event '${job.eventName}'.`);
     }
 
-    const event = await loadEventForRetry(job);
+    event = await loadEventForRetry(job);
 
     // Nothing can be submitted without the role, so the work is not started without it.
     await oracleRole.ready();
 
     // Retries share the concurrency queue with fresh events.
-    await enqueueEventWork(job.eventName, event.args, () => handler(...event.args, event));
+    outcome = await enqueueEventWork(job.eventName, event.args, () =>
+      handler(...event.args, event),
+    );
   } catch (error) {
     const role = await lostOracleRole(error);
     if (role.lost || role.refused) {
@@ -3625,9 +3694,10 @@ async function retryClaimedJob(job) {
           `[Retry] ${job.eventName} (tx ${job.transactionHash}) could not be removed from the queue: ${describeError(storeError)}`,
         );
       }
+      await alertDroppedRequest({ eventName: job.eventName, event, job, reason: "bad-input" });
       return;
     }
-    await recordFailedRetry(job, error);
+    await recordFailedRetry(job, error, event);
     return;
   }
 
@@ -3646,9 +3716,33 @@ async function retryClaimedJob(job) {
       tags: { site: "retry_complete_failed", eventName: job.eventName },
     });
   }
+
+  await sendResolvedNotice(job, event, outcome);
 }
 
-async function recordFailedRetry(job, error) {
+/**
+ * Tells the operator that a branch, rename or delete waiting in the retry queue (where the
+ * rerun script puts one) was handled, and whether anything was done. Nothing for other events.
+ * Never throws.
+ */
+async function sendResolvedNotice(job, event, outcome) {
+  const notice = resolvedRequestNotice({
+    eventName: job.eventName,
+    transactionHash: event?.transactionHash ?? job.transactionHash,
+    logIndex: event?.index ?? job.logIndex,
+    conversationId: conversationIdOf(event?.args),
+    outcome,
+  });
+  if (!notice) return;
+  try {
+    await sendAlert(notice.title, notice.message);
+  } catch (alertError) {
+    console.error(`[Retry] Could not send the resolved notice: ${describeError(alertError)}`);
+  }
+}
+
+/** `event` is the job's event when it was read from the chain again, or null. */
+async function recordFailedRetry(job, error, event = null) {
   const attempt = job.attempts + 1;
   console.error(
     `[Retry] Attempt #${attempt} failed for event ${job.eventName}. Error: ${describeError(error)}`,
@@ -3664,10 +3758,20 @@ async function recordFailedRetry(job, error) {
           blockNumber: job.blockNumber,
         },
       });
-      await sendAlert(
-        "CRITICAL: Job Failed Permanently",
-        `A job for event ${job.eventName} from block ${job.blockNumber} (tx ${job.transactionHash}) has failed all ${MAX_RETRIES} retries and will not be retried again. It stays on record as exhausted. Manual intervention required. Final error: ${describeError(error)}`,
-      );
+      if (isDirectFeeEvent(job.eventName)) {
+        // Its own alert instead, which names the event (the row stays as exhausted either way).
+        await alertDroppedRequest({
+          eventName: job.eventName,
+          event,
+          job,
+          reason: "retries-exhausted",
+        });
+      } else {
+        await sendAlert(
+          "CRITICAL: Job Failed Permanently",
+          `A job for event ${job.eventName} from block ${job.blockNumber} (tx ${job.transactionHash}) has failed all ${MAX_RETRIES} retries and will not be retried again. It stays on record as exhausted. Manual intervention required. Final error: ${describeError(error)}`,
+        );
+      }
     } else {
       const delayMs = BASE_RETRY_DELAY_MS * Math.pow(2, attempt);
       await stateStore.rescheduleJob(job.id, { delayMs, error });
@@ -3905,6 +4009,10 @@ if (
 /**
  * A log matched the oracle-work filter but the ABI could not decode it: a paid request this
  * oracle will not answer. The cursor moves on, so page someone. Fire-and-forget.
+ *
+ * Its first topic still says which event it is. A branch, rename or delete gets the dropped
+ * request alert, with the conversation read from its second indexed topic (both events index
+ * the conversation there), since no timeout refunds it.
  */
 function reportUndecodableLog(log) {
   const where = `block ${log.blockNumber}, tx ${log.transactionHash}, log ${log.index}`;
@@ -3912,10 +4020,36 @@ function reportUndecodableLog(log) {
     level: "error",
     tags: { site: "undecodable_log" },
   });
+  const eventName = directFeeEventOfTopic(log.topics?.[0]);
+  if (eventName) {
+    return alertDroppedRequest({
+      eventName,
+      event: { transactionHash: log.transactionHash, index: log.index },
+      args: [null, conversationOfTopic(log.topics?.[2])],
+      reason: "undecodable",
+    });
+  }
   sendAlert(
     "Oracle: an event could not be decoded and was skipped",
     `A log at ${where} matched the oracle's event filter but could not be decoded with the ABI in this build, so it was not answered. The contract's ABI and this image are probably out of step. The user is refunded only by the one-hour timeout.`,
   ).catch((err) => console.error("sendAlert (undecodable log) failed:", describeError(err)));
+  return undefined;
+}
+
+/** The branch or metadata update event whose topic this is, or null. */
+function directFeeEventOfTopic(topic) {
+  if (typeof topic !== "string") return null;
+  for (const name of ["BranchRequested", "MetadataUpdateRequested"]) {
+    if (contract.interface.getEvent(name)?.topicHash === topic) return name;
+  }
+  return null;
+}
+
+/** A uint256 indexed topic as a decimal string, or undefined when it is not one. */
+function conversationOfTopic(topic) {
+  return typeof topic === "string" && /^0x[0-9a-fA-F]{64}$/.test(topic)
+    ? BigInt(topic).toString()
+    : undefined;
 }
 
 /**
@@ -4142,13 +4276,14 @@ async function start() {
       Sentry.captureException(error, { tags: { site: "cursor_read_failed" } });
       await sendAlert(
         "Oracle could not read its stored cursor",
-        `The oracle started but could not read where it left off (${describeError(error)}). It is resuming from a look-back over the one-hour refund window, so prompts submitted before that window and not yet answered will be missed until they are refunded. Check the oracle_agent database.`,
+        `The oracle started but could not read where it left off (${describeError(error)}). It is resuming from a look-back over the one-hour refund window, so prompts, branches, renames and deletes submitted before that window and not yet handled will be missed. Prompts are refunded after the timeout; branches, renames and deletes are paid to the treasury and no timeout refunds them: see ${RUNBOOK_SECTION} to run them again or refund them. Check the oracle_agent database.`,
       );
     },
   });
   if (resume.source === "none") {
     // Normal on the very first start. On Postgres any later occurrence means the cursor row is
-    // gone, so it is a warning there: the lookback below can skip prompts.
+    // gone, so it is a warning there: the lookback below can skip prompts, branches, renames and
+    // deletes.
     const log = stateStore.backend === "postgres" ? console.warn : console.log;
     log("No stored cursor found. Will start processing from a recent block.");
   }

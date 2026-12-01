@@ -3229,7 +3229,12 @@ describe("aiAgentOracle", function () {
         uploadsBefore,
       );
       expect(await stateStore.countFailedJobs()).to.deep.equal({ pending: 0, exhausted: 0 });
-      expect(stubs["./alerting"].sendAlert.called, "no alert").to.equal(false);
+      // No alarm: only the notice every retried rename or delete gets, saying it was not applied.
+      const calls = stubs["./alerting"].sendAlert.getCalls().map((call) => call.args);
+      const notices = calls.filter(([title]) => String(title).startsWith("RESOLVED:"));
+      expect(calls.length - notices.length, "no alert").to.equal(0);
+      expect(notices).to.have.lengthOf(1);
+      expect(notices[0][1]).to.include("Outcome: not applied, a later update");
     });
 
     it("skips an older update retried after a restart, once a newer one landed before it", async () => {
@@ -4097,11 +4102,19 @@ describe("aiAgentOracle", function () {
         await mod.handleAndRecord(eventName, mod[handler], ...args, fakeEvent);
       }
 
-      async function expectDroppedAsBadInput(recordAnswerActivity) {
+      // A branch, rename or delete has no refund to fall back on, so it gets its one dropped
+      // alert; a prompt or regeneration gets none.
+      const DROPPED_ALERT = {
+        BranchRequested: ["CRITICAL: Paid branch dropped"],
+        MetadataUpdateRequested: ["CRITICAL: Paid rename or delete dropped"],
+      };
+
+      async function expectDroppedAsBadInput(recordAnswerActivity, eventName) {
         const titles = stubs["./alerting"].sendAlert.getCalls().map((c) => String(c.args[0]));
-        expect(titles.filter((t) => t.startsWith("CRITICAL")), "no critical alert").to.deep.equal(
-          [],
-        );
+        expect(
+          titles.filter((t) => t.startsWith("CRITICAL")),
+          "only the dropped alert of a direct-fee request",
+        ).to.deep.equal(DROPPED_ALERT[eventName] ?? []);
         expect(stubs["@sentry/node"].captureException.called, "no Sentry event").to.be.false;
         expect(
           recordAnswerActivity.getCalls().filter((c) => c.args[0]?.kind === "answer_failed"),
@@ -4121,7 +4134,7 @@ describe("aiAgentOracle", function () {
 
           await handle(mod, eventName, ethers.hexlify(blob), "unopened");
 
-          await expectDroppedAsBadInput(recordAnswerActivity);
+          await expectDroppedAsBadInput(recordAnswerActivity, eventName);
         });
 
         it(`${eventName}: drops an event with no wrapped key and no stored key file as bad input`, async () => {
@@ -4130,7 +4143,7 @@ describe("aiAgentOracle", function () {
 
           await handle(mod, eventName, "0x", "no-key");
 
-          await expectDroppedAsBadInput(recordAnswerActivity);
+          await expectDroppedAsBadInput(recordAnswerActivity, eventName);
           expect(stubs["./storage/storage"].queryTransactionByTags.called, "the lookup ran").to.be
             .true;
         });
