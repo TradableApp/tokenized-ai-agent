@@ -169,3 +169,101 @@ describe("droppedRequestAlert", () => {
     });
   });
 });
+
+describe("bad-input dropped alerts, bounded in rate", () => {
+  const {
+    createBadInputAlertBudget,
+    withinTime,
+    AlertTimeoutError,
+  } = require("../src/droppedRequestAlert");
+
+  const HOUR = 60 * 60 * 1000;
+  const txOf = (n) => `0x${n.toString(16).padStart(64, "0")}`;
+  const request = (n) => ({
+    eventName: n % 2 === 0 ? "BranchRequested" : "MetadataUpdateRequested",
+    transactionHash: txOf(n),
+    logIndex: n,
+    conversationId: String(100 + n),
+  });
+
+  function budget({ perWindow = 3, maxListed = 50 } = {}) {
+    const clock = { ms: 0 };
+    return { clock, b: createBadInputAlertBudget({ perWindow, maxListed, now: () => clock.ms }) };
+  }
+
+  it("lets the first ones of a window go out one by one and collects the rest", () => {
+    const { b } = budget({ perWindow: 3 });
+
+    const admitted = [1, 2, 3, 4, 5].map((n) => b.admit(request(n)));
+
+    expect(admitted).to.deep.equal([true, true, true, false, false]);
+    expect(b.takeDigest(), "no digest before the window ends").to.equal(null);
+  });
+
+  it("sends one digest after the window naming every collected transaction and log index", () => {
+    const { b, clock } = budget({ perWindow: 1 });
+    [1, 2, 3].forEach((n) => b.admit(request(n)));
+
+    clock.ms = HOUR;
+    const digest = b.takeDigest();
+
+    expect(digest.title).to.match(/^CRITICAL: /);
+    expect(digest.message).to.include("2 more");
+    for (const n of [2, 3]) {
+      expect(digest.message).to.include(txOf(n));
+      expect(digest.message).to.include(`log ${n}`);
+    }
+    expect(digest.message).to.not.include(txOf(1));
+    expect(b.takeDigest(), "taken once").to.equal(null);
+  });
+
+  it("starts a new window after the digest", () => {
+    const { b, clock } = budget({ perWindow: 1 });
+    [1, 2].forEach((n) => b.admit(request(n)));
+    clock.ms = HOUR;
+    b.takeDigest();
+
+    expect(b.admit(request(3))).to.equal(true);
+    expect(b.admit(request(4))).to.equal(false);
+  });
+
+  it("caps the digest's list and says how many were left out and where they are", () => {
+    const { b, clock } = budget({ perWindow: 0, maxListed: 2 });
+    [1, 2, 3, 4, 5].forEach((n) => b.admit(request(n)));
+
+    clock.ms = HOUR;
+    const { message } = b.takeDigest();
+
+    expect(message).to.include(txOf(1));
+    expect(message).to.include(txOf(2));
+    expect(message).to.not.include(txOf(3));
+    expect(message).to.include("3 not listed");
+    expect(message).to.include("oracle's log");
+  });
+
+  it("writes a field of the wrong shape as unknown in the digest", () => {
+    const { b, clock } = budget({ perWindow: 0 });
+    b.admit({ ...request(1), transactionHash: "https://rpc.example/key", conversationId: "x y" });
+
+    clock.ms = HOUR;
+    const { message } = b.takeDigest();
+
+    expect(message).to.not.include("rpc.example");
+    expect(message).to.include("unknown");
+  });
+
+  it("gives up waiting on a send that does not settle in time", async () => {
+    const never = new Promise(() => {});
+
+    const error = await withinTime(never, 5).then(
+      () => null,
+      (e) => e,
+    );
+
+    expect(error).to.be.instanceOf(AlertTimeoutError);
+  });
+
+  it("passes a send that settles in time through", async () => {
+    expect(await withinTime(Promise.resolve("sent"), 1000)).to.equal("sent");
+  });
+});

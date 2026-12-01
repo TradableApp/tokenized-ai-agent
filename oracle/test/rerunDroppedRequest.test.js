@@ -212,6 +212,29 @@ describe("rerun-dropped-request script", () => {
       expect(await store.countFailedJobs()).to.deep.equal({ pending: 0, exhausted: 0 });
     });
 
+    it("queues nothing for a branch its own record shows submitted", async () => {
+      const { branchRecordKey } = require("../src/oracleState/branchRecord");
+      await store.recordMetadataUpdate({
+        conversationId: branchRecordKey("13"),
+        blockNumber: 500,
+        logIndex: 2,
+      });
+      // A later rename of the new conversation moved its metadata record on.
+      await store.recordMetadataUpdate({ conversationId: "13", blockNumber: 600, logIndex: 0 });
+
+      const result = await run(providerWith([branchLog()]));
+
+      expect(result.outcome).to.equal("already-done");
+    });
+
+    it("queues a branch when only a later rename of its new conversation was applied", async () => {
+      await store.recordMetadataUpdate({ conversationId: "13", blockNumber: 501, logIndex: 0 });
+
+      const result = await run(providerWith([branchLog()]));
+
+      expect(result.outcome).to.equal("queued");
+    });
+
     it("queues nothing for a rename or delete already applied", async () => {
       await store.recordMetadataUpdate({ conversationId: "12", blockNumber: 500, logIndex: 2 });
 

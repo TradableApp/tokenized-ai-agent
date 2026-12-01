@@ -2879,10 +2879,43 @@ describe("aiAgentOracle", function () {
       await branch(aiAgentOracle, branchEvent(10));
       await rename(aiAgentOracle, branchEvent(11));
 
-      // The scan meets the branch again: the record is now the rename's, which is after it.
+      // The scan meets the branch again: its own record says it was submitted.
       await branch(aiAgentOracle, branchEvent(10));
 
       sinon.assert.calledOnce(contract.submitBranch);
+    });
+
+    it("skips it after a restart too, once a later rename was applied", async () => {
+      await branch(aiAgentOracle, branchEvent(10));
+      await rename(aiAgentOracle, branchEvent(11));
+      const restarted = withTestKeys(proxyquire("../src/aiAgentOracle", stubs), stubs["./ecies"]);
+      restarted.initForTest({ ...stubs["./contractUtility"].initializeOracle(), stateStore });
+
+      await branch(restarted, branchEvent(10));
+
+      sinon.assert.calledOnce(contract.submitBranch);
+    });
+
+    it("submits a branch never submitted, though a later rename of its conversation was applied", async () => {
+      // The agent accepts a rename of the new conversation once the branch is requested, so the
+      // rename can land first. Its record is not the branch's.
+      await rename(aiAgentOracle, branchEvent(11));
+
+      await branch(aiAgentOracle, branchEvent(10));
+
+      sinon.assert.calledOnce(contract.submitBranch);
+    });
+
+    it("takes a record at the branch's own position, kept before branches had their own, as done", async () => {
+      await stateStore.recordMetadataUpdate({
+        conversationId: String(NEW_CONVERSATION),
+        blockNumber: 10,
+        logIndex: 0,
+      });
+
+      await branch(aiAgentOracle, branchEvent(10));
+
+      sinon.assert.notCalled(contract.submitBranch);
     });
   });
 
@@ -2913,6 +2946,73 @@ describe("aiAgentOracle", function () {
       ({ contract, provider } = stubs["./contractUtility"].initializeOracle());
       contract.isOracle.resolves(true);
       provider.getBlock.resolves({ timestamp: Math.floor(Date.now() / 1000) });
+    });
+
+    describe("bad input in a burst", () => {
+      // One alert per paid request a sender spoils would hold the shared work queue while it is
+      // sent, and flood the channel. The first few of an hour go out one by one; the rest are
+      // listed in one digest an hour, transaction hash and log index each, for the refunds.
+      const HOUR = 60 * 60 * 1000;
+      let clock;
+
+      beforeEach(() => {
+        clock = { ms: 0 };
+        aiAgentOracle.initForTest({
+          ...stubs["./contractUtility"].initializeOracle(),
+          stateStore,
+          monotonicNow: () => clock.ms,
+        });
+      });
+
+      const dropBranch = (n) =>
+        aiAgentOracle.handleAndRecord(
+          "BranchRequested",
+          aiAgentOracle.handleBranch,
+          ...branchArgs(unreadable),
+          eventAt(`burst-${n}`, { index: n }),
+        );
+
+      it("does not hold the work while the alert is being sent", async () => {
+        stubs["./alerting"].sendAlert.returns(new Promise(() => {}));
+
+        // Settles although the send never does.
+        await dropBranch(1);
+
+        expect(droppedAlerts()).to.have.lengthOf(1);
+      });
+
+      it("sends the first ones one by one and the rest in one digest an hour", async () => {
+        for (let n = 0; n < 15; n++) await dropBranch(n);
+
+        const single = droppedAlerts().filter(([title]) => /Paid branch dropped$/.test(title));
+        expect(single).to.have.lengthOf(10);
+        expect(alerts().filter(([title]) => /digest/i.test(title))).to.have.lengthOf(0);
+
+        clock.ms = HOUR;
+        aiAgentOracle.flushDroppedRequestDigest();
+
+        const digests = alerts().filter(([title]) => /digest/i.test(title));
+        expect(digests).to.have.lengthOf(1);
+        for (let n = 10; n < 15; n++) {
+          expect(digests[0][1]).to.include(eventAt(`burst-${n}`).transactionHash);
+        }
+      });
+
+      it("keeps one alert each for the other reasons, whatever the burst", async () => {
+        for (let n = 0; n < 12; n++) await dropBranch(n);
+        contract.submitConversationMetadata.rejects(new Error("a failure nothing retries"));
+
+        await aiAgentOracle.handleAndRecord(
+          "MetadataUpdateRequested",
+          aiAgentOracle.handleMetadataUpdate,
+          ...metadataArgs(encrypted({ title: "Renamed", isDeleted: false })),
+          eventAt("fatal-after-burst"),
+        );
+
+        expect(
+          droppedAlerts().filter(([, message]) => message.includes("Reason: not-retryable")),
+        ).to.have.lengthOf(1);
+      });
     });
 
     describe("on its first handling", () => {
