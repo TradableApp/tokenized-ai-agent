@@ -86,11 +86,15 @@ const { sendAlert } = require("./alerting");
 const {
   RUNBOOK_SECTION,
   conversationIdOf,
+  createBadInputAlertBudget,
+  digestLine,
   droppedRequestAlert,
   isDirectFeeEvent,
   resolvedRequestNotice,
+  withinTime,
 } = require("./droppedRequestAlert");
 const { createAlertThrottle, monotonicNow } = require("./alertThrottle");
+const { branchRecordKey, isBranchRecorded } = require("./oracleState/branchRecord");
 const {
   payloadText,
   unreadableKind,
@@ -3110,8 +3114,10 @@ async function handleBranch(
         );
       }
 
-      // The branch wrote the new conversation's first metadata, so its request's position is that
+      // The branch's own record says it was submitted, whatever renames follow. The branch also
+      // wrote the new conversation's first metadata, so its request's position is that
       // conversation's applied metadata: a later rename is after it and still applied.
+      await recordAppliedMetadataUpdate(branchRecordKey(branchKey), position);
       await recordAppliedMetadataUpdate(branchKey, position);
       return "applied";
     });
@@ -3185,21 +3191,22 @@ async function isSupersededMetadataUpdate(conversationKey, position) {
 
 /**
  * Was this branch submitted already? Nothing on the chain marks a branch as done, so the oracle
- * keeps its own record, and a range scanned again or a retry does not do the branch again. Once
- * submitted, its request's position is recorded under the new conversation in the record of
- * applied metadata updates (the branch wrote that conversation's first metadata). A record at or
- * after the request's position means it was: its own, or a rename of the new conversation, which
- * the agent accepts only after the branch was requested (it sets the owner). A branch submitted
- * before this record was kept has none and is handled as any other.
+ * keeps its own record, and a range scanned again, a retry, a re-run or a restart does not do the
+ * branch again. Once mined, the branch's own record is written (oracleState/branchRecord.js), as
+ * well as its position under the new conversation (the branch wrote that conversation's first
+ * metadata). Only the branch's own evidence counts: its own record, or the new conversation's
+ * record at exactly the request's position (how a branch was recorded before it had its own). A
+ * later record of the new conversation is a rename, which the agent accepts as soon as the branch
+ * is requested, so it can land before the branch is submitted: it is not proof.
  */
 async function isAppliedBranch(newConversationKey, position) {
-  const found = await isAtOrBeforeApplied(
-    newConversationKey,
-    position,
-    `Branch to ${newConversationKey}`,
+  const own = await lastAppliedMetadataUpdate(branchRecordKey(newConversationKey));
+  const plain = await lastAppliedMetadataUpdate(newConversationKey);
+  if (!isBranchRecorded({ own, plain, position })) return false;
+  console.log(
+    `  Branch to ${newConversationKey} at block ${position.blockNumber}, log ${position.logIndex} was submitted before; skipped.`,
   );
-  // Either record means the branch was submitted (see above).
-  return found ? "already-applied" : false;
+  return "already-applied";
 }
 
 /**
@@ -3422,11 +3429,15 @@ let lagAlerts;
 // encrypts to a key this oracle does not hold, every prompt fails that way and none is answered;
 // the counts, sent at most once an hour, tell that apart from a sender or two.
 let promptReads;
+// A branch, rename or delete dropped as bad input: the first ones of an hour are alerted one by
+// one, the rest listed in one digest an hour (alertDroppedRequest).
+let badInputDrops;
 
 /** The throttles, on a clock that only goes forward; a test may give its own (initForTest). */
 function buildAlertThrottles(now = monotonicNow) {
   lagAlerts = createAlertThrottle({ intervalMs: LAG_ALERT_INTERVAL_MS, now });
   promptReads = createPromptReadTally({ now });
+  badInputDrops = createBadInputAlertBudget({ now });
 }
 buildAlertThrottles();
 
@@ -3495,7 +3506,7 @@ async function handleAndRecord(eventName, handler, ...args) {
       if (kind) promptReads.noteUnreadable(kind);
       await sendPromptReadNoticeIfDue();
       // A branch, rename or delete has no refund to fall back on: its one alert, below.
-      await alertDroppedRequest({ eventName, event, args, reason: "bad-input" });
+      alertDroppedRequest({ eventName, event, args, reason: "bad-input" });
 
       return;
     }
@@ -3559,7 +3570,7 @@ async function handleAndRecord(eventName, handler, ...args) {
       });
       // A branch, rename or delete gets its own alert instead, which names the event.
       if (isDirectFeeEvent(eventName)) {
-        await alertDroppedRequest({ eventName, event, args, reason: "not-retryable" });
+        alertDroppedRequest({ eventName, event, args, reason: "not-retryable" });
       } else {
         await sendAlert("CRITICAL: Oracle Fatal Error", alertMessage);
       }
@@ -3567,26 +3578,56 @@ async function handleAndRecord(eventName, handler, ...args) {
   }
 }
 
+// How long an alert send is waited for. Nothing in the work path waits for one at all (see
+// deliverAlert); this bounds how long a send that hangs is kept track of.
+const ALERT_SEND_TIMEOUT_MS = 15 * 1000;
+
+/**
+ * Sends an alert without holding the caller: the send starts now and nothing waits for it, so a
+ * slow or hanging channel cannot hold the shared work queue. A send that fails or does not
+ * settle within ALERT_SEND_TIMEOUT_MS is logged by the error's kind only (its code or name).
+ */
+function deliverAlert(title, message, what) {
+  let sending;
+  try {
+    sending = Promise.resolve(sendAlert(title, message));
+  } catch (error) {
+    sending = Promise.reject(error);
+  }
+  withinTime(sending, ALERT_SEND_TIMEOUT_MS).catch((error) => {
+    console.error(`[Alerts] The ${what} was not sent (${errorKind(error)}).`);
+  });
+}
+
+/** The hourly digest of bad-input drops, when one is due. Sent without waiting. */
+function flushDroppedRequestDigest() {
+  const digest = badInputDrops.takeDigest();
+  if (digest) deliverAlert(digest.title, digest.message, "dropped-request digest");
+}
+
 /**
  * The one alert for a branch, rename or delete given up on (droppedRequestAlert.js); nothing for
  * any other event. `event` is the chain event when it was read, and `args` its arguments; the
- * fallbacks are what the retry queue's row holds. Never throws: the give-up it reports stands
- * whether or not the alert goes out.
+ * fallbacks are what the retry queue's row holds. Every give-up is logged, one line each with
+ * the same fields. A bad-input give-up is bounded in rate (the first ones of an hour alone, the
+ * rest in the hourly digest); the other reasons are each alerted. Returns at once and never
+ * throws: the give-up it reports stands whether or not the alert goes out.
  */
-async function alertDroppedRequest({ eventName, event, args, job, reason }) {
-  const alert = droppedRequestAlert({
+function alertDroppedRequest({ eventName, event, args, job, reason }) {
+  const request = {
     eventName,
     transactionHash: event?.transactionHash ?? job?.transactionHash,
     logIndex: event?.index ?? job?.logIndex,
     conversationId: conversationIdOf(args ?? event?.args),
-    reason,
-  });
+  };
+  const alert = droppedRequestAlert({ ...request, reason });
   if (!alert) return;
-  try {
-    await sendAlert(alert.title, alert.message);
-  } catch (alertError) {
-    console.error(`Could not send the dropped-request alert: ${describeError(alertError)}`);
+  console.error(`[Dropped] ${digestLine(request).slice(2)} reason ${reason}`);
+  if (reason === "bad-input") {
+    flushDroppedRequestDigest();
+    if (!badInputDrops.admit(request)) return;
   }
+  deliverAlert(alert.title, alert.message, "dropped-request alert");
 }
 
 /**
@@ -3696,7 +3737,7 @@ async function retryClaimedJob(job) {
           `[Retry] ${job.eventName} (tx ${job.transactionHash}) could not be removed from the queue: ${describeError(storeError)}`,
         );
       }
-      await alertDroppedRequest({ eventName: job.eventName, event, job, reason: "bad-input" });
+      alertDroppedRequest({ eventName: job.eventName, event, job, reason: "bad-input" });
       return;
     }
     await recordFailedRetry(job, error, event);
@@ -3719,7 +3760,7 @@ async function retryClaimedJob(job) {
     });
   }
 
-  await sendResolvedNotice(job, event, outcome);
+  sendResolvedNotice(job, event, outcome);
 }
 
 /**
@@ -3727,7 +3768,7 @@ async function retryClaimedJob(job) {
  * rerun script puts one) was handled, and whether anything was done. Nothing for other events.
  * Never throws.
  */
-async function sendResolvedNotice(job, event, outcome) {
+function sendResolvedNotice(job, event, outcome) {
   const notice = resolvedRequestNotice({
     eventName: job.eventName,
     transactionHash: event?.transactionHash ?? job.transactionHash,
@@ -3735,12 +3776,7 @@ async function sendResolvedNotice(job, event, outcome) {
     conversationId: conversationIdOf(event?.args),
     outcome,
   });
-  if (!notice) return;
-  try {
-    await sendAlert(notice.title, notice.message);
-  } catch (alertError) {
-    console.error(`[Retry] Could not send the resolved notice: ${describeError(alertError)}`);
-  }
+  if (notice) deliverAlert(notice.title, notice.message, "resolved notice");
 }
 
 /** `event` is the job's event when it was read from the chain again, or null. */
@@ -3762,7 +3798,7 @@ async function recordFailedRetry(job, error, event = null) {
       });
       if (isDirectFeeEvent(job.eventName)) {
         // Its own alert instead, which names the event (the row stays as exhausted either way).
-        await alertDroppedRequest({
+        alertDroppedRequest({
           eventName: job.eventName,
           event,
           job,
@@ -3803,6 +3839,8 @@ let retryPassInFlight = false;
  * exhausted, with an alert.
  */
 async function retryFailedJobs() {
+  // This pass runs every minute, so a digest due goes out though no new drop comes to send it.
+  flushDroppedRequestDigest();
   if (retryPassInFlight) return;
   retryPassInFlight = true;
   try {
@@ -4385,6 +4423,7 @@ module.exports = {
   encryptSymmetrically,
   decryptSymmetrically,
   handleAndRecord,
+  flushDroppedRequestDigest,
   ensureOracleAuthorized,
   processPastEvents,
   RECEIPT_WAIT_TIMEOUT_MS,

@@ -139,13 +139,119 @@ function resolvedRequestNotice({ eventName, transactionHash, logIndex, conversat
   return { title: `RESOLVED: Paid ${kind} handled on a retry`, message };
 }
 
+// --- Bad input, bounded in rate ---
+
+// A request whose payload cannot be read is the sender's mistake, and a sender can make many.
+// Each is paid, so each needs its transaction hash and log index for a refund; but one alert each
+// would flood the channel. The first ones of an hour go out one by one, the rest in one digest.
+const BAD_INPUT_ALERTS_PER_WINDOW = 10;
+const BAD_INPUT_WINDOW_MS = 60 * 60 * 1000;
+// The most requests a digest lists. Every dropped request is also logged by the oracle, one line
+// each, so one left out of a digest is still on record.
+const DIGEST_MAX_LISTED = 50;
+
+/** A line in a digest: the same checked fields as an alert, on one line. */
+function digestLine({ eventName, transactionHash, logIndex, conversationId }) {
+  const kind = DIRECT_FEE_EVENTS[eventName]?.kind ?? "unknown";
+  return `- ${kind}: tx ${shownTxHash(transactionHash)} log ${shownLogIndex(logIndex)} conversation ${shownConversation(conversationId)}`;
+}
+
+/**
+ * Counts bad-input drops of a branch, rename or delete in windows of an hour. Pure: the caller
+ * sends what it is told to.
+ *
+ * @param {{ perWindow?: number, intervalMs?: number, maxListed?: number, now: () => number }} options
+ * @returns {{ admit: (request: object) => boolean, takeDigest: () => ({ title: string, message: string } | null) }}
+ */
+function createBadInputAlertBudget({
+  perWindow = BAD_INPUT_ALERTS_PER_WINDOW,
+  intervalMs = BAD_INPUT_WINDOW_MS,
+  maxListed = DIGEST_MAX_LISTED,
+  now,
+}) {
+  let windowStart = null;
+  let sent = 0;
+  let collected = [];
+
+  const windowOver = (at) => windowStart !== null && at - windowStart >= intervalMs;
+
+  return {
+    /** True: send this request's own alert now. False: it is kept for the window's digest. */
+    admit(request) {
+      const at = now();
+      // A window that ended with nothing collected simply ends; one with a digest due ends when
+      // the digest is taken.
+      if (windowOver(at) && collected.length === 0) windowStart = null;
+      if (windowStart === null) {
+        windowStart = at;
+        sent = 0;
+      }
+      if (sent < perWindow) {
+        sent += 1;
+        return true;
+      }
+      collected = [...collected, request];
+      return false;
+    },
+
+    /** The digest of the window just ended, once; null when none is due. */
+    takeDigest() {
+      if (collected.length === 0 || !windowOver(now())) return null;
+      const listed = collected.slice(0, maxListed);
+      const leftOut = collected.length - listed.length;
+      const message = [
+        `${collected.length} more paid branch, rename or delete requests were dropped in the last hour because their payload could not be read. Their fees went to the treasury, and no timeout refunds them. A re-run fails the same way: refund each one.`,
+        "",
+        ...listed.map(digestLine),
+        ...(leftOut > 0
+          ? [
+              `${leftOut} not listed here. Every one is in the oracle's log, one line each starting "[Dropped]".`,
+            ]
+          : []),
+        "",
+        `Next: ${RUNBOOK_SECTION}.`,
+      ].join("\n");
+      collected = [];
+      windowStart = null;
+      sent = 0;
+      return { title: "CRITICAL: Paid requests dropped (hourly digest)", message };
+    },
+  };
+}
+
+/** A send that did not settle in time. The send may still finish; nothing waits for it. */
+class AlertTimeoutError extends Error {
+  constructor() {
+    super("The alert was not sent in time.");
+    this.name = "AlertTimeoutError";
+  }
+}
+
+/**
+ * The promise's own outcome if it settles within `ms`, otherwise an AlertTimeoutError. The timer
+ * does not keep the process alive.
+ */
+function withinTime(promise, ms) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new AlertTimeoutError()), ms);
+    timer.unref?.();
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
 module.exports = {
+  AlertTimeoutError,
+  BAD_INPUT_ALERTS_PER_WINDOW,
   DIRECT_FEE_EVENTS,
   DROP_REASONS,
   RERUN_OUTCOMES,
   RUNBOOK_SECTION,
   conversationIdOf,
+  createBadInputAlertBudget,
+  digestLine,
   droppedRequestAlert,
   isDirectFeeEvent,
   resolvedRequestNotice,
+  withinTime,
 };

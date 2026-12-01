@@ -17,7 +17,8 @@
  *     MetadataUpdateRequested (the event name and block come from the chain, never from the
  *     command line);
  *  3. reads the oracle's record of applied branches and metadata updates, and queues nothing
- *     when the request is already done or a later update of the same conversation was applied;
+ *     when the request is already done (a branch: its own record says it was submitted) or a
+ *     later update of the same conversation was applied (a rename or delete);
  *  4. otherwise puts a pointer to the event in the oracle's retry queue (the oracle_state tables
  *     in the oracle's own database), or puts it back there when it had run out of retries.
  *
@@ -47,6 +48,7 @@ const { DIRECT_FEE_EVENTS, conversationIdOf } = require("../src/droppedRequestAl
 const { RPC_SETTING_NAMES, SAPPHIRE_NETWORKS } = require("../src/contractUtility");
 const { describeError } = require("../src/errorDescription");
 const { isLaterPosition } = require("../src/oracleState/store");
+const { branchRecordKey, isBranchRecorded } = require("../src/oracleState/branchRecord");
 
 /** A request this script will not act on, or a run it cannot start; said in plain words. */
 class RerunRefusedError extends Error {
@@ -203,14 +205,20 @@ async function rerunDroppedRequest({
   const conversationId = conversationIdOf(parsed.args);
   const result = { eventName, transactionHash, logIndex, blockNumber, conversationId };
 
-  // The oracle's record of what it applied: a branch under its new conversation, a rename or
-  // delete under its own (see isAppliedBranch and isSupersededMetadataUpdate in aiAgentOracle.js).
-  const recordKey = eventName === "BranchRequested" ? parsed.args[3].toString() : conversationId;
+  // The oracle's record of what it applied, read by the same rules as the oracle
+  // (isAppliedBranch and isSupersededMetadataUpdate in aiAgentOracle.js).
   const position = { blockNumber, logIndex };
-  const applied = await store.lastMetadataUpdate(recordKey);
-  if (applied && !isLaterPosition(position, applied)) {
-    const replaced = eventName === "MetadataUpdateRequested" && isLaterPosition(applied, position);
-    return { ...result, outcome: replaced ? "superseded" : "already-done" };
+  if (eventName === "BranchRequested") {
+    const newConversation = parsed.args[3].toString();
+    const own = await store.lastMetadataUpdate(branchRecordKey(newConversation));
+    const plain = await store.lastMetadataUpdate(newConversation);
+    if (isBranchRecorded({ own, plain, position })) return { ...result, outcome: "already-done" };
+  } else {
+    const applied = await store.lastMetadataUpdate(conversationId);
+    if (applied && !isLaterPosition(position, applied)) {
+      const replaced = isLaterPosition(applied, position);
+      return { ...result, outcome: replaced ? "superseded" : "already-done" };
+    }
   }
 
   if (dryRun) return { ...result, outcome: "would-queue" };
@@ -253,11 +261,6 @@ function formatOutcome({
     `Conversation: ${conversationId}`,
     `Outcome: ${OUTCOME_TEXT[outcome] ?? outcome}`,
   ];
-  if (outcome === "already-done" && eventName === "BranchRequested") {
-    lines.push(
-      "Note: the record shows the branch submitted, or a later rename of the new conversation applied.",
-    );
-  }
   return lines.join("\n");
 }
 
