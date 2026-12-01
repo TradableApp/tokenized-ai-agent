@@ -27,7 +27,8 @@ function createMockedOracleComponents() {
     },
     signer: { address: "0xOracleAddress" },
     contract: {
-      target: "0xMockedContractAddress",
+      // A well-formed address: key files are named by it, and a malformed one is refused.
+      target: "0x000000000000000000000000000000000000C0dE",
       submitAnswer: sinon
         .stub()
         .resolves({ wait: () => Promise.resolve({ hash: "0xTxHash" }) }),
