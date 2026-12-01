@@ -5,6 +5,7 @@ const { loadContractArtifact } = require("../src/contractUtility");
 const { createTempStateStore } = require("./helpers/tempStateStore");
 const {
   RerunRefusedError,
+  exitCodeFor,
   formatOutcome,
   parseArgs,
   rerunDroppedRequest,
@@ -316,6 +317,23 @@ describe("rerun-dropped-request script", () => {
 
       expect(error.message).to.not.include("SECRETKEY");
       expect(error.message).to.not.include("https://");
+    });
+
+    // Exit 2 says the request is not one this remedy is for; a read that failed says nothing of
+    // the kind, so it exits 1 (run it again), as the header and the runbook say.
+    it("exits 1 when the receipt could not be read, and 2 when the request is refused", async () => {
+      const failing = {
+        getTransactionReceipt: async () => {
+          throw new Error("timeout");
+        },
+      };
+
+      const readError = await refusal(run(failing));
+      const refused = await refusal(run(providerWith([promptLog()])));
+
+      expect(readError).to.not.be.instanceOf(RerunRefusedError);
+      expect(exitCodeFor(readError)).to.equal(1);
+      expect(exitCodeFor(refused)).to.equal(2);
     });
   });
 

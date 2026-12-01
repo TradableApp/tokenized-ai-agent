@@ -241,6 +241,22 @@ describe("bad-input dropped alerts, bounded in rate", () => {
     expect(message).to.include("oracle's log");
   });
 
+  it("holds no more requests than the digest lists, and counts the rest", () => {
+    const { b, clock } = budget({ perWindow: 10, maxListed: 50 });
+    for (let n = 0; n < 1010; n++) b.admit(request(n));
+
+    expect(b.held()).to.equal(50);
+    clock.ms = HOUR;
+    const { message } = b.takeDigest();
+
+    expect(message).to.include("1000 more");
+    expect(message).to.include(txOf(10));
+    expect(message).to.include(txOf(59));
+    expect(message).to.not.include(txOf(60));
+    expect(message).to.include("950 not listed");
+    expect(b.held()).to.equal(0);
+  });
+
   it("writes a field of the wrong shape as unknown in the digest", () => {
     const { b, clock } = budget({ perWindow: 0 });
     b.admit({ ...request(1), transactionHash: "https://rpc.example/key", conversationId: "x y" });

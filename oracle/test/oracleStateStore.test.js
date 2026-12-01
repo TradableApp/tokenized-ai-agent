@@ -303,7 +303,7 @@ function behavesLikeAStateStore(setup) {
       expect(await ctx.store.countFailedJobs()).to.deep.equal({ pending: 1, exhausted: 0 });
       const [again] = await ctx.store.claimDueJobs({ limit: 10, leaseMs: MINUTE });
       expect(again).to.include({ transactionHash: TX_A, logIndex: 3, attempts: 0 });
-      expect(again.lastError).to.equal(null);
+      expect(again.lastError).to.not.include("gave up");
     });
 
     it("leaves an event already waiting as it is", async () => {
@@ -338,6 +338,56 @@ function behavesLikeAStateStore(setup) {
         expect(error, JSON.stringify(bad)).to.be.instanceOf(TypeError);
       }
       expect(await ctx.store.countFailedJobs()).to.deep.equal({ pending: 0, exhausted: 0 });
+    });
+
+    // The oracle tells the operator a request is done only when the operator asked for it to be
+    // run again, so a row queued here must read differently from an ordinary failed attempt.
+    it("marks an event queued to run again, and not an ordinary failed one", async () => {
+      const { isRerunJob } = loadStore();
+      await ctx.store.requeueForRerun(rerun());
+      await ctx.store.enqueueFailedJob(rerun({ transactionHash: TX_B, delayMs: 0 }));
+
+      const claimed = await ctx.store.claimDueJobs({ limit: 10, leaseMs: MINUTE });
+
+      const byTx = Object.fromEntries(claimed.map((j) => [j.transactionHash, isRerunJob(j)]));
+      expect(byTx).to.deep.equal({ [TX_A]: true, [TX_B]: false });
+    });
+
+    it("marks an exhausted event put back to waiting", async () => {
+      const { isRerunJob } = loadStore();
+      await ctx.store.enqueueFailedJob(rerun());
+      const [claimed] = await ctx.store.claimDueJobs({ limit: 10, leaseMs: MINUTE });
+      await ctx.store.exhaustJob(claimed.id, { error: "gave up" });
+
+      await ctx.store.requeueForRerun(rerun());
+
+      const [again] = await ctx.store.claimDueJobs({ limit: 10, leaseMs: MINUTE });
+      expect(isRerunJob(again)).to.equal(true);
+    });
+
+    it("keeps the mark through a failed attempt, with that attempt's error", async () => {
+      const { isRerunJob } = loadStore();
+      await ctx.store.requeueForRerun(rerun());
+      const [claimed] = await ctx.store.claimDueJobs({ limit: 10, leaseMs: MINUTE });
+
+      await ctx.store.rescheduleJob(claimed.id, { delayMs: 0, error: "503 from storage" });
+
+      const [again] = await ctx.store.claimDueJobs({ limit: 10, leaseMs: MINUTE });
+      expect(isRerunJob(again)).to.equal(true);
+      expect(again.attempts).to.equal(1);
+      expect(again.lastError).to.include("503 from storage");
+    });
+
+    it("does not mark an ordinary failed attempt whose error text starts like the mark", async () => {
+      const { isRerunJob, RERUN_MARK } = loadStore();
+      await ctx.store.enqueueFailedJob(rerun({ delayMs: 0 }));
+      const [claimed] = await ctx.store.claimDueJobs({ limit: 10, leaseMs: MINUTE });
+
+      await ctx.store.rescheduleJob(claimed.id, { delayMs: 0, error: `${RERUN_MARK} 503` });
+
+      const [again] = await ctx.store.claimDueJobs({ limit: 10, leaseMs: MINUTE });
+      expect(isRerunJob(again)).to.equal(false);
+      expect(again.lastError).to.include("503");
     });
   });
 
@@ -419,6 +469,23 @@ function behavesLikeAStateStore(setup) {
         logIndex: 0,
       });
       expect(await ctx.store.lastMetadataUpdate((big - 1n).toString())).to.equal(null);
+    });
+
+    // A branch's own record is kept under the new conversation's id plus 2^256: 78 decimal
+    // digits at most, which the Postgres column must keep whole and its check must accept.
+    it("keeps a branch's own record apart from its conversation's, up to the largest id", async () => {
+      const { branchRecordKey } = require("../src/oracleState/branchRecord");
+      for (const id of [0n, 2n ** 256n - 1n]) {
+        const key = branchRecordKey(id);
+        expect(await ctx.store.recordMetadataUpdate(at(9, 1, key))).to.equal(true);
+
+        expect(await ctx.store.lastMetadataUpdate(key)).to.deep.equal({
+          blockNumber: 9,
+          logIndex: 1,
+        });
+        expect(await ctx.store.lastMetadataUpdate(id.toString())).to.equal(null);
+      }
+      expect(branchRecordKey(2n ** 256n - 1n)).to.have.lengthOf(78);
     });
 
     it("rejects a malformed conversation id or position", async () => {
