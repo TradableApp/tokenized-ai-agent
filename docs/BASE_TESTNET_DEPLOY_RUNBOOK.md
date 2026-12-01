@@ -842,6 +842,113 @@ gcloud configuration (`gcloud config get-value project`, `gcloud storage buckets
   write as the oracle. A CID whose name cannot be recovered is reported and left alone (an
   unverifiable object is worse than none). Exit `1` = some failed, re-run; `0` = nothing left.
 
+## 10. A dropped branch, rename or delete
+
+A branch (`initiateBranch`) and a rename or delete (`initiateMetadataUpdate`) pay their fee
+straight to the treasury when they are requested. Nothing is escrowed, so no timeout refunds one
+the oracle gives up on. A prompt and a regeneration are escrowed and refunded after the one-hour
+timeout; this section is not for them.
+
+### The alert
+
+Each give-up raises one alert, `CRITICAL: Paid branch dropped` or `CRITICAL: Paid rename or delete
+dropped` (`oracle/src/droppedRequestAlert.js`). It carries:
+
+- `Kind`: branch, or rename or delete.
+- `Transaction` and `Log index`: the request's event on the agent. These are what the script and
+  a refund need.
+- `Conversation`: the conversation branched from, or the one renamed or deleted (`unknown` when
+  the event could not be read).
+- `Reason`: one of the four below.
+
+It carries no error text, payload, key or service address. The cause is in the oracle's log and in
+Sentry, at the same time.
+
+| Reason | What happened | What to do |
+|--------|---------------|------------|
+| `bad-input` | The payload did not open or did not pass validation. | Refund it. A re-run fails the same way. |
+| `not-retryable` | An error the oracle does not retry (for example a revert of `submitBranch`). | Find the cause in the log, fix it, then re-run. Refund if it cannot be fixed. |
+| `retries-exhausted` | Ten retries failed. The row stays in `oracle_failed_jobs` as `exhausted`. | Find the cause, fix it, then re-run (the script puts the row back). |
+| `undecodable` | The log matched the filter but this image's ABI cannot decode it. | Deploy an image whose ABI matches the agent, then re-run. |
+
+A stored cursor that cannot be read at start-up raises `Oracle could not read its stored cursor`:
+the oracle looks back only the one-hour window, so a branch, rename or delete sent before that
+window and not yet handled is missed with no alert of its own. Find each such request on the
+agent (its `BranchRequested` and `MetadataUpdateRequested` events between the last block the
+oracle is known to have handled and the start of the window) and re-run it.
+
+### Re-run
+
+From `oracle/`, with the same env file the oracle runs with (the script reads the network, its RPC,
+the agent address and the oracle's own database from the environment and prints none of them):
+
+```bash
+ENV_FILE=.env.oracle.<env> node scripts/rerun-dropped-request.js --tx <hash> --log <index> --dry-run
+ENV_FILE=.env.oracle.<env> node scripts/rerun-dropped-request.js --tx <hash> --log <index>
+```
+
+It reads the transaction's receipt from the chain and takes the log at that index. It refuses
+(exit `2`) unless that log was emitted by this agent and is a `BranchRequested` or a
+`MetadataUpdateRequested`; the event name and block come from the chain, never from the command
+line. When the oracle's record shows the request done, or a later update of the same
+conversation applied, it says so and queues nothing. Otherwise it queues the event in the oracle's
+retry queue (or puts an `exhausted` row back as pending with its attempts cleared) and prints
+`queued` or `requeued`. Exit `1` means a read or write failed; nothing is half done, run it again.
+
+Within a minute the oracle's retry pass reads the event from the chain again and handles it. It
+then sends `RESOLVED: Paid branch handled on a retry` (or `... rename or delete ...`) with the same
+fields and the outcome: `done`, `already done, nothing changed`, or, for a rename or delete, `not
+applied, a later update of the same conversation was applied already`. If it fails again, the
+alert comes back with the new reason.
+
+### What the code guarantees
+
+- Only this agent's events are worked on. The queue row is a pointer; the retry pass reads the
+  receipt and keeps only a log of the agent's address, of the row's event name, at the row's index.
+- A rename or delete is applied at most once, and never over a later one: the oracle records the
+  position of the newest update applied per conversation and skips one at or before it, before
+  anything is uploaded and again inside the transaction lock.
+- A branch is submitted at most once: once mined, its request's position is recorded under the new
+  conversation in the same record, and a branch with a record is skipped at the same two points.
+  The record is in the oracle's database, so it holds across retries, re-runs and restarts. Two
+  cases it does not cover: the record's write failed after the branch was mined (Sentry,
+  `site: metadata_order_record`; the process still holds it until it restarts), or the process
+  stopped between the branch being mined and the record being written. Before re-running a branch
+  after a restart, check on a block explorer that the agent has no `ConversationBranched` event for
+  that new conversation id (the fourth field of the `BranchRequested` event) after the request.
+  If it has one, the branch is done: do not re-run it.
+
+### SQL fallback
+
+Only when the script cannot reach the database. In the oracle's `oracle_agent` database, with the
+chain id, the agent address in lower case, the transaction hash in lower case, the log index, the
+event name (`BranchRequested` or `MetadataUpdateRequested`) and the block, all read from the
+transaction on a block explorer:
+
+```sql
+INSERT INTO oracle_state.oracle_failed_jobs
+  (chain_id, contract_address, transaction_hash, log_index, event_name, block_number,
+   status, attempts, next_attempt_at, last_error)
+VALUES (<chain id>, '<agent>', '<tx hash>', <log index>, '<event name>', <block>,
+        'pending', 0, now(), NULL)
+ON CONFLICT (chain_id, contract_address, transaction_hash, log_index)
+DO UPDATE SET status = 'pending', attempts = 0, next_attempt_at = now(), last_error = NULL
+  WHERE oracle_state.oracle_failed_jobs.status = 'exhausted';
+```
+
+Nothing here checks the event first. The oracle still does: a row that names no such event fails
+its retries and ends `exhausted`. The already-done checks above still apply.
+
+### Manual refund
+
+When the request cannot or should not be run again:
+
+1. Read the request's transaction receipt (block explorer, or `cast receipt <hash>`). The escrow's
+   `DirectPaymentProcessed(user, amount)` event in it gives the payer and the fee. Both are
+   indexed: `user` is its second topic, `amount` its third.
+2. The treasury's owner sends `amount` of the fee token from the treasury to `user`.
+3. Record the refund's transaction hash next to the original request's hash.
+
 ---
 
 ## Mainnet is not deployed yet — builds are blocked on purpose
