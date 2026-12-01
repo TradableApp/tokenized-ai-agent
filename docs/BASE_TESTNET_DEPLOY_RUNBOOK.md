@@ -887,7 +887,12 @@ timeout; this section is not for them.
 ### The alert
 
 Each give-up raises one alert, `CRITICAL: Paid branch dropped` or `CRITICAL: Paid rename or delete
-dropped` (`oracle/src/droppedRequestAlert.js`). It carries:
+dropped` (`oracle/src/droppedRequestAlert.js`). Bad input is bounded in rate, since a sender can
+spoil many requests: the first 10 of an hour are alerted one by one, and the rest are listed in one
+`CRITICAL: Paid requests dropped (hourly digest)` an hour (each with its kind, transaction hash,
+log index and conversation; at most 50 listed, with a count of the rest). Every give-up is also
+logged, one line each starting `[Dropped]`, so none listed is lost. The other reasons are alerted
+one by one. Alerts are sent without holding the oracle's work. An alert carries:
 
 - `Kind`: branch, or rename or delete.
 - `Transaction` and `Log index`: the request's event on the agent. These are what the script and
@@ -943,15 +948,24 @@ alert comes back with the new reason.
 - A rename or delete is applied at most once, and never over a later one: the oracle records the
   position of the newest update applied per conversation and skips one at or before it, before
   anything is uploaded and again inside the transaction lock.
-- A branch is submitted at most once: once mined, its request's position is recorded under the new
-  conversation in the same record, and a branch with a record is skipped at the same two points.
-  The record is in the oracle's database, so it holds across retries, re-runs and restarts. Two
-  cases it does not cover: the record's write failed after the branch was mined (Sentry,
-  `site: metadata_order_record`; the process still holds it until it restarts), or the process
-  stopped between the branch being mined and the record being written. Before re-running a branch
-  after a restart, check on a block explorer that the agent has no `ConversationBranched` event for
-  that new conversation id (the fourth field of the `BranchRequested` event) after the request.
-  If it has one, the branch is done: do not re-run it.
+- A branch is submitted at most once: once mined, the branch's own record is written (under a key
+  of its own in the same table, apart from any conversation's metadata record), and a branch with
+  its own record is skipped at the same two points. Only the branch's own evidence counts: a later
+  rename of the new conversation is not proof, since the agent accepts a rename as soon as the
+  branch is requested. The record is in the oracle's database, so it holds across retries, re-runs
+  and restarts. Two cases it does not cover: the record's write failed after the branch was mined
+  (Sentry, `site: metadata_order_record`; the process still holds it until it restarts), or the
+  process stopped between the branch being mined and the record being written. Before re-running a
+  branch after a restart, check on a block explorer that the agent has no `ConversationBranched`
+  event for that new conversation id (the fourth field of the `BranchRequested` event) after the
+  request. If it has one, the branch is done: do not re-run it.
+- A branch never overwrites a rename. The subgraph creates the new conversation from the first
+  `ConversationBranched` for it and ignores any later one, so a branch submitted twice changes
+  nothing shown. A rename applied before its branch was submitted (possible when the branch was
+  dropped) is ignored by the subgraph, because the conversation did not exist yet: once the branch
+  is run again, the conversation shows the branch's own title, "Branch of ...". The user can rename
+  it again; refund the first rename's fee if they ask (the script reports that rename as already
+  done, so it cannot be run again).
 
 ### SQL fallback
 
