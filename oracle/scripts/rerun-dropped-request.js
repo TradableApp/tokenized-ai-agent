@@ -55,6 +55,8 @@
  */
 
 const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
 const { ethers } = require("ethers");
 
 const {
@@ -465,6 +467,47 @@ function exitCodeFor(error) {
 // asking a node that does not answer, so the wait is bounded here.
 const NETWORK_TIMEOUT_MS = 15 * 1000;
 
+/**
+ * A fresh directory for the Postgres client certificates of this run: under the system temp
+ * directory, readable by the owner only (mkdtemp makes it 0700; set again in case of a umask).
+ */
+function makeCertDir() {
+  const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "senseai-rerun-certs-"));
+  fs.chmodSync(dir, 0o700);
+  return dir;
+}
+
+/** Removes the run's certificate directory and what is in it. Never throws. */
+function removeCertDir(dir) {
+  if (typeof dir !== "string" || dir === "") return;
+  try {
+    fs.rmSync(dir, { recursive: true, force: true });
+  } catch {
+    // Nothing more can be done here; the directory is the run's own and readable by the owner only.
+  }
+}
+
+// The exit code a shell gives a process ended by each signal.
+const EXIT_SIGNALS = Object.freeze({ SIGINT: 130, SIGTERM: 143, SIGHUP: 129 });
+
+/**
+ * Runs `cleanup` and exits when the process is asked to stop, so the certificate directory is
+ * removed then too. Gives back a function that stops listening.
+ */
+function onExitSignal(cleanup) {
+  const listeners = Object.entries(EXIT_SIGNALS).map(([signal, code]) => {
+    const listener = () => {
+      cleanup();
+      process.exit(code);
+    };
+    process.once(signal, listener);
+    return [signal, listener];
+  });
+  return () => {
+    for (const [signal, listener] of listeners) process.off(signal, listener);
+  };
+}
+
 function defaultDeps() {
   return {
     createProvider: (rpcUrl, chainId) =>
@@ -486,6 +529,9 @@ function defaultDeps() {
       }
     },
     sleep: undefined,
+    makeCertDir,
+    removeCertDir,
+    onExitSignal,
   };
 }
 
@@ -495,7 +541,7 @@ function defaultDeps() {
  * settings, or POSTGRES_URL), scoped to the network's chain id and the agent's address.
  * `bootstrapPostgresFromEnv` reads process.env, so `env` is process.env outside tests.
  */
-async function contextFromEnv(env, deps) {
+async function contextFromEnv(env, deps, onCertDir = () => {}) {
   // Without ENV_FILE the oracle's loader takes a default file from the repository, which may name
   // another network or database than the oracle's own. So the file is named, every time.
   const envFile = typeof env.ENV_FILE === "string" ? env.ENV_FILE.trim() : "";
@@ -522,10 +568,15 @@ async function contextFromEnv(env, deps) {
 
   let postgresUrl = settings.postgresUrl;
   if (postgresUrl === undefined) {
+    // The helper writes an inline client key to a file. It goes in this run's own directory,
+    // which main removes however the run ends.
+    const certDir = deps.makeCertDir();
+    onCertDir(certDir);
     try {
       postgresUrl = deps.bootstrapPostgresFromEnv({
         database: settings.agentDatabase,
         writeEnv: false,
+        certDir,
       });
     } catch (error) {
       throw new RerunRefusedError(
@@ -559,9 +610,20 @@ async function main({
   out = console.log,
   err = console.error,
 } = {}) {
+  let certDir;
+  const removeOwnCertDir = () => {
+    if (certDir !== undefined) deps.removeCertDir(certDir);
+  };
+  const stopListening = deps.onExitSignal(removeOwnCertDir);
   try {
     const args = parseArgs(argv);
-    const { settings, chainId, provider, store, agentInterface } = await contextFromEnv(env, deps);
+    const { settings, chainId, provider, store, agentInterface } = await contextFromEnv(
+      env,
+      deps,
+      (dir) => {
+        certDir = dir;
+      },
+    );
     out(formatTarget({ settings, chainId }));
     const result = await rerunDroppedRequest({
       ...args,
@@ -577,6 +639,9 @@ async function main({
   } catch (error) {
     err(describeError(error));
     return exitCodeFor(error);
+  } finally {
+    removeOwnCertDir();
+    stopListening();
   }
 }
 
@@ -590,7 +655,9 @@ module.exports = {
   exitCodeFor,
   formatOutcome,
   main,
+  makeCertDir,
   parseArgs,
+  removeCertDir,
   rerunDroppedRequest,
   settingsFromEnv,
 };
