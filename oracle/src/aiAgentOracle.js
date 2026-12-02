@@ -3582,6 +3582,9 @@ async function handleAndRecord(eventName, handler, ...args) {
       );
     }
 
+    // The handler's outcome is not returned from here: the first run reports nothing by it, and
+    // the notice below must follow the handler. A retry reads the outcome by calling the handler
+    // itself.
     await handler(...args);
     await sendPromptReadNoticeIfDue();
   } catch (error) {
