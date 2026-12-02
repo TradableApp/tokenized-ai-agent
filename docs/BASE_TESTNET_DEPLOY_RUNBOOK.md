@@ -929,22 +929,29 @@ ENV_FILE=.env.oracle.<env> node scripts/rerun-dropped-request.js --tx <hash> --l
 
 It reads the transaction's receipt from the chain and takes the log at that index. It refuses
 (exit `2`) unless that log was emitted by this agent and is a `BranchRequested` or a
-`MetadataUpdateRequested`; the event name and block come from the chain, never from the command
-line. When the oracle's record shows the request done, or a later update of the same
+`MetadataUpdateRequested` with a whole block number; the event name and block come from the chain,
+never from the command line. When the oracle's record shows the request done, or a later update of the same
 conversation applied, it says so and queues nothing. Otherwise it queues the event in the oracle's
 retry queue (or puts an `exhausted` row back as pending with its attempts cleared) and prints
-`queued` or `requeued`. Exit `1` means a read or write failed; nothing is half done, run it again.
+`queued` or `requeued`. Exit `1` means a read (of the chain or of the database) or a write failed;
+nothing is half done, run it again.
 
 Within a minute the oracle's retry pass reads the event from the chain again and handles it. It
 then sends `RESOLVED: Paid branch handled on a retry` (or `... rename or delete ...`) with the same
 fields and the outcome: `done`, `already done, nothing changed`, or, for a rename or delete, `not
 applied, a later update of the same conversation was applied already`. If it fails again, the
-alert comes back with the new reason.
+alert comes back with the new reason. Only a request queued to run again (by the script or the SQL
+below) gets this notice: a row so queued starts its `last_error` with `[rerun requested]` until it is
+done or runs out of retries again. A request the oracle queued itself and handled on an ordinary
+retry was never alerted, and sends none.
 
 ### What the code guarantees
 
 - Only this agent's events are worked on. The queue row is a pointer; the retry pass reads the
   receipt and keeps only a log of the agent's address, of the row's event name, at the row's index.
+  For a row the oracle queued itself, when no such log is at that index and the transaction has
+  exactly one such log, it takes that one (a reorg moved it). A row queued to run again is never
+  taken from another log: the attempt fails and is retried.
 - A rename or delete is applied at most once, and never over a later one: the oracle records the
   position of the newest update applied per conversation and skips one at or before it, before
   anything is uploaded and again inside the transaction lock.
@@ -958,7 +965,9 @@ alert comes back with the new reason.
   process stopped between the branch being mined and the record being written. Before re-running a
   branch after a restart, check on a block explorer that the agent has no `ConversationBranched`
   event for that new conversation id (the fourth field of the `BranchRequested` event) after the
-  request. If it has one, the branch is done: do not re-run it.
+  request. If it has one, the branch is done: do not re-run it. On a pair that was live before
+  this version, check the same before running any branch requested before it again: such a branch
+  has no record of its own, so a later rename of its new conversation hides that it was done.
 - A branch never overwrites a rename. The subgraph creates the new conversation from the first
   `ConversationBranched` for it and ignores any later one, so a branch submitted twice changes
   nothing shown. A rename applied before its branch was submitted (possible when the branch was
@@ -979,14 +988,16 @@ INSERT INTO oracle_state.oracle_failed_jobs
   (chain_id, contract_address, transaction_hash, log_index, event_name, block_number,
    status, attempts, next_attempt_at, last_error)
 VALUES (<chain id>, '<agent>', '<tx hash>', <log index>, '<event name>', <block>,
-        'pending', 0, now(), NULL)
+        'pending', 0, now(), '[rerun requested]')
 ON CONFLICT (chain_id, contract_address, transaction_hash, log_index)
-DO UPDATE SET status = 'pending', attempts = 0, next_attempt_at = now(), last_error = NULL
+DO UPDATE SET status = 'pending', attempts = 0, next_attempt_at = now(),
+  last_error = '[rerun requested]'
   WHERE oracle_state.oracle_failed_jobs.status = 'exhausted';
 ```
 
-Nothing here checks the event first. The oracle still does: a row that names no such event fails
-its retries and ends `exhausted`. The already-done checks above still apply.
+Nothing here checks the event first. The oracle still does: a row that names no such event at that
+log index fails its retries and ends `exhausted`. Keep `last_error` as written: it marks the row as
+a re-run, which is what sends the `RESOLVED:` notice and holds the row to its exact log. The already-done checks above still apply.
 
 ### Manual refund
 
