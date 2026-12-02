@@ -887,12 +887,23 @@ timeout; this section is not for them.
 ### The alert
 
 Each give-up raises one alert, `CRITICAL: Paid branch dropped` or `CRITICAL: Paid rename or delete
-dropped` (`oracle/src/droppedRequestAlert.js`). Bad input is bounded in rate, since a sender can
-spoil many requests: the first 10 of an hour are alerted one by one, and the rest are listed in one
-`CRITICAL: Paid requests dropped (hourly digest)` an hour (each with its kind, transaction hash,
-log index and conversation; at most 50 listed, with a count of the rest). Every give-up is also
-logged, one line each starting `[Dropped]`, so none listed is lost. The other reasons are alerted
-one by one. Alerts are sent without holding the oracle's work. An alert carries:
+dropped` (`oracle/src/droppedRequestAlert.js`). Bad-input alerts are bounded: the first 10 of an
+hour are sent singly, and the rest are listed in one `CRITICAL: Paid requests dropped (hourly
+digest)` an hour (each with its kind, transaction hash, log index and conversation; at most 50
+listed, with a count of the rest). The other reasons are alerted one by one.
+
+Every give-up is first logged, one line each starting `[Dropped]`, with the kind, transaction hash,
+log index, conversation and reason: what a re-run or a refund needs. For a `bad-input` drop that
+line is the only record that holds across a restart, for as long as the oracle's log is kept (a
+`retries-exhausted` or re-run `not-retryable` drop also stays in `oracle_failed_jobs` as
+`exhausted`). The requests held for a digest are in the oracle's memory only: a restart before the
+digest is sent loses them from the digest, though not from the log. A digest whose send throws,
+rejects or is not confirmed within 15 s gives its requests back for the next digest, at most an
+hour later. A Slack or email failure inside the send is logged by the alerting module and not seen
+by the oracle, so such a digest is not sent again. After a restart, or when a digest was expected
+and did not come, read the log for
+`[Dropped]` lines. Alerts are sent without holding the oracle's work, and each alert's text is
+written to the oracle's log before Slack or email is tried. An alert carries:
 
 - `Kind`: branch, or rename or delete.
 - `Transaction` and `Log index`: the request's event on the agent. These are what the script and
@@ -901,13 +912,14 @@ one by one. Alerts are sent without holding the oracle's work. An alert carries:
   the event could not be read).
 - `Reason`: one of the four below.
 
-It carries no error text, payload, key or service address. The cause is in the oracle's log and in
-Sentry, at the same time.
+It carries no error text, payload, key or service address. The cause is in the oracle's log, at the
+same time. Sentry also has an event for `not-retryable`, `retries-exhausted` and `undecodable`; a
+`bad-input` drop sends none.
 
 | Reason | What happened | What to do |
 |--------|---------------|------------|
 | `bad-input` | The payload did not open or did not pass validation. | Refund it. A re-run fails the same way. |
-| `not-retryable` | An error the oracle does not retry (for example a revert of `submitBranch`). | Find the cause in the log, fix it, then re-run. Refund if it cannot be fixed. |
+| `not-retryable` | An error the oracle does not retry (for example a revert of `submitBranch`). For a re-run: its log is not at its index, or it failed with such an error. | Find the cause in the log, fix it, then re-run. Refund if it cannot be fixed. |
 | `retries-exhausted` | Ten retries failed. The row stays in `oracle_failed_jobs` as `exhausted`. | Find the cause, fix it, then re-run (the script puts the row back). |
 | `undecodable` | The log matched the filter but this image's ABI cannot decode it. | Deploy an image whose ABI matches the agent, then re-run. |
 
@@ -930,20 +942,33 @@ ENV_FILE=.env.oracle.<env> node scripts/rerun-dropped-request.js --tx <hash> --l
 It reads the transaction's receipt from the chain and takes the log at that index. It refuses
 (exit `2`) unless that log was emitted by this agent and is a `BranchRequested` or a
 `MetadataUpdateRequested` with a whole block number; the event name and block come from the chain,
-never from the command line. When the oracle's record shows the request done, or a later update of the same
-conversation applied, it says so and queues nothing. Otherwise it queues the event in the oracle's
-retry queue (or puts an `exhausted` row back as pending with its attempts cleared) and prints
-`queued` or `requeued`. Exit `1` means a read (of the chain or of the database) or a write failed;
-nothing is half done, run it again.
+never from the command line. It also exits `2` when a setting is missing or cannot be used,
+`POSTGRES_*` included, and names the setting, never its value. When the oracle's record shows the
+request done, or a later update of the same conversation applied, it says so and queues nothing
+(by the oracle's own rules: see "What the code guarantees" for a branch). Otherwise it queues the
+event in the oracle's retry queue (or puts an `exhausted` row back as pending with its attempts
+cleared) and prints `queued` or `requeued`. A request already waiting in the queue prints
+`already-queued`: its row is marked as asked to run again, so it gets the same notices below, and
+keeps its own schedule, which can be hours away after several failed attempts. Exit `1` means a
+read (of the chain or of the database) or a write failed; nothing is half done, run it again.
 
-Within a minute the oracle's retry pass reads the event from the chain again and handles it. It
-then sends `RESOLVED: Paid branch handled on a retry` (or `... rename or delete ...`) with the same
-fields and the outcome: `done`, `already done, nothing changed`, or, for a rename or delete, `not
-applied, a later update of the same conversation was applied already`. If it fails again, the
-alert comes back with the new reason. Only a request queued to run again (by the script or the SQL
-below) gets this notice: a row so queued starts its `last_error` with `[rerun requested]` until it is
-done or runs out of retries again. A request the oracle queued itself and handled on an ordinary
-retry was never alerted, and sends none.
+The oracle's retry pass, the next time it runs once the row is due, reads the event from the chain
+again and handles it. Once the row is removed from the queue it sends `RESOLVED: Paid branch handled
+on a retry` (or `... rename or delete ...`) with the same fields and the outcome: `done`, `already
+done, nothing changed`, or, for a rename or delete, `not applied, a later update of the same
+conversation was applied already`. If it fails:
+
+- A re-run whose log is not at its index, or that fails with an error the oracle does not retry, is
+  given up at once: `CRITICAL: Paid ... dropped` with reason `not-retryable`.
+- A re-run that fails in a way the oracle retries sends `WARNING: Paid ... re-run failed once,
+  retrying` on its first failed attempt, then is retried with a growing wait, up to ten attempts
+  (about eight and a half hours in all), and ends with its `RESOLVED:` notice or a
+  `retries-exhausted` alert.
+
+Only a request queued to run again (by the script or the SQL below) gets these notices: a row so
+queued starts its `last_error` with `[rerun requested]` until it is done or given up again. A
+request the oracle queued itself and handled on an ordinary retry was never alerted, and sends
+none.
 
 ### What the code guarantees
 
@@ -951,7 +976,7 @@ retry was never alerted, and sends none.
   receipt and keeps only a log of the agent's address, of the row's event name, at the row's index.
   For a row the oracle queued itself, when no such log is at that index and the transaction has
   exactly one such log, it takes that one (a reorg moved it). A row queued to run again is never
-  taken from another log: the attempt fails and is retried.
+  taken from another log: it is given up at once, with its alert.
 - A rename or delete is applied at most once, and never over a later one: the oracle records the
   position of the newest update applied per conversation and skips one at or before it, before
   anything is uploaded and again inside the transaction lock.
@@ -960,14 +985,21 @@ retry was never alerted, and sends none.
   its own record is skipped at the same two points. Only the branch's own evidence counts: a later
   rename of the new conversation is not proof, since the agent accepts a rename as soon as the
   branch is requested. The record is in the oracle's database, so it holds across retries, re-runs
-  and restarts. Two cases it does not cover: the record's write failed after the branch was mined
+  and restarts.
+- A branch an older version submitted has no record of its own, and once its new conversation was
+  renamed, the records cannot tell it from a branch never submitted. In that case only (no record
+  of its own, and a record of the new conversation after the branch's position) the oracle and the
+  script read the agent's `ConversationBranched` events for the new conversation id from the
+  request's block to the head, `EVENT_BATCH_SIZE` blocks per query, stopping at the first. One
+  found means the branch is done: the oracle writes its own record and skips it, and the script
+  queues nothing. None found means it is not done. A read that fails is retried by the oracle, and
+  makes the script exit `1`. No other branch causes a chain read.
+- Two cases the record does not cover: the record's write failed after the branch was mined
   (Sentry, `site: metadata_order_record`; the process still holds it until it restarts), or the
   process stopped between the branch being mined and the record being written. Before re-running a
   branch after a restart, check on a block explorer that the agent has no `ConversationBranched`
   event for that new conversation id (the fourth field of the `BranchRequested` event) after the
-  request. If it has one, the branch is done: do not re-run it. On a pair that was live before
-  this version, check the same before running any branch requested before it again: such a branch
-  has no record of its own, so a later rename of its new conversation hides that it was done.
+  request. If it has one, the branch is done: do not re-run it.
 - A branch never overwrites a rename. The subgraph creates the new conversation from the first
   `ConversationBranched` for it and ignores any later one, so a branch submitted twice changes
   nothing shown. A rename applied before its branch was submitted (possible when the branch was
@@ -984,20 +1016,27 @@ event name (`BranchRequested` or `MetadataUpdateRequested`) and the block, all r
 transaction on a block explorer:
 
 ```sql
-INSERT INTO oracle_state.oracle_failed_jobs
+INSERT INTO oracle_state.oracle_failed_jobs AS j
   (chain_id, contract_address, transaction_hash, log_index, event_name, block_number,
    status, attempts, next_attempt_at, last_error)
 VALUES (<chain id>, '<agent>', '<tx hash>', <log index>, '<event name>', <block>,
         'pending', 0, now(), '[rerun requested]')
 ON CONFLICT (chain_id, contract_address, transaction_hash, log_index)
-DO UPDATE SET status = 'pending', attempts = 0, next_attempt_at = now(),
-  last_error = '[rerun requested]'
-  WHERE oracle_state.oracle_failed_jobs.status = 'exhausted';
+DO UPDATE SET status = 'pending',
+  attempts = CASE WHEN j.status = 'exhausted' THEN 0 ELSE j.attempts END,
+  next_attempt_at = CASE WHEN j.status = 'exhausted' THEN now() ELSE j.next_attempt_at END,
+  last_error = '[rerun requested]',
+  event_name = EXCLUDED.event_name,
+  block_number = EXCLUDED.block_number,
+  updated_at = now();
 ```
 
-Nothing here checks the event first. The oracle still does: a row that names no such event at that
-log index fails its retries and ends `exhausted`. Keep `last_error` as written: it marks the row as
-a re-run, which is what sends the `RESOLVED:` notice and holds the row to its exact log. The already-done checks above still apply.
+This does what the script's write does: a new row due now, an `exhausted` row back to pending with
+its attempts cleared, and a row already waiting marked and left on its schedule. Nothing here checks
+the event first. The oracle still does: a row that names no such event at that log index is given
+up at once, with its alert. Keep `last_error` as written: it marks the row as a re-run, which is
+what sends the notices above and holds the row to its exact log. The already-done checks above
+still apply.
 
 ### Manual refund
 
