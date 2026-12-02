@@ -70,6 +70,16 @@
       "address": "0x36ec08471F2b995024967204D7542713cFaf5Fa4",
       "txHash": "0x4000db81e6d2a6aad72beabc984f6cc2bfe7e53ecae612f361628cd404798292",
       "kind": "uups"
+    },
+    {
+      "address": "0x43bc6435E9EF893a6fa947e46cf7243cFaa1ed2e",
+      "txHash": "0xfbf21d088edb64906dc60a3cccb5dfd11862d26336b2a459bdcfd2e6f9772c3a",
+      "kind": "uups"
+    },
+    {
+      "address": "0xdC85acFE18B37510A27FE8c6980d9151A3B90Cc6",
+      "txHash": "0xacaad93054c58d8a02969b3c1c87eb425bda3076424322b1ee7be12108778fa8",
+      "kind": "uups"
     }
   ],
   "impls": {
@@ -1575,6 +1585,632 @@
           }
         },
         "namespaces": {
+          "erc7201:openzeppelin.storage.Ownable": [
+            {
+              "contract": "OwnableUpgradeable",
+              "label": "_owner",
+              "type": "t_address",
+              "src": "@openzeppelin/contracts-upgradeable/access/OwnableUpgradeable.sol:24",
+              "offset": 0,
+              "slot": "0"
+            }
+          ],
+          "erc7201:openzeppelin.storage.Initializable": [
+            {
+              "contract": "Initializable",
+              "label": "_initialized",
+              "type": "t_uint64",
+              "src": "@openzeppelin/contracts-upgradeable/proxy/utils/Initializable.sol:69",
+              "offset": 0,
+              "slot": "0"
+            },
+            {
+              "contract": "Initializable",
+              "label": "_initializing",
+              "type": "t_bool",
+              "src": "@openzeppelin/contracts-upgradeable/proxy/utils/Initializable.sol:73",
+              "offset": 8,
+              "slot": "0"
+            }
+          ]
+        }
+      }
+    },
+    "a6d4af5b36b63aa1b88044a878075455b9ba9dd739aaafa6c3e2098c4dedee04": {
+      "address": "0xB458CC85C81F78EC2Aedb7d85445F4ad2fAE34Ab",
+      "txHash": "0xf5178cd2513ea434f04662ff1bdc1aaec247fad96593e575605e4ccccb2d09d9",
+      "layout": {
+        "solcVersion": "0.8.24",
+        "storage": [
+          {
+            "label": "_legacyOracle",
+            "offset": 0,
+            "slot": "0",
+            "type": "t_address",
+            "contract": "EVMAIAgent",
+            "src": "contracts/EVMAIAgent.sol:41",
+            "renamedFrom": "oracle"
+          },
+          {
+            "label": "aiAgentEscrow",
+            "offset": 0,
+            "slot": "1",
+            "type": "t_contract(IEVMAIAgentEscrow)18611",
+            "contract": "EVMAIAgent",
+            "src": "contracts/EVMAIAgent.sol:43"
+          },
+          {
+            "label": "domain",
+            "offset": 0,
+            "slot": "2",
+            "type": "t_string_storage",
+            "contract": "EVMAIAgent",
+            "src": "contracts/EVMAIAgent.sol:45"
+          },
+          {
+            "label": "conversationIdCounter",
+            "offset": 0,
+            "slot": "3",
+            "type": "t_uint256",
+            "contract": "EVMAIAgent",
+            "src": "contracts/EVMAIAgent.sol:48"
+          },
+          {
+            "label": "messageIdCounter",
+            "offset": 0,
+            "slot": "4",
+            "type": "t_uint256",
+            "contract": "EVMAIAgent",
+            "src": "contracts/EVMAIAgent.sol:50"
+          },
+          {
+            "label": "jobIdCounter",
+            "offset": 0,
+            "slot": "5",
+            "type": "t_uint256",
+            "contract": "EVMAIAgent",
+            "src": "contracts/EVMAIAgent.sol:52"
+          },
+          {
+            "label": "triggerIdCounter",
+            "offset": 0,
+            "slot": "6",
+            "type": "t_uint256",
+            "contract": "EVMAIAgent",
+            "src": "contracts/EVMAIAgent.sol:57"
+          },
+          {
+            "label": "conversationToOwner",
+            "offset": 0,
+            "slot": "7",
+            "type": "t_mapping(t_uint256,t_address)",
+            "contract": "EVMAIAgent",
+            "src": "contracts/EVMAIAgent.sol:60"
+          },
+          {
+            "label": "jobToOwner",
+            "offset": 0,
+            "slot": "8",
+            "type": "t_mapping(t_uint256,t_address)",
+            "contract": "EVMAIAgent",
+            "src": "contracts/EVMAIAgent.sol:62"
+          },
+          {
+            "label": "messageToConversation",
+            "offset": 0,
+            "slot": "9",
+            "type": "t_mapping(t_uint256,t_uint256)",
+            "contract": "EVMAIAgent",
+            "src": "contracts/EVMAIAgent.sol:64"
+          },
+          {
+            "label": "triggerToJob",
+            "offset": 0,
+            "slot": "10",
+            "type": "t_mapping(t_uint256,t_uint256)",
+            "contract": "EVMAIAgent",
+            "src": "contracts/EVMAIAgent.sol:66"
+          },
+          {
+            "label": "isJobFinalized",
+            "offset": 0,
+            "slot": "11",
+            "type": "t_mapping(t_uint256,t_bool)",
+            "contract": "EVMAIAgent",
+            "src": "contracts/EVMAIAgent.sol:68"
+          },
+          {
+            "label": "isRegenerationPending",
+            "offset": 0,
+            "slot": "12",
+            "type": "t_mapping(t_uint256,t_bool)",
+            "contract": "EVMAIAgent",
+            "src": "contracts/EVMAIAgent.sol:70"
+          },
+          {
+            "label": "_regenerationLockOf",
+            "offset": 0,
+            "slot": "13",
+            "type": "t_mapping(t_uint256,t_uint256)",
+            "contract": "EVMAIAgent",
+            "src": "contracts/EVMAIAgent.sol:73"
+          },
+          {
+            "label": "requestCount",
+            "offset": 0,
+            "slot": "14",
+            "type": "t_uint256",
+            "contract": "EVMAIAgent",
+            "src": "contracts/EVMAIAgent.sol:81"
+          },
+          {
+            "label": "requestBlock",
+            "offset": 0,
+            "slot": "15",
+            "type": "t_mapping(t_uint256,t_uint256)",
+            "contract": "EVMAIAgent",
+            "src": "contracts/EVMAIAgent.sol:84"
+          },
+          {
+            "label": "oracleEncryptionKey",
+            "offset": 0,
+            "slot": "16",
+            "type": "t_bytes_storage",
+            "contract": "EVMAIAgent",
+            "src": "contracts/EVMAIAgent.sol:88"
+          },
+          {
+            "label": "oracleEncryptionKeyPublisher",
+            "offset": 0,
+            "slot": "17",
+            "type": "t_address",
+            "contract": "EVMAIAgent",
+            "src": "contracts/EVMAIAgent.sol:90"
+          },
+          {
+            "label": "__gap",
+            "offset": 0,
+            "slot": "18",
+            "type": "t_array(t_uint256)32_storage",
+            "contract": "EVMAIAgent",
+            "src": "contracts/EVMAIAgent.sol:993"
+          }
+        ],
+        "types": {
+          "t_address": {
+            "label": "address",
+            "numberOfBytes": "20"
+          },
+          "t_bool": {
+            "label": "bool",
+            "numberOfBytes": "1"
+          },
+          "t_bytes32": {
+            "label": "bytes32",
+            "numberOfBytes": "32"
+          },
+          "t_mapping(t_address,t_bool)": {
+            "label": "mapping(address => bool)",
+            "numberOfBytes": "32"
+          },
+          "t_mapping(t_bytes32,t_struct(RoleData)654_storage)": {
+            "label": "mapping(bytes32 => struct AccessControlUpgradeable.RoleData)",
+            "numberOfBytes": "32"
+          },
+          "t_struct(AccessControlStorage)664_storage": {
+            "label": "struct AccessControlUpgradeable.AccessControlStorage",
+            "members": [
+              {
+                "label": "_roles",
+                "type": "t_mapping(t_bytes32,t_struct(RoleData)654_storage)",
+                "offset": 0,
+                "slot": "0"
+              }
+            ],
+            "numberOfBytes": "32"
+          },
+          "t_struct(InitializableStorage)896_storage": {
+            "label": "struct Initializable.InitializableStorage",
+            "members": [
+              {
+                "label": "_initialized",
+                "type": "t_uint64",
+                "offset": 0,
+                "slot": "0"
+              },
+              {
+                "label": "_initializing",
+                "type": "t_bool",
+                "offset": 8,
+                "slot": "0"
+              }
+            ],
+            "numberOfBytes": "32"
+          },
+          "t_struct(Ownable2StepStorage)781_storage": {
+            "label": "struct Ownable2StepUpgradeable.Ownable2StepStorage",
+            "members": [
+              {
+                "label": "_pendingOwner",
+                "type": "t_address",
+                "offset": 0,
+                "slot": "0"
+              }
+            ],
+            "numberOfBytes": "32"
+          },
+          "t_struct(OwnableStorage)836_storage": {
+            "label": "struct OwnableUpgradeable.OwnableStorage",
+            "members": [
+              {
+                "label": "_owner",
+                "type": "t_address",
+                "offset": 0,
+                "slot": "0"
+              }
+            ],
+            "numberOfBytes": "32"
+          },
+          "t_struct(RoleData)654_storage": {
+            "label": "struct AccessControlUpgradeable.RoleData",
+            "members": [
+              {
+                "label": "hasRole",
+                "type": "t_mapping(t_address,t_bool)",
+                "offset": 0,
+                "slot": "0"
+              },
+              {
+                "label": "adminRole",
+                "type": "t_bytes32",
+                "offset": 0,
+                "slot": "1"
+              }
+            ],
+            "numberOfBytes": "64"
+          },
+          "t_uint64": {
+            "label": "uint64",
+            "numberOfBytes": "8"
+          },
+          "t_array(t_uint256)32_storage": {
+            "label": "uint256[32]",
+            "numberOfBytes": "1024"
+          },
+          "t_bytes_storage": {
+            "label": "bytes",
+            "numberOfBytes": "32"
+          },
+          "t_contract(IEVMAIAgentEscrow)18611": {
+            "label": "contract IEVMAIAgentEscrow",
+            "numberOfBytes": "20"
+          },
+          "t_mapping(t_uint256,t_address)": {
+            "label": "mapping(uint256 => address)",
+            "numberOfBytes": "32"
+          },
+          "t_mapping(t_uint256,t_bool)": {
+            "label": "mapping(uint256 => bool)",
+            "numberOfBytes": "32"
+          },
+          "t_mapping(t_uint256,t_uint256)": {
+            "label": "mapping(uint256 => uint256)",
+            "numberOfBytes": "32"
+          },
+          "t_string_storage": {
+            "label": "string",
+            "numberOfBytes": "32"
+          },
+          "t_uint256": {
+            "label": "uint256",
+            "numberOfBytes": "32"
+          }
+        },
+        "namespaces": {
+          "erc7201:openzeppelin.storage.AccessControl": [
+            {
+              "contract": "AccessControlUpgradeable",
+              "label": "_roles",
+              "type": "t_mapping(t_bytes32,t_struct(RoleData)654_storage)",
+              "src": "@openzeppelin/contracts-upgradeable/access/AccessControlUpgradeable.sol:62",
+              "offset": 0,
+              "slot": "0"
+            }
+          ],
+          "erc7201:openzeppelin.storage.Ownable2Step": [
+            {
+              "contract": "Ownable2StepUpgradeable",
+              "label": "_pendingOwner",
+              "type": "t_address",
+              "src": "@openzeppelin/contracts-upgradeable/access/Ownable2StepUpgradeable.sol:29",
+              "offset": 0,
+              "slot": "0"
+            }
+          ],
+          "erc7201:openzeppelin.storage.Ownable": [
+            {
+              "contract": "OwnableUpgradeable",
+              "label": "_owner",
+              "type": "t_address",
+              "src": "@openzeppelin/contracts-upgradeable/access/OwnableUpgradeable.sol:24",
+              "offset": 0,
+              "slot": "0"
+            }
+          ],
+          "erc7201:openzeppelin.storage.Initializable": [
+            {
+              "contract": "Initializable",
+              "label": "_initialized",
+              "type": "t_uint64",
+              "src": "@openzeppelin/contracts-upgradeable/proxy/utils/Initializable.sol:69",
+              "offset": 0,
+              "slot": "0"
+            },
+            {
+              "contract": "Initializable",
+              "label": "_initializing",
+              "type": "t_bool",
+              "src": "@openzeppelin/contracts-upgradeable/proxy/utils/Initializable.sol:73",
+              "offset": 8,
+              "slot": "0"
+            }
+          ]
+        }
+      }
+    },
+    "35782c26553b72022d0d303a83d4493886539a4108de23438a8f5e1ee42559b2": {
+      "address": "0x0ab6b2FB9Ca83A035254675d40C8097e47f31151",
+      "txHash": "0x7a9d4fb966c374ef4f2f83dfeb9bee60cb63711be00f551f06a7769a0c83d0e1",
+      "layout": {
+        "solcVersion": "0.8.24",
+        "storage": [
+          {
+            "label": "ableToken",
+            "offset": 0,
+            "slot": "0",
+            "type": "t_contract(IERC20)6454",
+            "contract": "EVMAIAgentEscrow",
+            "src": "contracts/EVMAIAgentEscrow.sol:35"
+          },
+          {
+            "label": "evmAIAgent",
+            "offset": 0,
+            "slot": "1",
+            "type": "t_contract(IEVMAIAgent)18601",
+            "contract": "EVMAIAgentEscrow",
+            "src": "contracts/EVMAIAgentEscrow.sol:37"
+          },
+          {
+            "label": "treasury",
+            "offset": 0,
+            "slot": "2",
+            "type": "t_address",
+            "contract": "EVMAIAgentEscrow",
+            "src": "contracts/EVMAIAgentEscrow.sol:40"
+          },
+          {
+            "label": "promptFee",
+            "offset": 0,
+            "slot": "3",
+            "type": "t_uint256",
+            "contract": "EVMAIAgentEscrow",
+            "src": "contracts/EVMAIAgentEscrow.sol:43"
+          },
+          {
+            "label": "cancellationFee",
+            "offset": 0,
+            "slot": "4",
+            "type": "t_uint256",
+            "contract": "EVMAIAgentEscrow",
+            "src": "contracts/EVMAIAgentEscrow.sol:45"
+          },
+          {
+            "label": "metadataUpdateFee",
+            "offset": 0,
+            "slot": "5",
+            "type": "t_uint256",
+            "contract": "EVMAIAgentEscrow",
+            "src": "contracts/EVMAIAgentEscrow.sol:47"
+          },
+          {
+            "label": "branchFee",
+            "offset": 0,
+            "slot": "6",
+            "type": "t_uint256",
+            "contract": "EVMAIAgentEscrow",
+            "src": "contracts/EVMAIAgentEscrow.sol:49"
+          },
+          {
+            "label": "spendingLimits",
+            "offset": 0,
+            "slot": "7",
+            "type": "t_mapping(t_address,t_struct(SpendingLimit)14419_storage)",
+            "contract": "EVMAIAgentEscrow",
+            "src": "contracts/EVMAIAgentEscrow.sol:59"
+          },
+          {
+            "label": "pendingEscrowCount",
+            "offset": 0,
+            "slot": "8",
+            "type": "t_mapping(t_address,t_uint256)",
+            "contract": "EVMAIAgentEscrow",
+            "src": "contracts/EVMAIAgentEscrow.sol:61"
+          },
+          {
+            "label": "escrows",
+            "offset": 0,
+            "slot": "9",
+            "type": "t_mapping(t_uint256,t_struct(Escrow)14446_storage)",
+            "contract": "EVMAIAgentEscrow",
+            "src": "contracts/EVMAIAgentEscrow.sol:79"
+          },
+          {
+            "label": "__gap",
+            "offset": 0,
+            "slot": "10",
+            "type": "t_array(t_uint256)40_storage",
+            "contract": "EVMAIAgentEscrow",
+            "src": "contracts/EVMAIAgentEscrow.sol:827"
+          }
+        ],
+        "types": {
+          "t_address": {
+            "label": "address",
+            "numberOfBytes": "20"
+          },
+          "t_bool": {
+            "label": "bool",
+            "numberOfBytes": "1"
+          },
+          "t_struct(InitializableStorage)896_storage": {
+            "label": "struct Initializable.InitializableStorage",
+            "members": [
+              {
+                "label": "_initialized",
+                "type": "t_uint64",
+                "offset": 0,
+                "slot": "0"
+              },
+              {
+                "label": "_initializing",
+                "type": "t_bool",
+                "offset": 8,
+                "slot": "0"
+              }
+            ],
+            "numberOfBytes": "32"
+          },
+          "t_struct(Ownable2StepStorage)781_storage": {
+            "label": "struct Ownable2StepUpgradeable.Ownable2StepStorage",
+            "members": [
+              {
+                "label": "_pendingOwner",
+                "type": "t_address",
+                "offset": 0,
+                "slot": "0"
+              }
+            ],
+            "numberOfBytes": "32"
+          },
+          "t_struct(OwnableStorage)836_storage": {
+            "label": "struct OwnableUpgradeable.OwnableStorage",
+            "members": [
+              {
+                "label": "_owner",
+                "type": "t_address",
+                "offset": 0,
+                "slot": "0"
+              }
+            ],
+            "numberOfBytes": "32"
+          },
+          "t_uint64": {
+            "label": "uint64",
+            "numberOfBytes": "8"
+          },
+          "t_array(t_uint256)40_storage": {
+            "label": "uint256[40]",
+            "numberOfBytes": "1280"
+          },
+          "t_contract(IERC20)6454": {
+            "label": "contract IERC20",
+            "numberOfBytes": "20"
+          },
+          "t_contract(IEVMAIAgent)18601": {
+            "label": "contract IEVMAIAgent",
+            "numberOfBytes": "20"
+          },
+          "t_enum(EscrowStatus)14435": {
+            "label": "enum EVMAIAgentEscrow.EscrowStatus",
+            "members": [
+              "PENDING",
+              "COMPLETE",
+              "REFUNDED"
+            ],
+            "numberOfBytes": "1"
+          },
+          "t_mapping(t_address,t_struct(SpendingLimit)14419_storage)": {
+            "label": "mapping(address => struct EVMAIAgentEscrow.SpendingLimit)",
+            "numberOfBytes": "32"
+          },
+          "t_mapping(t_address,t_uint256)": {
+            "label": "mapping(address => uint256)",
+            "numberOfBytes": "32"
+          },
+          "t_mapping(t_uint256,t_struct(Escrow)14446_storage)": {
+            "label": "mapping(uint256 => struct EVMAIAgentEscrow.Escrow)",
+            "numberOfBytes": "32"
+          },
+          "t_struct(Escrow)14446_storage": {
+            "label": "struct EVMAIAgentEscrow.Escrow",
+            "members": [
+              {
+                "label": "user",
+                "type": "t_address",
+                "offset": 0,
+                "slot": "0"
+              },
+              {
+                "label": "amount",
+                "type": "t_uint256",
+                "offset": 0,
+                "slot": "1"
+              },
+              {
+                "label": "createdAt",
+                "type": "t_uint256",
+                "offset": 0,
+                "slot": "2"
+              },
+              {
+                "label": "status",
+                "type": "t_enum(EscrowStatus)14435",
+                "offset": 0,
+                "slot": "3"
+              }
+            ],
+            "numberOfBytes": "128"
+          },
+          "t_struct(SpendingLimit)14419_storage": {
+            "label": "struct EVMAIAgentEscrow.SpendingLimit",
+            "members": [
+              {
+                "label": "allowance",
+                "type": "t_uint256",
+                "offset": 0,
+                "slot": "0"
+              },
+              {
+                "label": "spentAmount",
+                "type": "t_uint256",
+                "offset": 0,
+                "slot": "1"
+              },
+              {
+                "label": "expiresAt",
+                "type": "t_uint256",
+                "offset": 0,
+                "slot": "2"
+              }
+            ],
+            "numberOfBytes": "96"
+          },
+          "t_uint256": {
+            "label": "uint256",
+            "numberOfBytes": "32"
+          }
+        },
+        "namespaces": {
+          "erc7201:openzeppelin.storage.Ownable2Step": [
+            {
+              "contract": "Ownable2StepUpgradeable",
+              "label": "_pendingOwner",
+              "type": "t_address",
+              "src": "@openzeppelin/contracts-upgradeable/access/Ownable2StepUpgradeable.sol:29",
+              "offset": 0,
+              "slot": "0"
+            }
+          ],
           "erc7201:openzeppelin.storage.Ownable": [
             {
               "contract": "OwnableUpgradeable",
