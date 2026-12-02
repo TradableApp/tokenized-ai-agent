@@ -644,6 +644,52 @@ describe("oracle state store", () => {
         );
       });
 
+      // One statement, so two re-runs of one event at once cannot both read it as exhausted, or
+      // both miss it, between an insert and an update.
+      it("queues an event to run again in one statement, and says which of the three it did", async () => {
+        const { createPostgresStateStore } = loadStore();
+        const statements = [];
+        const counted = new Proxy(db, {
+          get(target, prop) {
+            const value = Reflect.get(target, prop);
+            if (typeof value !== "function") return value;
+            return (...args) => {
+              if (["insert", "update", "delete", "execute", "transaction"].includes(prop)) {
+                statements.push(prop);
+              }
+              return value.apply(target, args);
+            };
+          },
+        });
+        const store = createPostgresStateStore({
+          db: counted,
+          chainId: CHAIN_ID,
+          contractAddress: CONTRACT,
+        });
+        const event = {
+          transactionHash: TX_A,
+          logIndex: 3,
+          eventName: "BranchRequested",
+          blockNumber: 100,
+        };
+        const outcomeIn = async (step) => {
+          statements.length = 0;
+          const outcome = await step();
+          return { outcome, statements: [...statements] };
+        };
+
+        const queued = await outcomeIn(() => store.requeueForRerun(event));
+        const waiting = await outcomeIn(() => store.requeueForRerun(event));
+        const [claimed] = await store.claimDueJobs({ limit: 1, leaseMs: MINUTE });
+        await store.exhaustJob(claimed.id, { error: "gave up" });
+        const requeued = await outcomeIn(() => store.requeueForRerun(event));
+
+        expect(queued).to.deep.equal({ outcome: "queued", statements: ["insert"] });
+        expect(waiting).to.deep.equal({ outcome: "already-queued", statements: ["insert"] });
+        expect(requeued).to.deep.equal({ outcome: "requeued", statements: ["insert"] });
+        expect(await store.countFailedJobs()).to.deep.equal({ pending: 1, exhausted: 0 });
+      });
+
       it("the status list in code is the one the database enforces", () => {
         const { ORACLE_JOB_STATUSES } = require("../src/oracleState/schema");
 

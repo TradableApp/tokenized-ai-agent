@@ -335,6 +335,17 @@ describe("rerun-dropped-request script", () => {
       expect(exitCodeFor(readError)).to.equal(1);
       expect(exitCodeFor(refused)).to.equal(2);
     });
+
+    // The block is compared with the oracle's records, so it must be exact.
+    it("refuses a block number that is not a safe integer, and queues nothing", async () => {
+      for (const blockNumber of [2n ** 60n, 2 ** 53, -1, 1.5]) {
+        const error = await refusal(run(providerWith([branchLog({ blockNumber })])));
+
+        expect(error, String(blockNumber)).to.be.instanceOf(RerunRefusedError);
+        expect(error.message).to.include("block number");
+      }
+      expect(await store.countFailedJobs()).to.deep.equal({ pending: 0, exhausted: 0 });
+    });
   });
 
   describe("formatOutcome", () => {
