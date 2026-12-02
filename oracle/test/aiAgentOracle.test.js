@@ -3442,14 +3442,15 @@ describe("aiAgentOracle", function () {
       );
       provider.getBlock.resolves({ timestamp: Math.floor(Date.now() / 1000) });
       uploaded = new Map();
-      uploads = { inFlight: 0, most: 0, delays: [] };
+      // `delays` are taken in the order uploads start; `delayFor` holds one title's upload.
+      uploads = { inFlight: 0, most: 0, delays: [], delayFor: {} };
       stubs["./storage/storage"].uploadData.callsFake(async (buffer) => {
         const file = decryptSymmetrically(buffer.toString(), FAKE_SESSION_KEY);
         const cid = `fake_cid_${uploaded.size}_${file.title}_${file.isDeleted}`;
         uploaded.set(cid, file);
         uploads.inFlight += 1;
         uploads.most = Math.max(uploads.most, uploads.inFlight);
-        const delay = uploads.delays.shift() ?? 0;
+        const delay = uploads.delayFor[file.title] ?? uploads.delays.shift() ?? 0;
         try {
           if (typeof delay === "number") await new Promise((r) => setTimeout(r, delay));
           else await delay;
@@ -3489,7 +3490,8 @@ describe("aiAgentOracle", function () {
 
     it("does not hold up another conversation's update", async () => {
       const slow = deferred();
-      uploads.delays.push(slow.promise, 0);
+      // By title: the two run side by side, so which upload starts first is not fixed.
+      uploads.delayFor.Slow = slow.promise;
       contract.queryFilter.resolves([
         metadataEvent({ conversationId: 1, title: "Slow", block: 10 }),
         metadataEvent({ conversationId: 2, title: "Quick", block: 11 }),
