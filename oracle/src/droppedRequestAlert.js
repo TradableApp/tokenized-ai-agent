@@ -161,7 +161,10 @@ function digestLine({ eventName, transactionHash, logIndex, conversationId }) {
  * sends what it is told to.
  *
  * @param {{ perWindow?: number, intervalMs?: number, maxListed?: number, now: () => number }} options
- * @returns {{ admit: (request: object) => boolean, takeDigest: () => ({ title: string, message: string } | null) }}
+ * Holds at most `maxListed` requests (the ones the digest lists) and a count of the rest.
+ *
+ * @returns {{ admit: (request: object) => boolean, held: () => number,
+ *   takeDigest: () => ({ title: string, message: string } | null) }}
  */
 function createBadInputAlertBudget({
   perWindow = BAD_INPUT_ALERTS_PER_WINDOW,
@@ -171,7 +174,10 @@ function createBadInputAlertBudget({
 }) {
   let windowStart = null;
   let sent = 0;
-  let collected = [];
+  // Private to this closure, so it is appended to in place.
+  let listed = [];
+  let leftOut = 0;
+  const collectedCount = () => listed.length + leftOut;
 
   const windowOver = (at) => windowStart !== null && at - windowStart >= intervalMs;
 
@@ -181,7 +187,7 @@ function createBadInputAlertBudget({
       const at = now();
       // A window that ended with nothing collected simply ends; one with a digest due ends when
       // the digest is taken.
-      if (windowOver(at) && collected.length === 0) windowStart = null;
+      if (windowOver(at) && collectedCount() === 0) windowStart = null;
       if (windowStart === null) {
         windowStart = at;
         sent = 0;
@@ -190,17 +196,21 @@ function createBadInputAlertBudget({
         sent += 1;
         return true;
       }
-      collected = [...collected, request];
+      if (listed.length < maxListed) listed.push(request);
+      else leftOut += 1;
       return false;
+    },
+
+    /** How many requests are held for the digest. */
+    held() {
+      return listed.length;
     },
 
     /** The digest of the window just ended, once; null when none is due. */
     takeDigest() {
-      if (collected.length === 0 || !windowOver(now())) return null;
-      const listed = collected.slice(0, maxListed);
-      const leftOut = collected.length - listed.length;
+      if (collectedCount() === 0 || !windowOver(now())) return null;
       const message = [
-        `${collected.length} more paid branch, rename or delete requests were dropped in the last hour because their payload could not be read. Their fees went to the treasury, and no timeout refunds them. A re-run fails the same way: refund each one.`,
+        `${collectedCount()} more paid branch, rename or delete requests were dropped in the last hour because their payload could not be read. Their fees went to the treasury, and no timeout refunds them. A re-run fails the same way: refund each one.`,
         "",
         ...listed.map(digestLine),
         ...(leftOut > 0
@@ -211,7 +221,8 @@ function createBadInputAlertBudget({
         "",
         `Next: ${RUNBOOK_SECTION}.`,
       ].join("\n");
-      collected = [];
+      listed = [];
+      leftOut = 0;
       windowStart = null;
       sent = 0;
       return { title: "CRITICAL: Paid requests dropped (hourly digest)", message };

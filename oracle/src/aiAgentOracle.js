@@ -131,7 +131,7 @@ if (typeof senseaiPluginModule.setErrorDescriber !== "function") {
   );
 }
 senseaiPluginModule.setErrorDescriber(describeError);
-const { createFileStateStore, isLaterPosition } = require("./oracleState/store");
+const { createFileStateStore, isLaterPosition, isRerunJob } = require("./oracleState/store");
 const { createStateStore, resolveResumeCursor } = require("./oracleState/runtime");
 const { createOutageTracker } = require("./oracleState/outageTracker");
 const { createRoleGate } = require("./oracleRoleGate");
@@ -3657,10 +3657,17 @@ async function loadEventForRetry(job) {
 
   // The stored log index is the log's position in its BLOCK, so it pins the event exactly — until
   // a reorg re-includes the transaction somewhere else and every position shifts. Then the name
-  // decides, as long as it is not ambiguous.
+  // decides, as long as it is not ambiguous. Not for a re-run: the operator named that exact log
+  // (the script read it at that index), so a re-run is never taken from another log.
+  const rerun = isRerunJob(job);
   let match = candidates.find(({ log }) => log.index === job.logIndex);
-  if (!match && candidates.length === 1) {
+  if (!match && candidates.length === 1 && !rerun) {
     [match] = candidates;
+  }
+  if (!match && rerun && candidates.length > 0) {
+    throw new Error(
+      `Transaction ${job.transactionHash} has no '${job.eventName}' event at log position ${job.logIndex}, the one queued to run again; another is not taken in its place.`,
+    );
   }
   if (!match && candidates.length > 1) {
     throw new Error(
@@ -3760,12 +3767,14 @@ async function retryClaimedJob(job) {
     });
   }
 
-  sendResolvedNotice(job, event, outcome);
+  // Only a request the operator asked to run again (the rerun script, or the runbook's SQL) was
+  // ever told as dropped; an ordinary retry that worked is told nothing.
+  if (isRerunJob(job)) sendResolvedNotice(job, event, outcome);
 }
 
 /**
- * Tells the operator that a branch, rename or delete waiting in the retry queue (where the
- * rerun script puts one) was handled, and whether anything was done. Nothing for other events.
+ * Tells the operator that a branch, rename or delete queued to run again (by the rerun script,
+ * or by the runbook's SQL) was handled, and whether anything was done. Nothing for other events.
  * Never throws.
  */
 function sendResolvedNotice(job, event, outcome) {

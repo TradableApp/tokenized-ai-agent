@@ -171,9 +171,8 @@ async function rerunDroppedRequest({
   try {
     receipt = await provider.getTransactionReceipt(transactionHash);
   } catch (error) {
-    throw new RerunRefusedError(
-      `Could not read the transaction's receipt: ${describeError(error)}`,
-    );
+    // Not a refusal: the read failed, so it says nothing about the request. Exit 1, run it again.
+    throw new Error(`Could not read the transaction's receipt: ${describeError(error)}`);
   }
   if (!receipt) {
     throw new RerunRefusedError("The chain has no receipt for that transaction.");
@@ -201,7 +200,17 @@ async function rerunDroppedRequest({
   }
 
   const eventName = parsed.name;
-  const blockNumber = Number(log.blockNumber ?? receipt.blockNumber);
+  const rawBlock = log.blockNumber ?? receipt.blockNumber;
+  const blockNumber =
+    typeof rawBlock === "bigint" && rawBlock <= BigInt(Number.MAX_SAFE_INTEGER)
+      ? Number(rawBlock)
+      : rawBlock;
+  // Compared with the oracle's records, so it must be exact.
+  if (!Number.isSafeInteger(blockNumber) || blockNumber < 0) {
+    throw new RerunRefusedError(
+      "The chain's answer has no usable block number for that log; check the RPC's response.",
+    );
+  }
   const conversationId = conversationIdOf(parsed.args);
   const result = { eventName, transactionHash, logIndex, blockNumber, conversationId };
 
@@ -264,6 +273,11 @@ function formatOutcome({
   return lines.join("\n");
 }
 
+/** 2 for a refusal, 1 for anything else (a read or write that failed). */
+function exitCodeFor(error) {
+  return error instanceof RerunRefusedError ? 2 : 1;
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   // Loads ENV_FILE as the oracle does, and learns the secret parts of the configured addresses so
@@ -306,13 +320,14 @@ if (require.main === module) {
     () => process.exit(0),
     (error) => {
       console.error(describeError(error));
-      process.exit(error instanceof RerunRefusedError ? 2 : 1);
+      process.exit(exitCodeFor(error));
     },
   );
 }
 
 module.exports = {
   RerunRefusedError,
+  exitCodeFor,
   formatOutcome,
   parseArgs,
   rerunDroppedRequest,

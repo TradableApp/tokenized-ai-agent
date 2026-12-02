@@ -24,9 +24,11 @@
  *   requeueForRerun({...})               → an operator asks for an event to be run again
  *                                          (scripts/rerun-dropped-request.js): "queued" (no row:
  *                                          one is added, due now), "requeued" (an exhausted job
- *                                          is waiting again, due now, attempts and error
- *                                          cleared) or "already-queued" (a waiting job is left
- *                                          as it is)
+ *                                          is waiting again, due now, attempts cleared) or
+ *                                          "already-queued" (a waiting job is left as it is);
+ *                                          one statement on Postgres. A queued or requeued row
+ *                                          is marked (isRerunJob, its error replaced by the
+ *                                          mark) until it is done or exhausted again
  *   listExhaustedJobs()                  → the jobs given up on, for whoever follows them up
  *   countFailedJobs()                    → { pending, exhausted }
  *   lastMetadataUpdate(conversationId)   → { blockNumber, logIndex } of the newest metadata update
@@ -141,7 +143,29 @@ function errorText(error) {
   // Bounded: an RPC or storage error can carry a whole response body.
   // Described: this is kept in the database, and a provider error's message has the address
   // of the request in it.
-  return describeError(error).slice(0, 2000);
+  const text = describeError(error).slice(0, 2000);
+  // An error's own text never reads as the re-run mark below.
+  return text.startsWith(RERUN_MARK) ? `error: ${text}` : text;
+}
+
+/**
+ * The start of `last_error` on a row an operator queued to run again (requeueForRerun, or the
+ * runbook's SQL fallback). It stays through a failed attempt, before that attempt's error, and
+ * is how the oracle knows to tell the operator the request was handled. No other row starts
+ * with it: errorText never writes it. No schema change.
+ */
+const RERUN_MARK = "[rerun requested]";
+
+/** Was this claimed job queued by an operator to run again? */
+function isRerunJob(job) {
+  return typeof job?.lastError === "string" && job.lastError.startsWith(RERUN_MARK);
+}
+
+/** The error text a failed attempt leaves, keeping the re-run mark of a row that had it. */
+function failedAttemptText(previous, error) {
+  const text = errorText(error);
+  if (!isRerunJob({ lastError: previous })) return text;
+  return text === null ? RERUN_MARK : `${RERUN_MARK} ${text}`;
 }
 
 function byChainOrder(a, b) {
@@ -271,7 +295,8 @@ function createPostgresStateStore({ db, chainId, contractAddress, now = () => ne
         .set({
           attempts: sql`${jobs.attempts} + 1`,
           nextAttemptAt: new Date(at.getTime() + delayMs),
-          lastError: errorText(error),
+          // In the statement, so the mark read is the row's own.
+          lastError: sql`case when left(${jobs.lastError}, ${RERUN_MARK.length}) = ${RERUN_MARK} then ${failedAttemptText(RERUN_MARK, error)} else ${errorText(error)} end`,
           updatedAt: at,
         })
         .where(and(theseJobs, eq(jobs.id, id), eq(jobs.status, "pending")));
@@ -292,7 +317,10 @@ function createPostgresStateStore({ db, chainId, contractAddress, now = () => ne
     async requeueForRerun(job) {
       const j = normalizeJob({ ...job, delayMs: 0 });
       const at = now();
-      const inserted = await db
+      // One statement: a new row is added, a row given up on is put back, and a row still
+      // waiting keeps its schedule (the update's condition is false, so no row comes back).
+      // xmax is 0 on a row this statement inserted and not on one it updated.
+      const rows = await db
         .insert(jobs)
         .values({
           chainId: chain,
@@ -302,37 +330,26 @@ function createPostgresStateStore({ db, chainId, contractAddress, now = () => ne
           eventName: j.eventName,
           blockNumber: j.blockNumber,
           nextAttemptAt: at,
+          lastError: RERUN_MARK,
           createdAt: at,
           updatedAt: at,
         })
-        .onConflictDoNothing({
+        .onConflictDoUpdate({
           target: [jobs.chainId, jobs.contractAddress, jobs.transactionHash, jobs.logIndex],
+          set: {
+            status: "pending",
+            attempts: 0,
+            nextAttemptAt: at,
+            lastError: RERUN_MARK,
+            eventName: j.eventName,
+            blockNumber: j.blockNumber,
+            updatedAt: at,
+          },
+          setWhere: eq(jobs.status, "exhausted"),
         })
-        .returning({ id: jobs.id });
-      if (inserted.length > 0) return "queued";
-
-      // The row exists. Only a job given up on goes back; one still waiting keeps its schedule.
-      const requeued = await db
-        .update(jobs)
-        .set({
-          status: "pending",
-          attempts: 0,
-          nextAttemptAt: at,
-          lastError: null,
-          eventName: j.eventName,
-          blockNumber: j.blockNumber,
-          updatedAt: at,
-        })
-        .where(
-          and(
-            theseJobs,
-            eq(jobs.transactionHash, j.transactionHash),
-            eq(jobs.logIndex, j.logIndex),
-            eq(jobs.status, "exhausted"),
-          ),
-        )
-        .returning({ id: jobs.id });
-      return requeued.length > 0 ? "requeued" : "already-queued";
+        .returning({ inserted: sql`(xmax = 0)` });
+      if (rows.length === 0) return "already-queued";
+      return rows[0].inserted === true ? "queued" : "requeued";
     },
 
     async listExhaustedJobs() {
@@ -554,7 +571,7 @@ function createFileStateStore({ statePath, jobsPath, metadataPath, now = () => n
         updateJob(id, (job) => {
           job.attempts += 1;
           job.nextAttemptAt = now().getTime() + delayMs;
-          job.lastError = errorText(error);
+          job.lastError = failedAttemptText(job.lastError, error);
         }),
       );
     },
@@ -587,7 +604,7 @@ function createFileStateStore({ statePath, jobsPath, metadataPath, now = () => n
             status: "pending",
             attempts: 0,
             nextAttemptAt: at,
-            lastError: null,
+            lastError: RERUN_MARK,
           });
           await writeJobs(list);
           return "queued";
@@ -598,7 +615,7 @@ function createFileStateStore({ statePath, jobsPath, metadataPath, now = () => n
           status: "pending",
           attempts: 0,
           nextAttemptAt: at,
-          lastError: null,
+          lastError: RERUN_MARK,
           eventName: j.eventName,
           blockNumber: j.blockNumber,
         });
@@ -643,4 +660,10 @@ function createFileStateStore({ statePath, jobsPath, metadataPath, now = () => n
   };
 }
 
-module.exports = { createFileStateStore, createPostgresStateStore, isLaterPosition };
+module.exports = {
+  RERUN_MARK,
+  createFileStateStore,
+  createPostgresStateStore,
+  isLaterPosition,
+  isRerunJob,
+};
