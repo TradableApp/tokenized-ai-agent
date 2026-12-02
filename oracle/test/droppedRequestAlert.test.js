@@ -220,6 +220,24 @@ describe("the agent's events, as this build's ABI has them", () => {
   });
 });
 
+describe("a branch the oracle cannot tell was submitted", () => {
+  it("says why, and how to check by hand and run it again", () => {
+    const alert = droppedRequestAlert({
+      eventName: "BranchRequested",
+      transactionHash: TX,
+      logIndex: 2,
+      conversationId: "5",
+      reason: "branch-unclear",
+    });
+
+    expect(alert.title).to.match(/^CRITICAL: /);
+    expect(alert.message).to.include("Reason: branch-unclear");
+    expect(alert.message).to.include("ConversationBranched");
+    expect(alert.message).to.include("too many");
+    expect(alert.message).to.include("--branch-not-submitted");
+  });
+});
+
 describe("rerunFailingNotice", () => {
   // A request run again that fails is retried with a growing wait. The operator hears of the
   // first failure at once, not only when the retries run out.

@@ -370,6 +370,60 @@ function behavesLikeAStateStore(setup) {
       expect(again.lastError).to.equal(RERUN_MARK);
     });
 
+    // The operator asserts a branch was never submitted when the range is too long for the
+    // oracle to check: the row carries that, and keeps it through a failed attempt.
+    it("carries the operator's word that a branch was not submitted", async () => {
+      const { isBranchAsserted, isRerunJob, isUnattemptedRerun } = loadStore();
+      await ctx.store.requeueForRerun(rerun({ branchNotSubmitted: true }));
+      const [claimed] = await ctx.store.claimDueJobs({ limit: 10, leaseMs: MINUTE });
+      expect(isRerunJob(claimed)).to.equal(true);
+      expect(isBranchAsserted(claimed)).to.equal(true);
+      expect(isUnattemptedRerun(claimed)).to.equal(true);
+
+      await ctx.store.rescheduleJob(claimed.id, { delayMs: 0, error: "503" });
+
+      const [again] = await ctx.store.claimDueJobs({ limit: 10, leaseMs: MINUTE });
+      expect(isBranchAsserted(again)).to.equal(true);
+      expect(isUnattemptedRerun(again)).to.equal(false);
+      expect(again.lastError).to.include("503");
+    });
+
+    it("does not carry that word on an ordinary re-run, or on any other event", async () => {
+      const { isBranchAsserted } = loadStore();
+      await ctx.store.requeueForRerun(rerun());
+      const [claimed] = await ctx.store.claimDueJobs({ limit: 10, leaseMs: MINUTE });
+      expect(isBranchAsserted(claimed)).to.equal(false);
+
+      const error = await ctx.store
+        .requeueForRerun(
+          rerun({
+            transactionHash: TX_B,
+            eventName: "MetadataUpdateRequested",
+            branchNotSubmitted: true,
+          }),
+        )
+        .then(
+          () => null,
+          (e) => e,
+        );
+      expect(error).to.be.instanceOf(TypeError);
+    });
+
+    // The notice is decided by the row as it is removed, so a mark made while a retry of the
+    // row is under way still counts.
+    it("gives back the error text of the row it removes, and null when none is removed", async () => {
+      const { isRerunJob } = loadStore();
+      await ctx.store.enqueueFailedJob(rerun({ delayMs: 0 }));
+      const [claimed] = await ctx.store.claimDueJobs({ limit: 10, leaseMs: MINUTE });
+      expect(isRerunJob(claimed)).to.equal(false);
+      await ctx.store.requeueForRerun(rerun());
+
+      const removed = await ctx.store.completeJob(claimed.id);
+
+      expect(isRerunJob({ lastError: removed })).to.equal(true);
+      expect(await ctx.store.completeJob(claimed.id)).to.equal(null);
+    });
+
     it("drops the mark when a re-run is exhausted", async () => {
       const { isRerunJob } = loadStore();
       await ctx.store.requeueForRerun(rerun());

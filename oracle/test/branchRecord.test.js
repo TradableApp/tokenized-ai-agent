@@ -1,6 +1,8 @@
 const { expect } = require("chai");
 
 const {
+  BranchLookupTooLongError,
+  MAX_BRANCH_LOOKUP_CALLS,
   anyLogInRange,
   branchNeedsChainCheck,
   branchRecordKey,
@@ -160,6 +162,7 @@ describe("branchRecord", () => {
         fromBlock: 10,
         toBlock: 30,
         batchSize: 5,
+        sleep: async () => {},
         readLogs: async (from, to) => {
           ranges.push([from, to]);
           return from === 20 ? [{}] : [];
@@ -180,6 +183,7 @@ describe("branchRecord", () => {
         fromBlock: 10,
         toBlock: 12,
         batchSize: 5,
+        sleep: async () => {},
         readLogs: async (from, to) => {
           ranges.push([from, to]);
           return [];
@@ -195,6 +199,7 @@ describe("branchRecord", () => {
         fromBlock: 1,
         toBlock: 1,
         batchSize: 5,
+        sleep: async () => {},
         readLogs: async () => undefined,
       }).then(
         () => null,
@@ -202,6 +207,161 @@ describe("branchRecord", () => {
       );
 
       expect(error).to.be.instanceOf(Error);
+    });
+  });
+
+  // The lookup is bounded: a range that needs more queries than the cap is not read at all, and
+  // the caller cannot tell (BranchLookupTooLongError). Never done, never not done.
+  describe("the bound on a lookup", () => {
+    const noSleep = async () => {};
+
+    it("reads nothing and cannot tell when the range needs more queries than the cap", async () => {
+      let reads = 0;
+      const error = await anyLogInRange({
+        fromBlock: 0,
+        toBlock: 10 * (MAX_BRANCH_LOOKUP_CALLS + 1) - 1,
+        batchSize: 10,
+        sleep: noSleep,
+        readLogs: async () => {
+          reads += 1;
+          return [];
+        },
+      }).then(
+        () => null,
+        (e) => e,
+      );
+
+      expect(error).to.be.instanceOf(BranchLookupTooLongError);
+      expect(reads).to.equal(0);
+    });
+
+    it("reads a range of exactly the cap", async () => {
+      let reads = 0;
+      const found = await anyLogInRange({
+        fromBlock: 0,
+        toBlock: 10 * MAX_BRANCH_LOOKUP_CALLS - 1,
+        batchSize: 10,
+        sleep: noSleep,
+        readLogs: async () => {
+          reads += 1;
+          return [];
+        },
+      });
+
+      expect(found).to.equal(false);
+      expect(reads).to.equal(MAX_BRANCH_LOOKUP_CALLS);
+    });
+
+    it("keeps the cap small enough to finish well under a minute", () => {
+      expect(MAX_BRANCH_LOOKUP_CALLS).to.be.at.least(1);
+      expect(MAX_BRANCH_LOOKUP_CALLS).to.be.at.most(200);
+    });
+
+    it("fails, never answers not found, when the head is below the request's block", async () => {
+      const error = await anyLogInRange({
+        fromBlock: 100,
+        toBlock: 99,
+        batchSize: 10,
+        sleep: noSleep,
+        readLogs: async () => [],
+      }).then(
+        () => null,
+        (e) => e,
+      );
+
+      expect(error).to.be.instanceOf(Error);
+      expect(error).to.not.be.instanceOf(BranchLookupTooLongError);
+    });
+
+    it("waits between queries", async () => {
+      const waits = [];
+      await anyLogInRange({
+        fromBlock: 0,
+        toBlock: 29,
+        batchSize: 10,
+        sleep: async (ms) => waits.push(ms),
+        readLogs: async () => [],
+      });
+
+      expect(waits).to.have.lengthOf(2);
+      for (const ms of waits) expect(ms).to.be.above(0);
+    });
+
+    it("reads a chunk that failed again, not the whole range", async () => {
+      const ranges = [];
+      let failures = 2;
+      const found = await anyLogInRange({
+        fromBlock: 0,
+        toBlock: 29,
+        batchSize: 10,
+        sleep: noSleep,
+        readLogs: async (from, to) => {
+          ranges.push([from, to]);
+          if (from === 10 && failures > 0) {
+            failures -= 1;
+            throw new Error("429 Too Many Requests");
+          }
+          return [];
+        },
+      });
+
+      expect(found).to.equal(false);
+      expect(ranges).to.deep.equal([
+        [0, 9],
+        [10, 19],
+        [10, 19],
+        [10, 19],
+        [20, 29],
+      ]);
+    });
+
+    it("fails once its retries are spent", async () => {
+      let reads = 0;
+      const error = await anyLogInRange({
+        fromBlock: 0,
+        toBlock: 9,
+        batchSize: 10,
+        sleep: noSleep,
+        readLogs: async () => {
+          reads += 1;
+          throw new Error("429 Too Many Requests");
+        },
+      }).then(
+        () => null,
+        (e) => e,
+      );
+
+      expect(error?.message).to.include("429");
+      expect(reads).to.be.above(1);
+      expect(reads).to.be.at.most(10);
+    });
+  });
+
+  describe("a re-run always asks the chain", () => {
+    it("asks for a branch with no record at all when told to always ask", async () => {
+      const standing = await branchStanding({
+        readRecord: async () => null,
+        newConversationId: "13",
+        position: at(10, 3),
+        findBranchOnChain: async () => true,
+        askChainAlways: true,
+      });
+
+      expect(standing).to.deep.equal({ done: true, fromChain: true });
+    });
+
+    it("still takes the records first", async () => {
+      const standing = await branchStanding({
+        readRecord: async (key) => (key === branchRecordKey("13") ? at(10, 3) : null),
+        newConversationId: "13",
+        position: at(10, 3),
+        findBranchOnChain: async () => {
+          throw new Error("the chain was asked");
+        },
+        askChainAlways: true,
+      });
+
+      expect(standing).to.deep.equal({ done: true, fromChain: false });
     });
   });
 

@@ -69,6 +69,7 @@ describe("rerun-dropped-request script", () => {
       agentAddress: AGENT,
       agentInterface,
       store,
+      sleep: async () => {},
       ...overrides,
     });
 
@@ -87,8 +88,15 @@ describe("rerun-dropped-request script", () => {
         transactionHash: TX,
         logIndex: 2,
         dryRun: false,
+        branchNotSubmitted: false,
       });
       expect(parseArgs(["--tx", TX, "--log", "0", "--dry-run"]).dryRun).to.equal(true);
+    });
+
+    it("takes the operator's word that a branch was not submitted, as one flag", () => {
+      expect(
+        parseArgs(["--tx", TX, "--log", "2", "--branch-not-submitted"]).branchNotSubmitted,
+      ).to.equal(true);
     });
 
     it("refuses a malformed hash or log index, or anything else on the line", () => {
@@ -295,16 +303,113 @@ describe("rerun-dropped-request script", () => {
       });
     });
 
-    it("does not ask the chain for a branch with no record at all", async () => {
+    // A branch mined whose record was never written looks, to the records, like one never
+    // submitted. So every branch the records do not show done is looked up on the chain.
+    it("asks the chain for a branch with no record at all, and queues nothing when its event is there", async () => {
+      const asked = [];
+      const provider = providerWith([branchLog()], {
+        getLogs: async (filter) => {
+          asked.push(filter);
+          return [{}];
+        },
+      });
+
+      const result = await run(provider);
+
+      expect(result.outcome).to.equal("already-done");
+      expect(asked).to.have.lengthOf(1);
+      expect(await store.countFailedJobs()).to.deep.equal({ pending: 0, exhausted: 0 });
+    });
+
+    it("does not ask the chain for a branch its own record shows done", async () => {
+      const { branchRecordKey } = require("../src/oracleState/branchRecord");
+      await store.recordMetadataUpdate({
+        conversationId: branchRecordKey("13"),
+        blockNumber: 500,
+        logIndex: 2,
+      });
       const provider = providerWith([branchLog()], {
         getLogs: async () => {
           throw new Error("the chain was asked");
         },
       });
 
-      const result = await run(provider);
+      expect((await run(provider)).outcome).to.equal("already-done");
+    });
 
-      expect(result.outcome).to.equal("queued");
+    it("fails as a read when the node's head is below the request's block", async () => {
+      const provider = { ...providerWith([branchLog()]), getBlockNumber: async () => 499 };
+
+      const error = await refusal(run(provider));
+
+      expect(exitCodeFor(error)).to.equal(1);
+      expect(await store.countFailedJobs()).to.deep.equal({ pending: 0, exhausted: 0 });
+    });
+
+    // Too many blocks since the request to look up: the script cannot tell, and says so. The
+    // operator checks by hand, and asserts the answer with one flag.
+    describe("a branch whose range is too long to check", () => {
+      const tooLong = { batchSize: 1 };
+
+      it("is refused, with what to check by hand, and nothing is read or queued", async () => {
+        let reads = 0;
+        const provider = providerWith([branchLog()], {
+          getLogs: async () => {
+            reads += 1;
+            return [];
+          },
+        });
+
+        const error = await refusal(run(provider, tooLong));
+
+        expect(error).to.be.instanceOf(RerunRefusedError);
+        expect(error.message).to.include("ConversationBranched");
+        expect(error.message).to.include("--branch-not-submitted");
+        expect(reads).to.equal(0);
+        expect(await store.countFailedJobs()).to.deep.equal({ pending: 0, exhausted: 0 });
+      });
+
+      it("is queued with the operator's word when the flag is given", async () => {
+        const { isBranchAsserted } = require("../src/oracleState/store");
+
+        const result = await run(providerWith([branchLog()]), {
+          ...tooLong,
+          branchNotSubmitted: true,
+        });
+
+        expect(result.outcome).to.equal("queued");
+        const [claimed] = await store.claimDueJobs({ limit: 1, leaseMs: 1000 });
+        expect(isBranchAsserted(claimed)).to.equal(true);
+      });
+    });
+
+    describe("the flag where the code can check for itself", () => {
+      it("is refused for a branch the chain can be asked about", async () => {
+        const error = await refusal(run(providerWith([branchLog()]), { branchNotSubmitted: true }));
+
+        expect(error).to.be.instanceOf(RerunRefusedError);
+        expect(error.message).to.include("--branch-not-submitted");
+        expect(await store.countFailedJobs()).to.deep.equal({ pending: 0, exhausted: 0 });
+      });
+
+      it("is refused for a rename or delete", async () => {
+        const error = await refusal(
+          run(providerWith([metadataLog()]), { batchSize: 1, branchNotSubmitted: true }),
+        );
+
+        expect(error).to.be.instanceOf(RerunRefusedError);
+      });
+
+      it("is refused for a branch the records show done", async () => {
+        await store.recordMetadataUpdate({ conversationId: "13", blockNumber: 500, logIndex: 2 });
+
+        const error = await refusal(
+          run(providerWith([branchLog()]), { batchSize: 1, branchNotSubmitted: true }),
+        );
+
+        expect(error).to.be.instanceOf(RerunRefusedError);
+        expect(await store.countFailedJobs()).to.deep.equal({ pending: 0, exhausted: 0 });
+      });
     });
 
     it("queues nothing for a rename or delete already applied", async () => {
@@ -475,6 +580,7 @@ describe("rerun-dropped-request script", () => {
       ...CERTS,
     };
     const ENV = {
+      ENV_FILE: "/oracle/.env.oracle.base-testnet",
       NETWORK_NAME: "baseSepolia",
       BASE_SEPOLIA_TESTNET_RPC: " https://rpc.example/v2/SECRETKEY ",
       AI_AGENT_CONTRACT_ADDRESS: AGENT,
@@ -502,6 +608,8 @@ describe("rerun-dropped-request script", () => {
         },
         loadContractArtifact,
         networkTimeoutMs: 50,
+        isReadableFile: (file) => file === ENV.ENV_FILE,
+        sleep: async () => {},
       };
       const runMain = (env = ENV, argv = ARGV) =>
         main({
@@ -533,6 +641,7 @@ describe("rerun-dropped-request script", () => {
     it("uses POSTGRES_URL as given, trimmed, when no agent database is named", async () => {
       const { calls, runMain } = harness();
       const env = {
+        ENV_FILE: ENV.ENV_FILE,
         NETWORK_NAME: "baseSepolia",
         BASE_SEPOLIA_TESTNET_RPC: "https://rpc.example/v2/SECRETKEY",
         AI_AGENT_CONTRACT_ADDRESS: AGENT,
@@ -576,6 +685,52 @@ describe("rerun-dropped-request script", () => {
       } finally {
         await close();
       }
+    });
+
+    // Without ENV_FILE the oracle's own loader fills the settings from a default file in the
+    // repository, which may name another network or database than the oracle's.
+    it("refuses to run without an ENV_FILE it can read", async () => {
+      const { ENV_FILE, ...withoutFile } = ENV;
+      for (const env of [withoutFile, { ...ENV, ENV_FILE: "/nowhere/.env.oracle.x" }]) {
+        const { calls, printed, runMain } = harness();
+
+        expect(await runMain(env)).to.equal(2);
+        expect(calls.createProvider).to.deep.equal([]);
+        expect(printed.err.join("\n")).to.include("ENV_FILE");
+      }
+    });
+
+    it("says which network, chain, agent and database it acts on, and no address of a service", async () => {
+      const { printed, runMain } = harness();
+
+      expect(await runMain()).to.equal(0);
+
+      const text = printed.out.join("\n");
+      expect(text).to.include("baseSepolia");
+      expect(text).to.include("84532");
+      expect(text).to.include(AGENT);
+      expect(text).to.include("oracle_agent");
+      for (const secret of ["10.1.2.3", "SECRETPASS", "SECRETKEY", "postgresql://", "oracle@"]) {
+        expect(text, secret).to.not.include(secret);
+      }
+    });
+
+    it("names the database of POSTGRES_URL, never the URL", async () => {
+      const { printed, runMain } = harness();
+      const env = {
+        ENV_FILE: ENV.ENV_FILE,
+        NETWORK_NAME: "baseSepolia",
+        BASE_SEPOLIA_TESTNET_RPC: "https://rpc.example/v2/SECRETKEY",
+        AI_AGENT_CONTRACT_ADDRESS: AGENT,
+        POSTGRES_URL: "postgresql://oracle:SECRETPASS@10.1.2.3:5432/oracle_agent",
+      };
+
+      expect(await runMain(env)).to.equal(0);
+
+      const text = printed.out.join("\n");
+      expect(text).to.include("oracle_agent");
+      expect(text).to.not.include("SECRETPASS");
+      expect(text).to.not.include("10.1.2.3");
     });
 
     it("writes nothing and exits 0 on a dry run", async () => {
