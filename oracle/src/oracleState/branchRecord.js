@@ -23,7 +23,13 @@
  * conversation's record on. Only in that case (no own record, and a later record of the new
  * conversation) is the chain asked: the agent's ConversationBranched event for the new
  * conversation, from the request's block on (`branchStanding`). Its new conversation id is
- * indexed and belongs to this one request, so any such event is this branch's.
+ * indexed and belongs to this one request, so any such event is this branch's. A re-run asks the
+ * chain whatever the records say (`askChainAlways`): a branch mined whose record was never
+ * written looks, to the records, like one never submitted.
+ *
+ * The lookup is bounded (`anyLogInRange`): a range that needs more than MAX_BRANCH_LOOKUP_CALLS
+ * queries is not read at all, and the answer is BranchLookupTooLongError, "cannot tell". That is
+ * never taken as done and never as not done.
  *
  * The oracle (aiAgentOracle.js) and the rerun script use the same rules from here, for a branch
  * and for a rename or delete (`metadataStanding`).
@@ -73,39 +79,114 @@ function branchNeedsChainCheck({ own, plain, position }) {
 }
 
 /**
- * Is this branch done? The records first; the chain only in the case they cannot settle, and only
- * when `findBranchOnChain` is given. Read errors are let through.
+ * Is this branch done? The records first; the chain only in the case they cannot settle (or,
+ * with `askChainAlways`, whenever they do not show it done), and only when `findBranchOnChain`
+ * is given. Read errors, and BranchLookupTooLongError, are let through.
  *
  * @param {{ readRecord: (key: string) => Promise<object|null>, newConversationId: string,
  *   position: { blockNumber: number, logIndex: number },
- *   findBranchOnChain?: (fromBlock: number) => Promise<boolean> }} options
+ *   findBranchOnChain?: (fromBlock: number) => Promise<boolean>, askChainAlways?: boolean }} options
  * @returns {Promise<{ done: boolean, fromChain: boolean }>}
  */
-async function branchStanding({ readRecord, newConversationId, position, findBranchOnChain }) {
+async function branchStanding({
+  readRecord,
+  newConversationId,
+  position,
+  findBranchOnChain,
+  askChainAlways = false,
+}) {
   const key = String(newConversationId);
   const [own, plain] = await Promise.all([readRecord(branchRecordKey(key)), readRecord(key)]);
   const records = { own, plain, position };
   if (isBranchRecorded(records)) return { done: true, fromChain: false };
-  if (!findBranchOnChain || !branchNeedsChainCheck(records)) {
+  if (!findBranchOnChain || !(askChainAlways || branchNeedsChainCheck(records))) {
     return { done: false, fromChain: false };
   }
   const found = (await findBranchOnChain(position.blockNumber)) === true;
   return { done: found, fromChain: found };
 }
 
+// The most log queries one lookup makes. With the pause below and a node that answers in a few
+// hundred milliseconds, 120 queries take about half a minute, and the retry waits at most 15 s
+// more, so a lookup ends well within a minute and holds a work slot no longer. At the oracle's
+// default EVENT_BATCH_SIZE (2000) that is 240,000 blocks; at 10 blocks per query, 1,200.
+const MAX_BRANCH_LOOKUP_CALLS = 120;
+// The pause between two queries of one lookup, so a lookup does not take the RPC's whole rate.
+const BRANCH_LOOKUP_GAP_MS = 100;
+// How many times one lookup reads a failed query again, waiting 1 s, then 2, 4 and 8 s. Spent,
+// the lookup fails as a read.
+const BRANCH_LOOKUP_RETRIES = 4;
+const BRANCH_LOOKUP_RETRY_BASE_MS = 1000;
+
+/** The range is too long to look up within MAX_BRANCH_LOOKUP_CALLS queries: cannot tell. */
+class BranchLookupTooLongError extends Error {
+  constructor(calls) {
+    super(
+      `Looking for the branch's ConversationBranched event would take ${calls} log queries, more than the ${MAX_BRANCH_LOOKUP_CALLS} one lookup may make, so whether it was submitted cannot be told automatically.`,
+    );
+    this.name = "BranchLookupTooLongError";
+  }
+}
+
+function defaultSleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 /**
  * Whether any log is in the block range, read `batchSize` blocks at a time (a provider caps the
- * range of one log query). Stops at the first log found.
+ * range of one log query), with a pause between queries. Stops at the first log found.
+ *
+ * Throws BranchLookupTooLongError, reading nothing, when the range needs more than `maxCalls`
+ * queries. A range that ends before it starts (a head below the request's block) and an answer
+ * that is not a list are failed reads, never "not found". A failed query is read again, the same
+ * range, up to `retries` times for the whole lookup; then the last error is thrown.
  *
  * @param {{ fromBlock: number, toBlock: number, batchSize: number,
- *   readLogs: (fromBlock: number, toBlock: number) => Promise<unknown[]> }} options
+ *   readLogs: (fromBlock: number, toBlock: number) => Promise<unknown[]>,
+ *   maxCalls?: number, sleep?: (ms: number) => Promise<void> }} options
  */
-async function anyLogInRange({ fromBlock, toBlock, batchSize, readLogs }) {
-  for (let from = fromBlock; from <= toBlock; from += batchSize) {
+async function anyLogInRange({
+  fromBlock,
+  toBlock,
+  batchSize,
+  readLogs,
+  maxCalls = MAX_BRANCH_LOOKUP_CALLS,
+  sleep = defaultSleep,
+}) {
+  for (const [name, value] of [
+    ["fromBlock", fromBlock],
+    ["toBlock", toBlock],
+    ["batchSize", batchSize],
+  ]) {
+    if (!Number.isSafeInteger(value) || value < 0) {
+      throw new TypeError(`A log lookup needs a whole ${name}.`);
+    }
+  }
+  if (batchSize < 1) throw new TypeError("A log lookup needs a batch size of at least 1.");
+  if (toBlock < fromBlock) {
+    throw new Error("The node's head is below the block the lookup starts from.");
+  }
+  const calls = Math.ceil((toBlock - fromBlock + 1) / batchSize);
+  if (calls > maxCalls) throw new BranchLookupTooLongError(calls);
+
+  let retriesLeft = BRANCH_LOOKUP_RETRIES;
+  let first = true;
+  for (let from = fromBlock; from <= toBlock;) {
+    if (!first) await sleep(BRANCH_LOOKUP_GAP_MS);
+    first = false;
     const to = Math.min(from + batchSize - 1, toBlock);
-    const logs = await readLogs(from, to);
-    if (!Array.isArray(logs)) throw new TypeError("A log query gave back no list of logs.");
+    let logs;
+    try {
+      logs = await readLogs(from, to);
+      if (!Array.isArray(logs)) throw new TypeError("A log query gave back no list of logs.");
+    } catch (error) {
+      if (retriesLeft === 0) throw error;
+      await sleep(BRANCH_LOOKUP_RETRY_BASE_MS * 2 ** (BRANCH_LOOKUP_RETRIES - retriesLeft));
+      retriesLeft -= 1;
+      continue;
+    }
     if (logs.length > 0) return true;
+    from += batchSize;
   }
   return false;
 }
@@ -123,6 +204,8 @@ function metadataStanding(applied, position) {
 }
 
 module.exports = {
+  BranchLookupTooLongError,
+  MAX_BRANCH_LOOKUP_CALLS,
   anyLogInRange,
   branchNeedsChainCheck,
   branchRecordKey,

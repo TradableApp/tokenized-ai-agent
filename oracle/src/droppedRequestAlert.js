@@ -40,6 +40,8 @@ const DROP_REASONS = Object.freeze({
     "it failed on every retry. Find the cause in the oracle's log, then run it again or refund it.",
   undecodable:
     "its log could not be decoded with the ABI in this build. Deploy a build whose ABI matches the agent, then run it again, or refund it.",
+  "branch-unclear":
+    "the oracle cannot tell whether this branch was already submitted (a record of its new conversation, or a re-run, makes it unclear), and the blocks since its request are too many to check automatically. It was neither submitted nor skipped. Look on a block explorer for the agent's ConversationBranched event whose new conversation id is the fourth field of this BranchRequested event. If it is there, the branch is done. If not, run the script with --branch-not-submitted.",
 });
 
 /**

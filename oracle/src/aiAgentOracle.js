@@ -99,6 +99,7 @@ const {
 } = require("./droppedRequestAlert");
 const { createAlertThrottle, monotonicNow } = require("./alertThrottle");
 const {
+  BranchLookupTooLongError,
   anyLogInRange,
   branchRecordKey,
   branchStanding,
@@ -142,6 +143,7 @@ if (typeof senseaiPluginModule.setErrorDescriber !== "function") {
 senseaiPluginModule.setErrorDescriber(describeError);
 const {
   createFileStateStore,
+  isBranchAsserted,
   isLaterPosition,
   isRerunJob,
   isUnattemptedRerun,
@@ -542,6 +544,8 @@ function initForTest(testComponents) {
   deploymentChainId = testComponents.chainId;
   if (testComponents.monotonicNow) buildAlertThrottles(testComponents.monotonicNow);
   catchUpSleep = testComponents.catchUpSleep ?? sleepMs;
+  lookupSleep = testComponents.lookupSleep ?? sleepMs;
+  metadataInProcessLimit = testComponents.metadataInProcessLimit ?? METADATA_IN_PROCESS_LIMIT;
   if (testComponents.stateStore) {
     stateStore = testComponents.stateStore;
     lastProcessedBlockInMemory = null;
@@ -3042,7 +3046,12 @@ async function handleBranch(
     // or anything uploaded, and again inside the transaction lock.
     const branchKey = newConversationId.toString();
     const position = chainPositionOf(event);
-    const alreadyApplied = await isAppliedBranch(branchKey, position);
+    // A re-run asks the chain whatever the records say, except a row with the operator's word
+    // that the branch was never submitted (loadEventForRetry sets both).
+    const alreadyApplied = await isAppliedBranch(branchKey, position, {
+      askChain: event.branchNotSubmitted !== true,
+      askChainAlways: event.rerun === true,
+    });
     if (alreadyApplied) return alreadyApplied;
 
     const sessionKey = await getSessionKey(
@@ -3149,8 +3158,20 @@ async function handleBranch(
 
 // The newest metadata update this process has applied for each conversation (on-chain id →
 // position). The state store is the record that survives a restart; this covers a record that
-// could not be written after its transaction landed.
+// could not be written after its transaction landed. It keeps the newest
+// METADATA_IN_PROCESS_LIMIT entries, the oldest written going first, so it cannot grow for the
+// life of the process (each branch adds two keys: its own record's and its new conversation's).
+const METADATA_IN_PROCESS_LIMIT = 10000;
+let metadataInProcessLimit = METADATA_IN_PROCESS_LIMIT;
 const metadataAppliedInProcess = new Map();
+
+function rememberAppliedInProcess(conversationKey, position) {
+  metadataAppliedInProcess.delete(conversationKey);
+  metadataAppliedInProcess.set(conversationKey, position);
+  while (metadataAppliedInProcess.size > metadataInProcessLimit) {
+    metadataAppliedInProcess.delete(metadataAppliedInProcess.keys().next().value);
+  }
+}
 
 /**
  * Where a request event sits on the chain: its block, then its log index in that block. The order
@@ -3219,10 +3240,18 @@ async function isSupersededMetadataUpdate(conversationKey, position) {
  * before the branch was submitted (the agent accepts one as soon as the branch is requested) or
  * a branch an older version submitted whose conversation was renamed since. Only then, and only
  * when `askChain` is true, is the chain read: the agent's ConversationBranched event for the new
- * conversation from the request's block (branchMinedSince). Found, the branch's own record is
- * written and the branch is done; not found, it is not. A read that fails is a RetryableError.
+ * conversation from the request's block (branchMinedSince). With `askChainAlways` (a re-run) the
+ * chain is read whenever the records do not show the branch done: a branch mined whose record
+ * was never written looks, to the records, like one never submitted. Found, the branch's own
+ * record is written and the branch is done; not found, it is not. A read that fails is a
+ * RetryableError. A range too long to read is a BranchLookupTooLongError: cannot tell, and the
+ * caller gives the branch up with its alert.
  */
-async function isAppliedBranch(newConversationKey, position, { askChain = true } = {}) {
+async function isAppliedBranch(
+  newConversationKey,
+  position,
+  { askChain = true, askChainAlways = false } = {},
+) {
   const { done, fromChain } = await branchStanding({
     readRecord: lastAppliedMetadataUpdate,
     newConversationId: newConversationKey,
@@ -3230,6 +3259,7 @@ async function isAppliedBranch(newConversationKey, position, { askChain = true }
     findBranchOnChain: askChain
       ? (fromBlock) => branchMinedSince(newConversationKey, fromBlock)
       : undefined,
+    askChainAlways,
   });
   if (!done) return false;
   if (fromChain) {
@@ -3244,9 +3274,11 @@ async function isAppliedBranch(newConversationKey, position, { askChain = true }
 
 /**
  * Is there a ConversationBranched event for this new conversation from `fromBlock` to the head?
- * Read EVENT_BATCH_SIZE blocks at a time, as the scan reads, and stops at the first one. The new
- * conversation id is indexed, so each query is filtered by the node. Throws a RetryableError
- * when the chain cannot be read: the branch is then neither submitted nor dropped.
+ * Read EVENT_BATCH_SIZE blocks at a time, as the scan reads, paced and bounded by anyLogInRange,
+ * and stops at the first one. The new conversation id is indexed, so each query is filtered by
+ * the node. Throws a RetryableError when the chain cannot be read (a head below `fromBlock`
+ * included): the branch is then neither submitted nor dropped. A range over the lookup's cap is
+ * let through as BranchLookupTooLongError, which is not retried.
  */
 async function branchMinedSince(newConversationKey, fromBlock) {
   try {
@@ -3257,8 +3289,10 @@ async function branchMinedSince(newConversationKey, fromBlock) {
       toBlock: head,
       batchSize: positiveIntFromEnv("EVENT_BATCH_SIZE", DEFAULT_EVENT_BATCH_SIZE),
       readLogs: (from, to) => contract.queryFilter(filter, from, to),
+      sleep: lookupSleep,
     });
   } catch (error) {
+    if (error instanceof BranchLookupTooLongError) throw error;
     throw new RetryableError(
       `Could not read the chain for the ConversationBranched event of conversation ${newConversationKey}: ${describeError(error)}`,
       { cause: error },
@@ -3291,7 +3325,7 @@ async function isAtOrBeforeApplied(conversationKey, position, what) {
 async function recordAppliedMetadataUpdate(conversationKey, position) {
   const inProcess = metadataAppliedInProcess.get(conversationKey);
   if (!inProcess || isLaterPosition(position, inProcess)) {
-    metadataAppliedInProcess.set(conversationKey, position);
+    rememberAppliedInProcess(conversationKey, position);
   }
   try {
     await stateStore.recordMetadataUpdate({ conversationId: conversationKey, ...position });
@@ -3570,6 +3604,18 @@ async function handleAndRecord(eventName, handler, ...args) {
       return;
     }
 
+    // A branch the oracle cannot tell was submitted, over the range it may look up: neither
+    // submitted nor skipped, and not retried (the range only grows). Its alert asks the operator
+    // to check by hand.
+    if (error instanceof BranchLookupTooLongError) {
+      console.error(`[Branch] ${describeError(error)}`);
+      Sentry.captureException(error, {
+        tags: { site: "branch_unclear", eventName, blockNumber: event.blockNumber },
+      });
+      alertDroppedRequest({ eventName, event, args, reason: "branch-unclear" });
+      return;
+    }
+
     // 2. RETRYABLE ERRORS (Network, API limits)
     // By TYPE first: the layer that knows a failure is transient (the storage wrapper, after its
     // own retries) throws RetryableError. The substring chain below is the legacy fallback for
@@ -3798,6 +3844,10 @@ async function loadEventForRetry(job) {
     index: match.log.index,
     blockNumber: receipt.blockNumber,
     getBlock: () => provider.getBlock(receipt.blockNumber),
+    // For a branch: a re-run asks the chain whatever the records say, and a row with the
+    // operator's word that the branch was never submitted asks it nothing.
+    rerun,
+    branchNotSubmitted: isBranchAsserted(job),
   };
 }
 
@@ -3865,6 +3915,11 @@ async function retryClaimedJob(job) {
       alertDroppedRequest({ eventName: job.eventName, event, job, reason: "bad-input" });
       return;
     }
+    if (error instanceof BranchLookupTooLongError) {
+      // Any job: the range only grows, so a retry cannot tell either.
+      await recordFailedRetry(job, error, event, { final: true, reason: "branch-unclear" });
+      return;
+    }
     const final =
       isRerunJob(job) &&
       (error instanceof RerunEventMismatchError ||
@@ -3876,8 +3931,9 @@ async function retryClaimedJob(job) {
 
   // Outside the try above on purpose: the retry WORKED. If only the bookkeeping fails, counting
   // it as a failed attempt would walk an answered job towards a false "failed permanently".
+  let removedError;
   try {
-    await stateStore.completeJob(job.id);
+    removedError = await stateStore.completeJob(job.id);
     console.log(`[Retry] Job succeeded and was removed from the queue.`);
   } catch (storeError) {
     // The job keeps its lease and is offered again when that runs out; the handler's own
@@ -3893,8 +3949,9 @@ async function retryClaimedJob(job) {
 
   // Only a request the operator asked to run again (the rerun script, or the runbook's SQL) was
   // ever told as dropped; an ordinary retry that worked is told nothing. Told once, when its row
-  // is removed: a row that could not be removed comes back, and is told when it is.
-  if (isRerunJob(job)) sendResolvedNotice(job, event, outcome);
+  // is removed: a row that could not be removed comes back, and is told when it is. The row as
+  // removed decides, so a mark made while this retry was under way is told too.
+  if (isRerunJob({ lastError: removedError })) sendResolvedNotice(job, event, outcome);
 }
 
 /**
@@ -3926,9 +3983,10 @@ function sendRerunFailingNotice(job, event) {
 
 /**
  * `event` is the job's event when it was read from the chain again, or null. `final` gives the
- * job up now, whatever its attempts (a re-run that cannot succeed by being retried).
+ * job up now, whatever its attempts (a re-run that cannot succeed by being retried, or a branch
+ * the oracle cannot tell about). `reason` is the dropped alert's reason, when not the default.
  */
-async function recordFailedRetry(job, error, event = null, { final = false } = {}) {
+async function recordFailedRetry(job, error, event = null, { final = false, reason } = {}) {
   const attempt = job.attempts + 1;
   console.error(
     `[Retry] Attempt #${attempt} failed for event ${job.eventName}. Error: ${describeError(error)}`,
@@ -3937,9 +3995,11 @@ async function recordFailedRetry(job, error, event = null, { final = false } = {
   try {
     if (final || attempt >= MAX_RETRIES) {
       await stateStore.exhaustJob(job.id, { error });
+      let site = final ? "rerun_not_retryable" : "retry_permanent_failure";
+      if (reason === "branch-unclear") site = "branch_unclear";
       Sentry.captureException(error, {
         tags: {
-          site: final ? "rerun_not_retryable" : "retry_permanent_failure",
+          site,
           eventName: job.eventName,
           blockNumber: job.blockNumber,
         },
@@ -3950,7 +4010,7 @@ async function recordFailedRetry(job, error, event = null, { final = false } = {
           eventName: job.eventName,
           event,
           job,
-          reason: final ? "not-retryable" : "retries-exhausted",
+          reason: reason ?? (final ? "not-retryable" : "retries-exhausted"),
         });
       } else {
         const given = final
@@ -4172,6 +4232,8 @@ function sleepMs(ms) {
 
 // How the catch-up waits after a rate-limit answer. A test hands in its own (initForTest).
 let catchUpSleep = sleepMs;
+// The pause the branch lookup takes between its queries and before a retry (branchMinedSince).
+let lookupSleep = sleepMs;
 
 /**
  * A positive whole number from the environment, or the default when unset. Start-up validation

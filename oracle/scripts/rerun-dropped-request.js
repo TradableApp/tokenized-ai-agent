@@ -48,6 +48,7 @@
  * event this remedy is for).
  */
 
+const fs = require("node:fs");
 const { ethers } = require("ethers");
 
 const {
@@ -66,6 +67,7 @@ const {
 } = require("../src/contractUtility");
 const { describeError } = require("../src/errorDescription");
 const {
+  BranchLookupTooLongError,
   anyLogInRange,
   branchStanding,
   metadataStanding,
@@ -84,20 +86,24 @@ const ADDRESS = /^0x[0-9a-fA-F]{40}$/;
 const WHOLE_NUMBER = /^(0|[1-9][0-9]*)$/;
 
 const USAGE =
-  "Usage: node scripts/rerun-dropped-request.js --tx <transaction hash> --log <log index> [--dry-run]";
+  "Usage: ENV_FILE=<the oracle's env file> node scripts/rerun-dropped-request.js --tx <transaction hash> --log <log index> [--dry-run] [--branch-not-submitted]";
 
 /**
  * @param {string[]} argv The arguments after the script's name.
- * @returns {{ transactionHash: string, logIndex: number, dryRun: boolean }}
+ * @returns {{ transactionHash: string, logIndex: number, dryRun: boolean,
+ *   branchNotSubmitted: boolean }}
  */
 function parseArgs(argv) {
   let transactionHash;
   let logIndex;
   let dryRun = false;
+  let branchNotSubmitted = false;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--dry-run") {
       dryRun = true;
+    } else if (arg === "--branch-not-submitted") {
+      branchNotSubmitted = true;
     } else if (arg === "--tx" && i + 1 < argv.length) {
       transactionHash = argv[++i];
     } else if (arg === "--log" && i + 1 < argv.length) {
@@ -116,7 +122,12 @@ function parseArgs(argv) {
   ) {
     throw new RerunRefusedError(`--log must be a whole number. ${USAGE}`);
   }
-  return { transactionHash: transactionHash.toLowerCase(), logIndex: Number(logIndex), dryRun };
+  return {
+    transactionHash: transactionHash.toLowerCase(),
+    logIndex: Number(logIndex),
+    dryRun,
+    branchNotSubmitted,
+  };
 }
 
 function present(value) {
@@ -216,6 +227,8 @@ async function rerunDroppedRequest({
   agentInterface,
   store,
   batchSize = DEFAULT_EVENT_BATCH_SIZE,
+  branchNotSubmitted = false,
+  sleep,
 }) {
   let receipt;
   try {
@@ -250,6 +263,11 @@ async function rerunDroppedRequest({
   }
 
   const eventName = parsed.name;
+  if (branchNotSubmitted && eventName !== "BranchRequested") {
+    throw new RerunRefusedError(
+      `--branch-not-submitted is only for a branch. This is a ${eventName}; run again without it.`,
+    );
+  }
   const rawBlock = log.blockNumber ?? receipt.blockNumber;
   const blockNumber =
     typeof rawBlock === "bigint" && rawBlock <= BigInt(Number.MAX_SAFE_INTEGER)
@@ -267,23 +285,48 @@ async function rerunDroppedRequest({
   // The oracle's record of what it applied, read by the oracle's own rules
   // (oracleState/branchRecord.js).
   const position = { blockNumber, logIndex };
+  let asserted = false;
   if (eventName === "BranchRequested") {
     const newConversation = parsed.args[3].toString();
-    const { done } = await branchStanding({
-      readRecord: (key) => store.lastMetadataUpdate(key),
-      newConversationId: newConversation,
-      position,
-      findBranchOnChain: (fromBlock) =>
-        branchMinedSince({
-          provider,
-          agentAddress,
-          agentInterface,
-          newConversation,
-          fromBlock,
-          batchSize,
-        }),
-    });
-    if (done) return { ...result, outcome: "already-done" };
+    // A branch mined whose record was never written looks, to the records, like one never
+    // submitted, so every branch the records do not show done is looked up on the chain.
+    let done;
+    try {
+      ({ done } = await branchStanding({
+        readRecord: (key) => store.lastMetadataUpdate(key),
+        newConversationId: newConversation,
+        position,
+        askChainAlways: true,
+        findBranchOnChain: (fromBlock) =>
+          branchMinedSince({
+            provider,
+            agentAddress,
+            agentInterface,
+            newConversation,
+            fromBlock,
+            batchSize,
+            sleep,
+          }),
+      }));
+    } catch (error) {
+      if (!(error instanceof BranchLookupTooLongError)) throw error;
+      // Cannot tell. Never taken as done or as not done: the operator checks by hand.
+      if (!branchNotSubmitted) throw new RerunRefusedError(branchUnclearText(newConversation));
+      asserted = true;
+    }
+    if (done) {
+      if (branchNotSubmitted) {
+        throw new RerunRefusedError(
+          "--branch-not-submitted refused: this branch is already done; nothing was queued.",
+        );
+      }
+      return { ...result, outcome: "already-done" };
+    }
+    if (branchNotSubmitted && !asserted) {
+      throw new RerunRefusedError(
+        "--branch-not-submitted refused: the chain was checked and has no ConversationBranched event for this branch, so the flag is not needed. Run again without it.",
+      );
+    }
   } else {
     const standing = metadataStanding(await store.lastMetadataUpdate(conversationId), position);
     if (standing) {
@@ -298,8 +341,19 @@ async function rerunDroppedRequest({
     logIndex,
     eventName,
     blockNumber,
+    ...(asserted ? { branchNotSubmitted: true } : {}),
   });
   return { ...result, outcome };
+}
+
+/** What the operator is told when the range is too long to look up: check by hand, then the flag. */
+function branchUnclearText(newConversation) {
+  return [
+    "Cannot tell whether this branch was already submitted: the blocks since the request are too many to check automatically. Nothing was queued.",
+    `Look on a block explorer for this agent's ConversationBranched event whose new conversation id is ${newConversation}.`,
+    "If it is there, the branch is done: do not run it again.",
+    "If it is not, run this again with --branch-not-submitted.",
+  ].join(" ");
 }
 
 /**
@@ -313,6 +367,7 @@ async function branchMinedSince({
   newConversation,
   fromBlock,
   batchSize,
+  sleep,
 }) {
   try {
     const head = Number(await provider.getBlockNumber());
@@ -324,10 +379,12 @@ async function branchMinedSince({
       fromBlock,
       toBlock: head,
       batchSize,
+      ...(sleep ? { sleep } : {}),
       readLogs: (from, to) =>
         provider.getLogs({ address: agentAddress, topics, fromBlock: from, toBlock: to }),
     });
   } catch (error) {
+    if (error instanceof BranchLookupTooLongError) throw error;
     throw new Error(
       `Could not read the chain for the branch's ConversationBranched event: ${describeError(error)}`,
     );
@@ -370,6 +427,29 @@ function formatOutcome({
   return lines.join("\n");
 }
 
+/**
+ * What the script acts on, printed before it reads anything: the network, its chain id, the agent
+ * and the database's name. Never a host, a user, a password or a connection string.
+ */
+function formatTarget({ settings, chainId }) {
+  return [
+    `Network: ${settings.networkName} (chain id ${chainId})`,
+    `Agent: ${settings.agentAddress}`,
+    `Database: ${databaseNameOf(settings)}`,
+  ].join("\n");
+}
+
+/** The database's name: POSTGRES_AGENT_DATABASE, or the path of POSTGRES_URL; else "unknown". */
+function databaseNameOf({ agentDatabase, postgresUrl }) {
+  if (typeof agentDatabase === "string" && agentDatabase !== "") return agentDatabase;
+  try {
+    const name = decodeURIComponent(new URL(postgresUrl).pathname.replace(/^\//, ""));
+    return name !== "" && !name.includes("/") ? name : "unknown";
+  } catch {
+    return "unknown";
+  }
+}
+
 /** 2 for a refusal, 1 for anything else (a read or write that failed). */
 function exitCodeFor(error) {
   return error instanceof RerunRefusedError ? 2 : 1;
@@ -390,6 +470,16 @@ function defaultDeps() {
     createStateStore: (options) => require("../src/oracleState/runtime").createStateStore(options),
     loadContractArtifact,
     networkTimeoutMs: NETWORK_TIMEOUT_MS,
+    // Whether the file can be opened for reading; its content is not read here.
+    isReadableFile: (file) => {
+      try {
+        fs.accessSync(file, fs.constants.R_OK);
+        return fs.statSync(file).isFile();
+      } catch {
+        return false;
+      }
+    },
+    sleep: undefined,
   };
 }
 
@@ -400,6 +490,14 @@ function defaultDeps() {
  * `bootstrapPostgresFromEnv` reads process.env, so `env` is process.env outside tests.
  */
 async function contextFromEnv(env, deps) {
+  // Without ENV_FILE the oracle's loader takes a default file from the repository, which may name
+  // another network or database than the oracle's own. So the file is named, every time.
+  const envFile = typeof env.ENV_FILE === "string" ? env.ENV_FILE.trim() : "";
+  if (envFile === "" || !deps.isReadableFile(envFile)) {
+    throw new RerunRefusedError(
+      `ENV_FILE must name the oracle's env file, readable from here. ${USAGE}`,
+    );
+  }
   const { CHAIN_IDS } = require("../src/oracleKeys");
   const settings = settingsFromEnv(env);
 
@@ -437,6 +535,7 @@ async function contextFromEnv(env, deps) {
 
   return {
     settings,
+    chainId,
     provider,
     store,
     agentInterface: new ethers.Interface(deps.loadContractArtifact("EVMAIAgent").abi),
@@ -456,7 +555,8 @@ async function main({
 } = {}) {
   try {
     const args = parseArgs(argv);
-    const { settings, provider, store, agentInterface } = await contextFromEnv(env, deps);
+    const { settings, chainId, provider, store, agentInterface } = await contextFromEnv(env, deps);
+    out(formatTarget({ settings, chainId }));
     const result = await rerunDroppedRequest({
       ...args,
       provider,
@@ -464,6 +564,7 @@ async function main({
       agentInterface,
       store,
       batchSize: settings.batchSize,
+      sleep: deps.sleep,
     });
     out(formatOutcome(result));
     return 0;

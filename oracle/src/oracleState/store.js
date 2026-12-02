@@ -17,7 +17,8 @@
  *   rewindCursor(block)                  → the ONLY way to lower the cursor (chain reorg)
  *   enqueueFailedJob({...})              → true if queued; false if that event is already there
  *   claimDueJobs({ limit, leaseMs })     → due pending jobs, each leased for `leaseMs`
- *   completeJob(id)                      → the retry worked: forget the (pending) job
+ *   completeJob(id)                      → the retry worked: forget the (pending) job, and give
+ *                                          back its error text as it was then, or null
  *   rescheduleJob(id, { delayMs, error }) → the retry failed: count it, try again later
  *   exhaustJob(id, { error })            → out of attempts: keep the row, never hand it out again
  *                                          (only requeueForRerun changes an exhausted job afterwards)
@@ -29,7 +30,8 @@
  *                                          its schedule and attempts); one statement on
  *                                          Postgres. The row is marked in each case (isRerunJob,
  *                                          its error replaced by the mark) until it is done or
- *                                          exhausted again
+ *                                          exhausted again. With `branchNotSubmitted` (a branch
+ *                                          only) the mark is BRANCH_ASSERTED_MARK
  *   listExhaustedJobs()                  → the jobs given up on, for whoever follows them up
  *   countFailedJobs()                    → { pending, exhausted }
  *   lastMetadataUpdate(conversationId)   → { blockNumber, logIndex } of the newest metadata update
@@ -157,6 +159,26 @@ function errorText(error) {
  */
 const RERUN_MARK = "[rerun requested]";
 
+/**
+ * The start of `last_error` on a branch row queued to run again with the operator's word that it
+ * was never submitted (the script's --branch-not-submitted, for a branch whose range is too long
+ * for the oracle to look up). It starts with RERUN_MARK, so the row is a re-run as well; it stays
+ * through a failed attempt, as the mark does, and the oracle reads no chain for such a row.
+ */
+const BRANCH_ASSERTED_MARK = `${RERUN_MARK}[branch not submitted]`;
+
+/** The mark a row's error text starts with, the longer one first; null for none. */
+function markOf(lastError) {
+  if (typeof lastError !== "string") return null;
+  if (lastError.startsWith(BRANCH_ASSERTED_MARK)) return BRANCH_ASSERTED_MARK;
+  return lastError.startsWith(RERUN_MARK) ? RERUN_MARK : null;
+}
+
+/** Was this branch row queued to run again with the operator's word it was never submitted? */
+function isBranchAsserted(job) {
+  return markOf(job?.lastError) === BRANCH_ASSERTED_MARK;
+}
+
 /** Was this claimed job queued by an operator to run again? */
 function isRerunJob(job) {
   return typeof job?.lastError === "string" && job.lastError.startsWith(RERUN_MARK);
@@ -167,14 +189,27 @@ function isRerunJob(job) {
  * a failed attempt writes its error after the mark.
  */
 function isUnattemptedRerun(job) {
-  return job?.lastError === RERUN_MARK;
+  return job?.lastError === RERUN_MARK || job?.lastError === BRANCH_ASSERTED_MARK;
+}
+
+/**
+ * The mark requeueForRerun writes: BRANCH_ASSERTED_MARK when the operator gives their word that a
+ * branch was never submitted (`branchNotSubmitted`, for a BranchRequested only), else RERUN_MARK.
+ */
+function rerunMarkFor(job) {
+  if (job?.branchNotSubmitted !== true) return RERUN_MARK;
+  if (job.eventName !== "BranchRequested") {
+    throw new TypeError("requeueForRerun: branchNotSubmitted is for a BranchRequested only");
+  }
+  return BRANCH_ASSERTED_MARK;
 }
 
 /** The error text a failed attempt leaves, keeping the re-run mark of a row that had it. */
 function failedAttemptText(previous, error) {
   const text = errorText(error);
-  if (!isRerunJob({ lastError: previous })) return text;
-  return text === null ? RERUN_MARK : `${RERUN_MARK} ${text}`;
+  const mark = markOf(previous);
+  if (mark === null) return text;
+  return text === null ? mark : `${mark} ${text}`;
 }
 
 function byChainOrder(a, b) {
@@ -293,8 +328,13 @@ function createPostgresStateStore({ db, chainId, contractAddress, now = () => ne
 
     async completeJob(id) {
       // Pending only: an exhausted job is a record someone has to follow up, and a stray
-      // completion must not be able to erase it.
-      await db.delete(jobs).where(and(theseJobs, eq(jobs.id, id), eq(jobs.status, "pending")));
+      // completion must not be able to erase it. Gives back the removed row's error text as it
+      // was when removed (a re-run mark made during the retry included), or null.
+      const rows = await db
+        .delete(jobs)
+        .where(and(theseJobs, eq(jobs.id, id), eq(jobs.status, "pending")))
+        .returning({ lastError: jobs.lastError });
+      return rows[0]?.lastError ?? null;
     },
 
     async rescheduleJob(id, { delayMs, error }) {
@@ -305,7 +345,7 @@ function createPostgresStateStore({ db, chainId, contractAddress, now = () => ne
           attempts: sql`${jobs.attempts} + 1`,
           nextAttemptAt: new Date(at.getTime() + delayMs),
           // In the statement, so the mark read is the row's own.
-          lastError: sql`case when left(${jobs.lastError}, ${RERUN_MARK.length}) = ${RERUN_MARK} then ${failedAttemptText(RERUN_MARK, error)} else ${errorText(error)} end`,
+          lastError: sql`case when left(${jobs.lastError}, ${BRANCH_ASSERTED_MARK.length}) = ${BRANCH_ASSERTED_MARK} then ${failedAttemptText(BRANCH_ASSERTED_MARK, error)} when left(${jobs.lastError}, ${RERUN_MARK.length}) = ${RERUN_MARK} then ${failedAttemptText(RERUN_MARK, error)} else ${errorText(error)} end`,
           updatedAt: at,
         })
         .where(and(theseJobs, eq(jobs.id, id), eq(jobs.status, "pending")));
@@ -325,6 +365,7 @@ function createPostgresStateStore({ db, chainId, contractAddress, now = () => ne
 
     async requeueForRerun(job) {
       const j = normalizeJob({ ...job, delayMs: 0 });
+      const mark = rerunMarkFor(job);
       const at = now();
       // One statement: a new row is added, a row given up on is put back, and a row still
       // waiting is marked and keeps its schedule and attempts (a row being retried right now
@@ -341,7 +382,7 @@ function createPostgresStateStore({ db, chainId, contractAddress, now = () => ne
           eventName: j.eventName,
           blockNumber: j.blockNumber,
           nextAttemptAt: at,
-          lastError: RERUN_MARK,
+          lastError: mark,
           createdAt: at,
           updatedAt: at,
         })
@@ -351,7 +392,7 @@ function createPostgresStateStore({ db, chainId, contractAddress, now = () => ne
             status: "pending",
             attempts: sql`case when ${exhausted} then 0 else ${jobs.attempts} end`,
             nextAttemptAt: sql`case when ${exhausted} then ${at} else ${jobs.nextAttemptAt} end`,
-            lastError: RERUN_MARK,
+            lastError: mark,
             eventName: j.eventName,
             blockNumber: j.blockNumber,
             updatedAt: at,
@@ -597,10 +638,12 @@ function createFileStateStore({ statePath, jobsPath, metadataPath, now = () => n
     },
 
     async completeJob(id) {
-      await exclusive(async () => {
+      return exclusive(async () => {
         const list = await readJobs();
-        const remaining = list.filter((job) => job.id !== id || job.status !== "pending");
-        if (remaining.length !== list.length) await writeJobs(remaining);
+        const removed = list.find((job) => job.id === id && job.status === "pending");
+        if (!removed) return null;
+        await writeJobs(list.filter((job) => job !== removed));
+        return removed.lastError ?? null;
       });
     },
 
@@ -626,6 +669,7 @@ function createFileStateStore({ statePath, jobsPath, metadataPath, now = () => n
 
     async requeueForRerun(job) {
       const j = normalizeJob({ ...job, delayMs: 0 });
+      const mark = rerunMarkFor(job);
       return exclusive(async () => {
         const list = await readJobsOrRefuse();
         const existing = list.find(
@@ -642,14 +686,14 @@ function createFileStateStore({ statePath, jobsPath, metadataPath, now = () => n
             status: "pending",
             attempts: 0,
             nextAttemptAt: at,
-            lastError: RERUN_MARK,
+            lastError: mark,
           });
           await writeJobs(list);
           return "queued";
         }
         // The file backend rewrites its list in place (see updateJob); this is the same.
         if (existing.status !== "exhausted") {
-          existing.lastError = RERUN_MARK;
+          existing.lastError = mark;
           await writeJobs(list);
           return "already-queued";
         }
@@ -657,7 +701,7 @@ function createFileStateStore({ statePath, jobsPath, metadataPath, now = () => n
           status: "pending",
           attempts: 0,
           nextAttemptAt: at,
-          lastError: RERUN_MARK,
+          lastError: mark,
           eventName: j.eventName,
           blockNumber: j.blockNumber,
         });
@@ -703,10 +747,12 @@ function createFileStateStore({ statePath, jobsPath, metadataPath, now = () => n
 }
 
 module.exports = {
+  BRANCH_ASSERTED_MARK,
   RERUN_MARK,
   createFileStateStore,
   createPostgresStateStore,
   isLaterPosition,
+  isBranchAsserted,
   isRerunJob,
   isUnattemptedRerun,
 };
