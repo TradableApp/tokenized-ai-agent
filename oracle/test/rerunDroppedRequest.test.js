@@ -1,3 +1,6 @@
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
 const { expect } = require("chai");
 const { ethers } = require("ethers");
 
@@ -9,7 +12,9 @@ const {
   exitCodeFor,
   formatOutcome,
   main,
+  makeCertDir,
   parseArgs,
+  removeCertDir,
   rerunDroppedRequest,
   settingsFromEnv,
 } = require("../scripts/rerun-dropped-request");
@@ -590,7 +595,14 @@ describe("rerun-dropped-request script", () => {
     const ARGV = ["--tx", TX, "--log", "2"];
 
     function harness({ provider = providerWith([branchLog()]), storeFor, bootstrap } = {}) {
-      const calls = { createProvider: [], bootstrap: [], createStateStore: [] };
+      const calls = {
+        createProvider: [],
+        bootstrap: [],
+        createStateStore: [],
+        certDirs: [],
+        signalHandlers: [],
+        signalsReleased: 0,
+      };
       const printed = { out: [], err: [] };
       const deps = {
         createProvider: (...args) => {
@@ -599,8 +611,22 @@ describe("rerun-dropped-request script", () => {
         },
         bootstrapPostgresFromEnv: (options) => {
           calls.bootstrap.push(options);
+          // As the helper does with an inline client key: the key is written into certDir.
+          if (options.certDir) fs.writeFileSync(path.join(options.certDir, "client.key"), "KEY");
           if (bootstrap) return bootstrap(options);
           return "postgresql://oracle@10.1.2.3:5432/oracle_agent";
+        },
+        makeCertDir: () => {
+          const dir = makeCertDir();
+          calls.certDirs.push(dir);
+          return dir;
+        },
+        removeCertDir,
+        onExitSignal: (handler) => {
+          calls.signalHandlers.push(handler);
+          return () => {
+            calls.signalsReleased += 1;
+          };
         },
         createStateStore: (options) => {
           calls.createStateStore.push(options);
@@ -628,7 +654,9 @@ describe("rerun-dropped-request script", () => {
       const code = await runMain();
 
       expect(code).to.equal(0);
-      expect(calls.bootstrap).to.deep.equal([{ database: "oracle_agent", writeEnv: false }]);
+      expect(calls.bootstrap).to.deep.equal([
+        { database: "oracle_agent", writeEnv: false, certDir: calls.certDirs[0] },
+      ]);
       expect(calls.createStateStore).to.have.lengthOf(1);
       expect(calls.createStateStore[0]).to.include({
         postgresUrl: "postgresql://oracle@10.1.2.3:5432/oracle_agent",
@@ -731,6 +759,119 @@ describe("rerun-dropped-request script", () => {
       expect(text).to.include("oracle_agent");
       expect(text).to.not.include("SECRETPASS");
       expect(text).to.not.include("10.1.2.3");
+    });
+
+    // The client key the helper writes goes into a directory of this run's own, readable by the
+    // owner only, and the directory is removed however the run ends.
+    describe("the Postgres client key's directory", () => {
+      const gone = (dir) => {
+        expect(dir, "a directory was made").to.be.a("string");
+        return !fs.existsSync(dir);
+      };
+
+      it("is fresh, owner-only, under the system temp directory, and passed to the helper", async () => {
+        let seen;
+        const { calls, runMain } = harness({
+          bootstrap: (options) => {
+            seen = { mode: fs.statSync(options.certDir).mode & 0o777 };
+            return "postgresql://oracle@10.1.2.3:5432/oracle_agent";
+          },
+        });
+
+        expect(await runMain()).to.equal(0);
+
+        expect(calls.certDirs).to.have.lengthOf(1);
+        const [dir] = calls.certDirs;
+        expect(path.dirname(dir)).to.equal(fs.realpathSync(os.tmpdir()));
+        expect(path.basename(dir)).to.not.equal("senseai-oracle-postgres-certs");
+        expect(seen.mode).to.equal(0o700);
+        expect(calls.bootstrap[0].certDir).to.equal(dir);
+      });
+
+      it("is removed after a run that queued", async () => {
+        const { calls, runMain } = harness();
+        expect(await runMain()).to.equal(0);
+        expect(gone(calls.certDirs[0])).to.equal(true);
+      });
+
+      it("is removed after a refusal", async () => {
+        const { calls, runMain } = harness({ provider: providerWith([promptLog()]) });
+        expect(await runMain()).to.equal(2);
+        expect(gone(calls.certDirs[0])).to.equal(true);
+      });
+
+      it("is removed when the helper refuses the settings", async () => {
+        const { calls, runMain } = harness({
+          bootstrap: () => {
+            throw new Error("POSTGRES_PORT is not a port");
+          },
+        });
+        expect(await runMain()).to.equal(2);
+        expect(gone(calls.certDirs[0])).to.equal(true);
+      });
+
+      it("is removed after a read that failed", async () => {
+        const failing = {
+          lastMetadataUpdate: async () => {
+            throw new Error("connect ECONNREFUSED");
+          },
+        };
+        const { calls, runMain } = harness({ storeFor: () => failing });
+        expect(await runMain()).to.equal(1);
+        expect(gone(calls.certDirs[0])).to.equal(true);
+      });
+
+      it("is removed by the signal handler while the run is still going, which is then released", async () => {
+        let release;
+        const held = new Promise((resolve) => {
+          release = resolve;
+        });
+        const base = providerWith([branchLog()]);
+        const provider = {
+          ...base,
+          getTransactionReceipt: async (hash) => {
+            await held;
+            return base.getTransactionReceipt(hash);
+          },
+        };
+        const { calls, runMain } = harness({ provider });
+
+        const running = runMain();
+        while (calls.certDirs.length === 0 || calls.signalHandlers.length === 0) {
+          await new Promise((resolve) => setImmediate(resolve));
+        }
+        const [dir] = calls.certDirs;
+        expect(gone(dir)).to.equal(false);
+
+        calls.signalHandlers.forEach((handler) => handler());
+        expect(gone(dir)).to.equal(true);
+
+        release();
+        await running;
+        expect(calls.signalsReleased).to.equal(calls.signalHandlers.length);
+      });
+
+      it("is not made when POSTGRES_URL is given", async () => {
+        const { calls, runMain } = harness();
+        const env = {
+          ENV_FILE: ENV.ENV_FILE,
+          NETWORK_NAME: "baseSepolia",
+          BASE_SEPOLIA_TESTNET_RPC: "https://rpc.example/v2/SECRETKEY",
+          AI_AGENT_CONTRACT_ADDRESS: AGENT,
+          POSTGRES_URL: "postgresql://oracle:SECRETPASS@10.1.2.3:5432/oracle_agent",
+        };
+        expect(await runMain(env)).to.equal(0);
+        expect(calls.certDirs).to.deep.equal([]);
+      });
+
+      it("removeCertDir removes the directory and its files, and never throws", () => {
+        const dir = makeCertDir();
+        fs.writeFileSync(path.join(dir, "client.key"), "KEY");
+        removeCertDir(dir);
+        expect(gone(dir)).to.equal(true);
+        expect(() => removeCertDir(dir)).to.not.throw();
+        expect(() => removeCertDir(undefined)).to.not.throw();
+      });
     });
 
     it("writes nothing and exits 0 on a dry run", async () => {
