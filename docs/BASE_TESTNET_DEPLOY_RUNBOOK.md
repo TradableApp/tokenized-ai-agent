@@ -910,11 +910,11 @@ written to the oracle's log before Slack or email is tried. An alert carries:
   a refund need.
 - `Conversation`: the conversation branched from, or the one renamed or deleted (`unknown` when
   the event could not be read).
-- `Reason`: one of the four below.
+- `Reason`: one of the five below.
 
 It carries no error text, payload, key or service address. The cause is in the oracle's log, at the
-same time. Sentry also has an event for `not-retryable`, `retries-exhausted` and `undecodable`; a
-`bad-input` drop sends none.
+same time. Sentry also has an event for `not-retryable`, `retries-exhausted`, `undecodable` and
+`branch-unclear`; a `bad-input` drop sends none.
 
 | Reason | What happened | What to do |
 |--------|---------------|------------|
@@ -922,6 +922,7 @@ same time. Sentry also has an event for `not-retryable`, `retries-exhausted` and
 | `not-retryable` | An error the oracle does not retry (for example a revert of `submitBranch`). For a re-run: its log is not at its index, or it failed with such an error. | Find the cause in the log, fix it, then re-run. Refund if it cannot be fixed. |
 | `retries-exhausted` | Ten retries failed. The row stays in `oracle_failed_jobs` as `exhausted`. | Find the cause, fix it, then re-run (the script puts the row back). |
 | `undecodable` | The log matched the filter but this image's ABI cannot decode it. | Deploy an image whose ABI matches the agent, then re-run. |
+| `branch-unclear` | A branch only. An earlier record (of its new conversation, or a re-run) makes it unclear whether the branch was already submitted, and the blocks since the request are too many to check automatically. It was neither submitted nor skipped. | Check by hand (below), then use the script with `--branch-not-submitted` only if the event is not there. |
 
 A stored cursor that cannot be read at start-up raises `Oracle could not read its stored cursor`:
 the oracle looks back only the one-hour window, so a branch, rename or delete sent before that
@@ -932,12 +933,18 @@ oracle is known to have handled and the start of the window) and re-run it.
 ### Re-run
 
 From `oracle/`, with the same env file the oracle runs with (the script reads the network, its RPC,
-the agent address and the oracle's own database from the environment and prints none of them):
+the agent address and the oracle's own database from the environment):
 
 ```bash
 ENV_FILE=.env.oracle.<env> node scripts/rerun-dropped-request.js --tx <hash> --log <index> --dry-run
 ENV_FILE=.env.oracle.<env> node scripts/rerun-dropped-request.js --tx <hash> --log <index>
 ```
+
+`ENV_FILE` is required: without it, or when it names no file that can be read, the script refuses
+(exit `2`) and touches nothing, since the loader would otherwise take a default file that may name
+another network or database. Before it reads the event, it prints what it acts on: the network,
+its chain id, the agent address and the database's name. Check them. It never prints a host, a
+user, a password, a connection string or the RPC address.
 
 It reads the transaction's receipt from the chain and takes the log at that index. It refuses
 (exit `2`) unless that log was emitted by this agent and is a `BranchRequested` or a
@@ -952,14 +959,41 @@ cleared) and prints `queued` or `requeued`. A request already waiting in the que
 keeps its own schedule, which can be hours away after several failed attempts. Exit `1` means a
 read (of the chain or of the database) or a write failed; nothing is half done, run it again.
 
+For a branch the script also looks on the chain, every time the records do not show it done: it
+reads the agent's `ConversationBranched` events for the new conversation id from the request's
+block to the head. One found means the branch is done, and nothing is queued. The lookup is bounded
+(see "What the code guarantees"). When the blocks since the request are too many for it, the script
+cannot tell, refuses (exit `2`) and queues nothing. Then check by hand:
+
+1. Read the `BranchRequested` event on a block explorer. Its fourth field is the new conversation
+   id.
+2. Look on the agent's events for a `ConversationBranched` whose new conversation id (its second
+   indexed field) is that id, after the request's block.
+3. If it is there, the branch is done: do not run it again. If it is not, run the script again with
+   `--branch-not-submitted`.
+
+```bash
+ENV_FILE=.env.oracle.<env> node scripts/rerun-dropped-request.js --tx <hash> --log <index> --branch-not-submitted
+```
+
+The flag is the operator's word that the branch was not submitted. With it the row is queued
+carrying that word, and the oracle submits the branch with no chain read of its own. The flag is
+refused (exit `2`, nothing queued) for a rename or delete, for a branch the records show done, and
+for a branch the script could look up itself: there the code checks the chain and the flag is not
+needed.
+
 The oracle's retry pass, the next time it runs once the row is due, reads the event from the chain
-again and handles it. Once the row is removed from the queue it sends `RESOLVED: Paid branch handled
+again and handles it. Whether a notice is sent is read from the row as it is removed, so a row
+marked while an attempt was already running is told too. Once the row is removed from the queue it
+sends `RESOLVED: Paid branch handled
 on a retry` (or `... rename or delete ...`) with the same fields and the outcome: `done`, `already
 done, nothing changed`, or, for a rename or delete, `not applied, a later update of the same
 conversation was applied already`. If it fails:
 
 - A re-run whose log is not at its index, or that fails with an error the oracle does not retry, is
   given up at once: `CRITICAL: Paid ... dropped` with reason `not-retryable`.
+- A re-run of a branch whose lookup is over the bound is given up at once with reason
+  `branch-unclear`, unless it was queued with `--branch-not-submitted`.
 - A re-run that fails in a way the oracle retries sends `WARNING: Paid ... re-run failed once,
   retrying` on its first failed attempt, then is retried with a growing wait, up to ten attempts
   (about eight and a half hours in all), and ends with its `RESOLVED:` notice or a
@@ -987,19 +1021,30 @@ none.
   branch is requested. The record is in the oracle's database, so it holds across retries, re-runs
   and restarts.
 - A branch an older version submitted has no record of its own, and once its new conversation was
-  renamed, the records cannot tell it from a branch never submitted. In that case only (no record
-  of its own, and a record of the new conversation after the branch's position) the oracle and the
-  script read the agent's `ConversationBranched` events for the new conversation id from the
-  request's block to the head, `EVENT_BATCH_SIZE` blocks per query, stopping at the first. One
-  found means the branch is done: the oracle writes its own record and skips it, and the script
-  queues nothing. None found means it is not done. A read that fails is retried by the oracle, and
-  makes the script exit `1`. No other branch causes a chain read.
+  renamed, the records cannot tell it from a branch never submitted. In that case, and for every
+  re-run of a branch, the oracle reads the agent's `ConversationBranched` events for the new
+  conversation id from the request's block to the head, `EVENT_BATCH_SIZE` blocks per query,
+  stopping at the first. The script does the same for every branch the records do not show done.
+  One found means the branch is done: the oracle writes its own record and skips it, and the script
+  queues nothing. None found means it is not done. A read that fails (a head below the request's
+  block and an answer that is not a list included) is retried by the oracle, and makes the script
+  exit `1`; it is never taken as "not found". No other branch causes a chain read.
+- The lookup is bounded: at most 120 log queries (`MAX_BRANCH_LOOKUP_CALLS` in
+  `oracle/src/oracleState/branchRecord.js`), 100 ms apart, so it ends well within a minute. At the
+  default `EVENT_BATCH_SIZE` of 2000 that is 240,000 blocks; at 10, it is 1,200. A query that fails
+  is read again, with waits of 1, 2, 4 and 8 s at most for the whole lookup; then the lookup fails
+  as a read. A range that needs more queries is not read at all: the answer is "cannot tell",
+  which is never taken as done and never as not done. The oracle gives such a branch up at once,
+  with the `branch-unclear` alert; the script refuses it unless `--branch-not-submitted` is given.
 - Two cases the record does not cover: the record's write failed after the branch was mined
-  (Sentry, `site: metadata_order_record`; the process still holds it until it restarts), or the
-  process stopped between the branch being mined and the record being written. Before re-running a
-  branch after a restart, check on a block explorer that the agent has no `ConversationBranched`
-  event for that new conversation id (the fourth field of the `BranchRequested` event) after the
-  request. If it has one, the branch is done: do not re-run it.
+  (Sentry, `site: metadata_order_record`; the process still holds it until it restarts, or until
+  10,000 newer updates have been applied in that process), or the process stopped between the
+  branch being mined and the record being written. To the records, a branch mined but not recorded
+  looks like one never submitted. Inside the bound the code checks the chain on every re-run of a
+  branch, so this is caught. Over the bound it cannot be: before re-running any branch there,
+  check on a block explorer for the agent's `ConversationBranched` event for that new conversation
+  id (the fourth field of the `BranchRequested` event) after the request, as above. If it has one,
+  the branch is done: do not re-run it.
 - A branch never overwrites a rename. The subgraph creates the new conversation from the first
   `ConversationBranched` for it and ignores any later one, so a branch submitted twice changes
   nothing shown. A rename applied before its branch was submitted (possible when the branch was
@@ -1036,7 +1081,10 @@ its attempts cleared, and a row already waiting marked and left on its schedule.
 the event first. The oracle still does: a row that names no such event at that log index is given
 up at once, with its alert. Keep `last_error` as written: it marks the row as a re-run, which is
 what sends the notices above and holds the row to its exact log. The already-done checks above
-still apply.
+still apply, the chain lookup for a branch included. For a branch over the lookup's bound, and only
+after the check by hand found no `ConversationBranched` event, write
+`'[rerun requested][branch not submitted]'` in both places instead: that is what
+`--branch-not-submitted` writes.
 
 ### Manual refund
 

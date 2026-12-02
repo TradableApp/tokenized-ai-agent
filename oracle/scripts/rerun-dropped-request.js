@@ -18,9 +18,11 @@
  *     command line);
  *  3. reads the oracle's record of applied branches and metadata updates, by the oracle's own
  *     rules (oracleState/branchRecord.js), and queues nothing when the request is already done
- *     or a later update of the same conversation was applied (a rename or delete). A branch with
- *     no record of its own whose new conversation was renamed later (how an older version left a
- *     branch it submitted) is looked up on the chain: its ConversationBranched event means done;
+ *     or a later update of the same conversation was applied (a rename or delete). A branch the
+ *     records do not show done is looked up on the chain: its ConversationBranched event means
+ *     done. The lookup is bounded (MAX_BRANCH_LOOKUP_CALLS); over it the script cannot tell and
+ *     refuses, unless the operator checked by hand and gives --branch-not-submitted, whose word
+ *     the queued row carries. The flag is refused wherever the code can check itself;
  *  4. otherwise puts a pointer to the event in the oracle's retry queue (the oracle_state tables
  *     in the oracle's own database), or puts it back there when it had run out of retries. A
  *     pointer already waiting is marked, so its outcome is told too.
@@ -35,12 +37,16 @@
  * Usage (from oracle/; the settings come from the environment only):
  *   ENV_FILE=<the oracle's env file> node scripts/rerun-dropped-request.js --tx <hash> --log <n> --dry-run
  *   ENV_FILE=<the oracle's env file> node scripts/rerun-dropped-request.js --tx <hash> --log <n>
+ *   ... --branch-not-submitted   (a branch over the lookup's bound, after the check by hand)
+ *
+ * ENV_FILE is required and must name a file that can be read. Before it reads the event, the
+ * script prints the network, its chain id, the agent address and the database's name.
  *
  * Settings: NETWORK_NAME, that network's RPC setting (BASE_MAINNET_RPC, BASE_SEPOLIA_TESTNET_RPC
  * or BASE_LOCALNET_RPC), AI_AGENT_CONTRACT_ADDRESS, and the oracle's own database: either
  * POSTGRES_AGENT_DATABASE with the POSTGRES_* settings the oracle connects with, or POSTGRES_URL
  * naming that database. EVENT_BATCH_SIZE, when set, bounds the block range of one log query, as
- * for the oracle. No setting's value is printed, and an error is printed as its description (no
+ * for the oracle. No secret, host or connection string is printed, and an error is printed as its description (no
  * address of a service).
  *
  * Exit codes: 0 = done (queued, or nothing to do and said so); 1 = a read or write failed (of the
