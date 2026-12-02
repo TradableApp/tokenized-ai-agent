@@ -131,6 +131,7 @@
     "solidity-coverage": "^0.8.16"
   },
   "overrides": {
-    "lodash": "4.18.1"
+    "lodash": "4.18.1",
+    "ws": "8.23.0"
   }
 }
