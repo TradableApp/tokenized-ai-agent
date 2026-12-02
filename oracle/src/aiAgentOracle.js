@@ -84,17 +84,26 @@ const {
 const { submitTx } = require("./roflUtility");
 const { sendAlert } = require("./alerting");
 const {
+  AlertTimeoutError,
+  BYTES32_HEX,
+  DROP_REASONS,
   RUNBOOK_SECTION,
   conversationIdOf,
   createBadInputAlertBudget,
   digestLine,
   droppedRequestAlert,
   isDirectFeeEvent,
+  rerunFailingNotice,
   resolvedRequestNotice,
   withinTime,
 } = require("./droppedRequestAlert");
 const { createAlertThrottle, monotonicNow } = require("./alertThrottle");
-const { branchRecordKey, isBranchRecorded } = require("./oracleState/branchRecord");
+const {
+  anyLogInRange,
+  branchRecordKey,
+  branchStanding,
+  metadataStanding,
+} = require("./oracleState/branchRecord");
 const {
   payloadText,
   unreadableKind,
@@ -131,7 +140,12 @@ if (typeof senseaiPluginModule.setErrorDescriber !== "function") {
   );
 }
 senseaiPluginModule.setErrorDescriber(describeError);
-const { createFileStateStore, isLaterPosition, isRerunJob } = require("./oracleState/store");
+const {
+  createFileStateStore,
+  isLaterPosition,
+  isRerunJob,
+  isUnattemptedRerun,
+} = require("./oracleState/store");
 const { createStateStore, resolveResumeCursor } = require("./oracleState/runtime");
 const { createOutageTracker } = require("./oracleState/outageTracker");
 const { createRoleGate } = require("./oracleRoleGate");
@@ -3084,7 +3098,10 @@ async function handleBranch(
 
     return await txMutex.runExclusive(async () => {
       // Again here, where no other submission of this process runs: the record is what decides.
-      const appliedMeanwhile = await isAppliedBranch(branchKey, position);
+      // The records only: the chain was read above when they could not settle it, and a branch
+      // submitted since by this process has written its own record. Every submission of the
+      // process waits on this lock, so no chain read is made inside it.
+      const appliedMeanwhile = await isAppliedBranch(branchKey, position, { askChain: false });
       if (appliedMeanwhile) return appliedMeanwhile;
 
       console.log(`  Submitting branch ${newConversationId}...`);
@@ -3190,38 +3207,80 @@ async function isSupersededMetadataUpdate(conversationKey, position) {
 }
 
 /**
- * Was this branch submitted already? Nothing on the chain marks a branch as done, so the oracle
- * keeps its own record, and a range scanned again, a retry, a re-run or a restart does not do the
- * branch again. Once mined, the branch's own record is written (oracleState/branchRecord.js), as
- * well as its position under the new conversation (the branch wrote that conversation's first
- * metadata). Only the branch's own evidence counts: its own record, or the new conversation's
- * record at exactly the request's position (how a branch was recorded before it had its own). A
- * later record of the new conversation is a rename, which the agent accepts as soon as the branch
- * is requested, so it can land before the branch is submitted: it is not proof.
+ * Was this branch submitted already? The agent accepts a second `submitBranch` for one request,
+ * so the oracle keeps its own record, and a range scanned again, a retry, a re-run or a restart
+ * does not do the branch again. Once mined, the branch's own record is written
+ * (oracleState/branchRecord.js), as well as its position under the new conversation (the branch
+ * wrote that conversation's first metadata). Only the branch's own evidence counts: its own
+ * record, or the new conversation's record at exactly the request's position (how a branch was
+ * recorded before it had its own).
+ *
+ * A later record of the new conversation, with no own record, is either a rename that landed
+ * before the branch was submitted (the agent accepts one as soon as the branch is requested) or
+ * a branch an older version submitted whose conversation was renamed since. Only then, and only
+ * when `askChain` is true, is the chain read: the agent's ConversationBranched event for the new
+ * conversation from the request's block (branchMinedSince). Found, the branch's own record is
+ * written and the branch is done; not found, it is not. A read that fails is a RetryableError.
  */
-async function isAppliedBranch(newConversationKey, position) {
-  const own = await lastAppliedMetadataUpdate(branchRecordKey(newConversationKey));
-  const plain = await lastAppliedMetadataUpdate(newConversationKey);
-  if (!isBranchRecorded({ own, plain, position })) return false;
+async function isAppliedBranch(newConversationKey, position, { askChain = true } = {}) {
+  const { done, fromChain } = await branchStanding({
+    readRecord: lastAppliedMetadataUpdate,
+    newConversationId: newConversationKey,
+    position,
+    findBranchOnChain: askChain
+      ? (fromBlock) => branchMinedSince(newConversationKey, fromBlock)
+      : undefined,
+  });
+  if (!done) return false;
+  if (fromChain) {
+    // So the chain is not read for it again.
+    await recordAppliedMetadataUpdate(branchRecordKey(newConversationKey), position);
+  }
   console.log(
-    `  Branch to ${newConversationKey} at block ${position.blockNumber}, log ${position.logIndex} was submitted before; skipped.`,
+    `  Branch to ${newConversationKey} at block ${position.blockNumber}, log ${position.logIndex} was submitted before${fromChain ? " (its ConversationBranched event is on the chain)" : ""}; skipped.`,
   );
   return "already-applied";
 }
 
 /**
+ * Is there a ConversationBranched event for this new conversation from `fromBlock` to the head?
+ * Read EVENT_BATCH_SIZE blocks at a time, as the scan reads, and stops at the first one. The new
+ * conversation id is indexed, so each query is filtered by the node. Throws a RetryableError
+ * when the chain cannot be read: the branch is then neither submitted nor dropped.
+ */
+async function branchMinedSince(newConversationKey, fromBlock) {
+  try {
+    const head = Number(await provider.getBlockNumber());
+    const filter = contract.filters.ConversationBranched(null, BigInt(newConversationKey));
+    return await anyLogInRange({
+      fromBlock,
+      toBlock: head,
+      batchSize: positiveIntFromEnv("EVENT_BATCH_SIZE", DEFAULT_EVENT_BATCH_SIZE),
+      readLogs: (from, to) => contract.queryFilter(filter, from, to),
+    });
+  } catch (error) {
+    throw new RetryableError(
+      `Could not read the chain for the ConversationBranched event of conversation ${newConversationKey}: ${describeError(error)}`,
+      { cause: error },
+    );
+  }
+}
+
+/**
  * False when the position is after the one applied (or none is). Otherwise what it is to the one
- * applied: "already-applied" for the same position, "superseded" for an earlier one.
+ * applied: "already-applied" for the same position, "superseded" for an earlier one
+ * (metadataStanding, the rule the rerun script uses too).
  *
  * @returns {Promise<false | "already-applied" | "superseded">}
  */
 async function isAtOrBeforeApplied(conversationKey, position, what) {
   const applied = await lastAppliedMetadataUpdate(conversationKey);
-  if (!applied || isLaterPosition(position, applied)) return false;
+  const standing = metadataStanding(applied, position);
+  if (!standing) return false;
   console.log(
     `  ${what} at block ${position.blockNumber}, log ${position.logIndex} is not newer than the one applied (block ${applied.blockNumber}, log ${applied.logIndex}); skipped.`,
   );
-  return isLaterPosition(applied, position) ? "superseded" : "already-applied";
+  return standing;
 }
 
 /**
@@ -3524,19 +3583,7 @@ async function handleAndRecord(eventName, handler, ...args) {
 
     // A request to the chain provider that got no answer (refused, timed out, unreachable) is
     // the same: any read made while handling the event can fail that way.
-    const isRetryable =
-      role.lost ||
-      role.refused ||
-      isRetryableError(error) ||
-      isTransientProviderError(error) ||
-      error.message.includes("Irys") ||
-      error.message.includes("fetch") ||
-      error.message.includes("insufficient funds") ||
-      error.message.includes("Autonomys") ||
-      error.message.includes("Bad Gateway") ||
-      error.message.includes("502") ||
-      error.message.includes("503") ||
-      error.message.includes("ETIMEDOUT");
+    const isRetryable = role.lost || role.refused || isTransientFailure(error);
 
     if (isRetryable) {
       console.warn(
@@ -3578,16 +3625,41 @@ async function handleAndRecord(eventName, handler, ...args) {
   }
 }
 
+/**
+ * Would a failure of this kind pass if the event were handled again later? By type first (the
+ * layer that knows a failure is transient throws RetryableError, and a provider request that got
+ * no answer is transient); the substring checks are the legacy fallback for paths that still
+ * throw raw errors.
+ */
+function isTransientFailure(error) {
+  const message = typeof error?.message === "string" ? error.message : "";
+  return (
+    isRetryableError(error) ||
+    isTransientProviderError(error) ||
+    message.includes("Irys") ||
+    message.includes("fetch") ||
+    message.includes("insufficient funds") ||
+    message.includes("Autonomys") ||
+    message.includes("Bad Gateway") ||
+    message.includes("502") ||
+    message.includes("503") ||
+    message.includes("ETIMEDOUT")
+  );
+}
+
 // How long an alert send is waited for. Nothing in the work path waits for one at all (see
 // deliverAlert); this bounds how long a send that hangs is kept track of.
 const ALERT_SEND_TIMEOUT_MS = 15 * 1000;
 
 /**
  * Sends an alert without holding the caller: the send starts now and nothing waits for it, so a
- * slow or hanging channel cannot hold the shared work queue. A send that fails or does not
- * settle within ALERT_SEND_TIMEOUT_MS is logged by the error's kind only (its code or name).
+ * slow or hanging channel cannot hold the shared work queue. A send that throws or rejects is
+ * logged as not sent, and one that has not settled within ALERT_SEND_TIMEOUT_MS as not confirmed
+ * (it may still go out), by the error's kind only (its code or name). Either way `onUnsent` is
+ * called, if given. `sendAlert` logs every alert's text before it tries a channel, and logs a
+ * channel that fails without rejecting, so such a failure is not seen here.
  */
-function deliverAlert(title, message, what) {
+function deliverAlert(title, message, what, onUnsent) {
   let sending;
   try {
     sending = Promise.resolve(sendAlert(title, message));
@@ -3595,39 +3667,76 @@ function deliverAlert(title, message, what) {
     sending = Promise.reject(error);
   }
   withinTime(sending, ALERT_SEND_TIMEOUT_MS).catch((error) => {
-    console.error(`[Alerts] The ${what} was not sent (${errorKind(error)}).`);
+    if (error instanceof AlertTimeoutError) {
+      console.error(
+        `[Alerts] The ${what} was not confirmed sent within ${ALERT_SEND_TIMEOUT_MS / 1000} s (${errorKind(error)}); it may still go out.`,
+      );
+    } else {
+      console.error(`[Alerts] The ${what} was not sent (${errorKind(error)}).`);
+    }
+    onUnsent?.();
   });
 }
 
-/** The hourly digest of bad-input drops, when one is due. Sent without waiting. */
+/**
+ * The hourly digest of bad-input drops, when one is due. Sent without waiting. A digest whose
+ * send throws, rejects or is not confirmed in time gives its requests back for the next digest.
+ */
 function flushDroppedRequestDigest() {
   const digest = badInputDrops.takeDigest();
-  if (digest) deliverAlert(digest.title, digest.message, "dropped-request digest");
+  if (digest) {
+    deliverAlert(digest.title, digest.message, "dropped-request digest", digest.restore);
+  }
 }
 
 /**
  * The one alert for a branch, rename or delete given up on (droppedRequestAlert.js); nothing for
  * any other event. `event` is the chain event when it was read, and `args` its arguments; the
- * fallbacks are what the retry queue's row holds. Every give-up is logged, one line each with
- * the same fields. A bad-input give-up is bounded in rate (the first ones of an hour alone, the
+ * fallbacks are what the retry queue's row holds. Every give-up is logged first, one "[Dropped]"
+ * line each with the kind, transaction hash, log index, conversation and reason: what a refund or
+ * a re-run needs. A bad-input give-up is bounded in rate (the first ones of an hour alone, the
  * rest in the hourly digest); the other reasons are each alerted. Returns at once and never
  * throws: the give-up it reports stands whether or not the alert goes out.
  */
 function alertDroppedRequest({ eventName, event, args, job, reason }) {
-  const request = {
-    eventName,
-    transactionHash: event?.transactionHash ?? job?.transactionHash,
-    logIndex: event?.index ?? job?.logIndex,
-    conversationId: conversationIdOf(args ?? event?.args),
-  };
-  const alert = droppedRequestAlert({ ...request, reason });
-  if (!alert) return;
-  console.error(`[Dropped] ${digestLine(request).slice(2)} reason ${reason}`);
-  if (reason === "bad-input") {
-    flushDroppedRequestDigest();
-    if (!badInputDrops.admit(request)) return;
+  try {
+    if (!isDirectFeeEvent(eventName)) return;
+    const request = {
+      eventName,
+      transactionHash: event?.transactionHash ?? job?.transactionHash,
+      logIndex: event?.index ?? job?.logIndex,
+      conversationId: conversationIdOf(args ?? event?.args),
+    };
+    const shownReason = Object.hasOwn(DROP_REASONS, reason) ? reason : "unknown";
+    console.error(`[Dropped] ${digestLine(request).slice(2)} reason ${shownReason}`);
+    const alert = droppedRequestAlert({ ...request, reason });
+    if (reason === "bad-input") {
+      flushDroppedRequestDigest();
+      if (!badInputDrops.admit(request)) return;
+    }
+    deliverAlert(alert.title, alert.message, "dropped-request alert");
+  } catch (error) {
+    console.error(`[Alerts] The dropped-request alert was not built (${errorKind(error)}).`);
   }
-  deliverAlert(alert.title, alert.message, "dropped-request alert");
+}
+
+/**
+ * A re-run (a row the operator queued to run again) whose event is not at the exact log the
+ * operator named. The receipt does not change, so it is not retried.
+ */
+class RerunEventMismatchError extends Error {
+  constructor(message, options) {
+    super(message, options);
+    this.name = "RerunEventMismatchError";
+  }
+}
+
+/** A retry row naming an event the oracle has no handler for. Retrying cannot change that. */
+class UnhandledEventError extends Error {
+  constructor(eventName) {
+    super(`No handler for event '${eventName}'.`);
+    this.name = "UnhandledEventError";
+  }
 }
 
 /**
@@ -3658,15 +3767,17 @@ async function loadEventForRetry(job) {
   // The stored log index is the log's position in its BLOCK, so it pins the event exactly — until
   // a reorg re-includes the transaction somewhere else and every position shifts. Then the name
   // decides, as long as it is not ambiguous. Not for a re-run: the operator named that exact log
-  // (the script read it at that index), so a re-run is never taken from another log.
+  // (the script read it at that index), so a re-run is never taken from another log, and one
+  // that is not there is not retried.
   const rerun = isRerunJob(job);
   let match = candidates.find(({ log }) => log.index === job.logIndex);
   if (!match && candidates.length === 1 && !rerun) {
     [match] = candidates;
   }
-  if (!match && rerun && candidates.length > 0) {
-    throw new Error(
-      `Transaction ${job.transactionHash} has no '${job.eventName}' event at log position ${job.logIndex}, the one queued to run again; another is not taken in its place.`,
+  if (!match && rerun) {
+    throw new RerunEventMismatchError(
+      `Transaction ${job.transactionHash} has no '${job.eventName}' event at log position ${job.logIndex}, the one queued to run again; another is not taken in its place.${parseError ? ` Parse error: ${describeError(parseError)}` : ""}`,
+      parseError ? { cause: parseError } : undefined,
     );
   }
   if (!match && candidates.length > 1) {
@@ -3697,7 +3808,14 @@ const RETRY_HANDLERS = {
   MetadataUpdateRequested: (...args) => handleMetadataUpdate(...args),
 };
 
-/** Retry one claimed job and record what happened to it. Never throws. */
+/**
+ * Retry one claimed job and record what happened to it. Never throws.
+ *
+ * A re-run (isRerunJob) that cannot succeed by being retried is given up at once, with its alert:
+ * its event is not at the log the operator named, no handler exists for it, or its handler failed
+ * in a way the first handling would not retry either (isTransientFailure). A failed read of the
+ * event is retried, as for any job.
+ */
 async function retryClaimedJob(job) {
   console.log(`[Retry] Retrying job for event: ${job.eventName} from block ${job.blockNumber}`);
   // The event once read from the chain again, for the alert or notice that names it.
@@ -3706,7 +3824,7 @@ async function retryClaimedJob(job) {
   try {
     const handler = RETRY_HANDLERS[job.eventName];
     if (!handler) {
-      throw new Error(`No handler for event '${job.eventName}'.`);
+      throw new UnhandledEventError(job.eventName);
     }
 
     event = await loadEventForRetry(job);
@@ -3747,7 +3865,12 @@ async function retryClaimedJob(job) {
       alertDroppedRequest({ eventName: job.eventName, event, job, reason: "bad-input" });
       return;
     }
-    await recordFailedRetry(job, error, event);
+    const final =
+      isRerunJob(job) &&
+      (error instanceof RerunEventMismatchError ||
+        error instanceof UnhandledEventError ||
+        (event !== null && !isTransientFailure(error)));
+    await recordFailedRetry(job, error, event, { final });
     return;
   }
 
@@ -3758,17 +3881,19 @@ async function retryClaimedJob(job) {
     console.log(`[Retry] Job succeeded and was removed from the queue.`);
   } catch (storeError) {
     // The job keeps its lease and is offered again when that runs out; the handler's own
-    // already-answered check then makes that pass a cheap no-op.
+    // already-answered check then makes that pass a cheap no-op, and a re-run is told then.
     console.error(
       `[Retry] ${job.eventName} (tx ${job.transactionHash}) was retried successfully but could not be removed from the queue: ${describeError(storeError)}`,
     );
     Sentry.captureException(storeError, {
       tags: { site: "retry_complete_failed", eventName: job.eventName },
     });
+    return;
   }
 
   // Only a request the operator asked to run again (the rerun script, or the runbook's SQL) was
-  // ever told as dropped; an ordinary retry that worked is told nothing.
+  // ever told as dropped; an ordinary retry that worked is told nothing. Told once, when its row
+  // is removed: a row that could not be removed comes back, and is told when it is.
   if (isRerunJob(job)) sendResolvedNotice(job, event, outcome);
 }
 
@@ -3788,19 +3913,33 @@ function sendResolvedNotice(job, event, outcome) {
   if (notice) deliverAlert(notice.title, notice.message, "resolved notice");
 }
 
-/** `event` is the job's event when it was read from the chain again, or null. */
-async function recordFailedRetry(job, error, event = null) {
+/** Tells the operator that a re-run failed its first attempt and is being retried. Never throws. */
+function sendRerunFailingNotice(job, event) {
+  const notice = rerunFailingNotice({
+    eventName: job.eventName,
+    transactionHash: event?.transactionHash ?? job.transactionHash,
+    logIndex: event?.index ?? job.logIndex,
+    conversationId: conversationIdOf(event?.args),
+  });
+  if (notice) deliverAlert(notice.title, notice.message, "re-run failing notice");
+}
+
+/**
+ * `event` is the job's event when it was read from the chain again, or null. `final` gives the
+ * job up now, whatever its attempts (a re-run that cannot succeed by being retried).
+ */
+async function recordFailedRetry(job, error, event = null, { final = false } = {}) {
   const attempt = job.attempts + 1;
   console.error(
     `[Retry] Attempt #${attempt} failed for event ${job.eventName}. Error: ${describeError(error)}`,
   );
 
   try {
-    if (attempt >= MAX_RETRIES) {
+    if (final || attempt >= MAX_RETRIES) {
       await stateStore.exhaustJob(job.id, { error });
       Sentry.captureException(error, {
         tags: {
-          site: "retry_permanent_failure",
+          site: final ? "rerun_not_retryable" : "retry_permanent_failure",
           eventName: job.eventName,
           blockNumber: job.blockNumber,
         },
@@ -3811,17 +3950,22 @@ async function recordFailedRetry(job, error, event = null) {
           eventName: job.eventName,
           event,
           job,
-          reason: "retries-exhausted",
+          reason: final ? "not-retryable" : "retries-exhausted",
         });
       } else {
+        const given = final
+          ? "was queued to run again and failed in a way retrying cannot change, so it"
+          : `has failed all ${MAX_RETRIES} retries and`;
         await sendAlert(
           "CRITICAL: Job Failed Permanently",
-          `A job for event ${job.eventName} from block ${job.blockNumber} (tx ${job.transactionHash}) has failed all ${MAX_RETRIES} retries and will not be retried again. It stays on record as exhausted. Manual intervention required. Final error: ${describeError(error)}`,
+          `A job for event ${job.eventName} from block ${job.blockNumber} (tx ${job.transactionHash}) ${given} will not be retried again. It stays on record as exhausted. Manual intervention required. Final error: ${describeError(error)}`,
         );
       }
     } else {
       const delayMs = BASE_RETRY_DELAY_MS * Math.pow(2, attempt);
       await stateStore.rescheduleJob(job.id, { delayMs, error });
+      // A re-run's first failure is told at once, once: the rest of its retries can take hours.
+      if (isUnattemptedRerun(job)) sendRerunFailingNotice(job, event);
     }
   } catch (storeError) {
     // The outcome could not be recorded. The job keeps its lease and comes back when that runs
@@ -4071,18 +4215,18 @@ function reportUndecodableLog(log) {
   });
   const eventName = directFeeEventOfTopic(log.topics?.[0]);
   if (eventName) {
-    return alertDroppedRequest({
+    alertDroppedRequest({
       eventName,
       event: { transactionHash: log.transactionHash, index: log.index },
       args: [null, conversationOfTopic(log.topics?.[2])],
       reason: "undecodable",
     });
+    return;
   }
   sendAlert(
     "Oracle: an event could not be decoded and was skipped",
     `A log at ${where} matched the oracle's event filter but could not be decoded with the ABI in this build, so it was not answered. The contract's ABI and this image are probably out of step. The user is refunded only by the one-hour timeout.`,
   ).catch((err) => console.error("sendAlert (undecodable log) failed:", describeError(err)));
-  return undefined;
 }
 
 /** The branch or metadata update event whose topic this is, or null. */
@@ -4096,7 +4240,7 @@ function directFeeEventOfTopic(topic) {
 
 /** A uint256 indexed topic as a decimal string, or undefined when it is not one. */
 function conversationOfTopic(topic) {
-  return typeof topic === "string" && /^0x[0-9a-fA-F]{64}$/.test(topic)
+  return typeof topic === "string" && BYTES32_HEX.test(topic)
     ? BigInt(topic).toString()
     : undefined;
 }
@@ -4432,6 +4576,7 @@ module.exports = {
   encryptSymmetrically,
   decryptSymmetrically,
   handleAndRecord,
+  alertDroppedRequest,
   flushDroppedRequestDigest,
   ensureOracleAuthorized,
   processPastEvents,

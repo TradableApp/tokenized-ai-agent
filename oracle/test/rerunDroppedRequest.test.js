@@ -553,7 +553,8 @@ describe("rerun-dropped-request script", () => {
       const { db, close } = await createOracleStateDb();
       try {
         const { runMain } = harness({
-          storeFor: (options) => realRuntime.createStateStore({ ...options, createDb: () => db }).store,
+          storeFor: (options) =>
+            realRuntime.createStateStore({ ...options, createDb: () => db }).store,
         });
 
         expect(await runMain()).to.equal(0);
@@ -566,7 +567,11 @@ describe("rerun-dropped-request script", () => {
           contractAddress: ethers.getAddress(AGENT),
         });
         const [claimed] = await oracleStore.claimDueJobs({ limit: 10, leaseMs: 1000 });
-        expect(claimed).to.include({ transactionHash: TX, logIndex: 2, eventName: "BranchRequested" });
+        expect(claimed).to.include({
+          transactionHash: TX,
+          logIndex: 2,
+          eventName: "BranchRequested",
+        });
         expect(isRerunJob(claimed)).to.equal(true);
       } finally {
         await close();
@@ -642,9 +647,16 @@ describe("rerun-dropped-request script", () => {
     });
 
     it("reads the chain id from the node on a network with none known", async () => {
-      const provider = { ...providerWith([branchLog()]), getNetwork: async () => ({ chainId: 31337n }) };
+      const provider = {
+        ...providerWith([branchLog()]),
+        getNetwork: async () => ({ chainId: 31337n }),
+      };
       const { calls, runMain } = harness({ provider });
-      const env = { ...ENV, NETWORK_NAME: "base-localnet", BASE_LOCALNET_RPC: "http://127.0.0.1:8545" };
+      const env = {
+        ...ENV,
+        NETWORK_NAME: "base-localnet",
+        BASE_LOCALNET_RPC: "http://127.0.0.1:8545",
+      };
 
       expect(await runMain(env)).to.equal(0);
       expect(calls.createStateStore[0].chainId).to.equal(31337);

@@ -16,17 +16,21 @@
  *  2. refuses unless the log was emitted by this agent and decodes as a BranchRequested or a
  *     MetadataUpdateRequested (the event name and block come from the chain, never from the
  *     command line);
- *  3. reads the oracle's record of applied branches and metadata updates, and queues nothing
- *     when the request is already done (a branch: its own record says it was submitted) or a
- *     later update of the same conversation was applied (a rename or delete);
+ *  3. reads the oracle's record of applied branches and metadata updates, by the oracle's own
+ *     rules (oracleState/branchRecord.js), and queues nothing when the request is already done
+ *     or a later update of the same conversation was applied (a rename or delete). A branch with
+ *     no record of its own whose new conversation was renamed later (how an older version left a
+ *     branch it submitted) is looked up on the chain: its ConversationBranched event means done;
  *  4. otherwise puts a pointer to the event in the oracle's retry queue (the oracle_state tables
- *     in the oracle's own database), or puts it back there when it had run out of retries.
+ *     in the oracle's own database), or puts it back there when it had run out of retries. A
+ *     pointer already waiting is marked, so its outcome is told too.
  *
- * Within a minute the oracle's retry pass reads the event from the chain again, checks again that
- * it is this agent's event of that kind at that position and that it was not done already, and
- * handles it. It then sends one "RESOLVED:" notice saying whether anything was done. Nothing
- * else reaches the oracle from here: the row is only a pointer, and the contracts stay the only
- * source of work.
+ * The oracle's retry pass, when it next runs and the row is due, reads the event from the chain
+ * again, checks again that it is this agent's event of that kind at that exact position and that
+ * it was not done already, and handles it. It then sends one "RESOLVED:" notice saying whether
+ * anything was done. If it fails, a notice says so at its first failure, and an alert when the
+ * oracle gives it up. Nothing else reaches the oracle from here: the row is only a pointer, and
+ * the contracts stay the only source of work.
  *
  * Usage (from oracle/; the settings come from the environment only):
  *   ENV_FILE=<the oracle's env file> node scripts/rerun-dropped-request.js --tx <hash> --log <n> --dry-run
@@ -35,20 +39,38 @@
  * Settings: NETWORK_NAME, that network's RPC setting (BASE_MAINNET_RPC, BASE_SEPOLIA_TESTNET_RPC
  * or BASE_LOCALNET_RPC), AI_AGENT_CONTRACT_ADDRESS, and the oracle's own database: either
  * POSTGRES_AGENT_DATABASE with the POSTGRES_* settings the oracle connects with, or POSTGRES_URL
- * naming that database. No setting's value is printed, and an error is printed as its
- * description (no address of a service).
+ * naming that database. EVENT_BATCH_SIZE, when set, bounds the block range of one log query, as
+ * for the oracle. No setting's value is printed, and an error is printed as its description (no
+ * address of a service).
  *
- * Exit codes: 0 = done (queued, or nothing to do and said so); 1 = a read or write failed;
- * 2 = refused (bad arguments, missing settings, or not an event this remedy is for).
+ * Exit codes: 0 = done (queued, or nothing to do and said so); 1 = a read or write failed (of the
+ * chain or of the database); 2 = refused (bad arguments, missing or unusable settings, or not an
+ * event this remedy is for).
  */
 
 const { ethers } = require("ethers");
 
-const { DIRECT_FEE_EVENTS, conversationIdOf } = require("../src/droppedRequestAlert");
-const { RPC_SETTING_NAMES, SAPPHIRE_NETWORKS } = require("../src/contractUtility");
+const {
+  BYTES32_HEX,
+  DIRECT_FEE_EVENTS,
+  conversationIdOf,
+  withinTime,
+} = require("../src/droppedRequestAlert");
+// Requiring contractUtility loads ENV_FILE and then .env.oracle into process.env, as the oracle
+// does, and learns the secret parts of the configured addresses, so that describeError removes
+// them. That happens here, when this file is loaded.
+const {
+  RPC_SETTING_NAMES,
+  isSapphireNetwork,
+  loadContractArtifact,
+} = require("../src/contractUtility");
 const { describeError } = require("../src/errorDescription");
-const { isLaterPosition } = require("../src/oracleState/store");
-const { branchRecordKey, isBranchRecorded } = require("../src/oracleState/branchRecord");
+const {
+  anyLogInRange,
+  branchStanding,
+  metadataStanding,
+} = require("../src/oracleState/branchRecord");
+const { CERT_KEY_PAIRS, REQUIRED_BASE_KEYS } = require("../src/postgresBootstrap");
 
 /** A request this script will not act on, or a run it cannot start; said in plain words. */
 class RerunRefusedError extends Error {
@@ -58,7 +80,6 @@ class RerunRefusedError extends Error {
   }
 }
 
-const TX_HASH = /^0x[0-9a-fA-F]{64}$/;
 const ADDRESS = /^0x[0-9a-fA-F]{40}$/;
 const WHOLE_NUMBER = /^(0|[1-9][0-9]*)$/;
 
@@ -85,7 +106,7 @@ function parseArgs(argv) {
       throw new RerunRefusedError(`Unexpected argument. ${USAGE}`);
     }
   }
-  if (typeof transactionHash !== "string" || !TX_HASH.test(transactionHash)) {
+  if (typeof transactionHash !== "string" || !BYTES32_HEX.test(transactionHash)) {
     throw new RerunRefusedError(`--tx must be a transaction hash (0x and 64 hex digits). ${USAGE}`);
   }
   if (
@@ -102,11 +123,32 @@ function present(value) {
   return typeof value === "string" && value.trim().length > 0;
 }
 
+// The oracle's own default for EVENT_BATCH_SIZE (aiAgentOracle.js).
+const DEFAULT_EVENT_BATCH_SIZE = 2000;
+
+function batchSizeFrom(value) {
+  const size = Number(value);
+  return Number.isInteger(size) && size > 0 ? size : DEFAULT_EVENT_BATCH_SIZE;
+}
+
 /**
- * What the script needs, read from `env`. A missing or malformed setting is refused by its name,
- * never its value.
+ * The POSTGRES_* settings the oracle needs to connect, as postgresBootstrap.js names them, that
+ * are missing from `env`.
+ */
+function missingPostgresSettings(env) {
+  const missing = REQUIRED_BASE_KEYS.filter((key) => !present(env[key]));
+  for (const [inlineKey, pathKey] of CERT_KEY_PAIRS) {
+    if (!present(env[inlineKey]) && !present(env[pathKey]))
+      missing.push(`${inlineKey} or ${pathKey}`);
+  }
+  return missing;
+}
+
+/**
+ * What the script needs, read from `env`, each value trimmed. A missing or malformed setting is
+ * refused by its name, never its value.
  *
- * @returns {{ networkName: string, rpcUrl: string, agentAddress: string,
+ * @returns {{ networkName: string, rpcUrl: string, agentAddress: string, batchSize: number,
  *   postgresUrl?: string, agentDatabase?: string }}
  */
 function settingsFromEnv(env) {
@@ -114,7 +156,7 @@ function settingsFromEnv(env) {
   if (!present(networkName) || !Object.hasOwn(RPC_SETTING_NAMES, networkName)) {
     throw new RerunRefusedError("NETWORK_NAME is missing or is not a network the oracle runs on.");
   }
-  if (SAPPHIRE_NETWORKS.has(networkName)) {
+  if (isSapphireNetwork(networkName)) {
     throw new RerunRefusedError(
       "NETWORK_NAME names a Sapphire network: this remedy is for the EVM agent only.",
     );
@@ -129,14 +171,21 @@ function settingsFromEnv(env) {
   }
   const settings = {
     networkName,
-    rpcUrl: env[rpcSetting],
+    rpcUrl: env[rpcSetting].trim(),
     agentAddress: agentAddress.trim(),
+    batchSize: batchSizeFrom(env.EVENT_BATCH_SIZE),
   };
   if (present(env.POSTGRES_AGENT_DATABASE)) {
+    const missing = missingPostgresSettings(env);
+    if (missing.length > 0) {
+      throw new RerunRefusedError(
+        `POSTGRES_AGENT_DATABASE is set, but these settings the oracle connects with are not: ${missing.join(", ")}.`,
+      );
+    }
     return { ...settings, agentDatabase: env.POSTGRES_AGENT_DATABASE.trim() };
   }
   if (present(env.POSTGRES_URL)) {
-    return { ...settings, postgresUrl: env.POSTGRES_URL };
+    return { ...settings, postgresUrl: env.POSTGRES_URL.trim() };
   }
   throw new RerunRefusedError(
     "No database is set: set POSTGRES_AGENT_DATABASE with the POSTGRES_* settings the oracle connects with, or POSTGRES_URL for the oracle's own database.",
@@ -166,6 +215,7 @@ async function rerunDroppedRequest({
   agentAddress,
   agentInterface,
   store,
+  batchSize = DEFAULT_EVENT_BATCH_SIZE,
 }) {
   let receipt;
   try {
@@ -214,19 +264,30 @@ async function rerunDroppedRequest({
   const conversationId = conversationIdOf(parsed.args);
   const result = { eventName, transactionHash, logIndex, blockNumber, conversationId };
 
-  // The oracle's record of what it applied, read by the same rules as the oracle
-  // (isAppliedBranch and isSupersededMetadataUpdate in aiAgentOracle.js).
+  // The oracle's record of what it applied, read by the oracle's own rules
+  // (oracleState/branchRecord.js).
   const position = { blockNumber, logIndex };
   if (eventName === "BranchRequested") {
     const newConversation = parsed.args[3].toString();
-    const own = await store.lastMetadataUpdate(branchRecordKey(newConversation));
-    const plain = await store.lastMetadataUpdate(newConversation);
-    if (isBranchRecorded({ own, plain, position })) return { ...result, outcome: "already-done" };
+    const { done } = await branchStanding({
+      readRecord: (key) => store.lastMetadataUpdate(key),
+      newConversationId: newConversation,
+      position,
+      findBranchOnChain: (fromBlock) =>
+        branchMinedSince({
+          provider,
+          agentAddress,
+          agentInterface,
+          newConversation,
+          fromBlock,
+          batchSize,
+        }),
+    });
+    if (done) return { ...result, outcome: "already-done" };
   } else {
-    const applied = await store.lastMetadataUpdate(conversationId);
-    if (applied && !isLaterPosition(position, applied)) {
-      const replaced = isLaterPosition(applied, position);
-      return { ...result, outcome: replaced ? "superseded" : "already-done" };
+    const standing = metadataStanding(await store.lastMetadataUpdate(conversationId), position);
+    if (standing) {
+      return { ...result, outcome: standing === "superseded" ? "superseded" : "already-done" };
     }
   }
 
@@ -241,11 +302,47 @@ async function rerunDroppedRequest({
   return { ...result, outcome };
 }
 
+/**
+ * Is there a ConversationBranched event of this agent for the new conversation, from `fromBlock`
+ * to the head? A read that fails is an Error (exit 1), described with no address.
+ */
+async function branchMinedSince({
+  provider,
+  agentAddress,
+  agentInterface,
+  newConversation,
+  fromBlock,
+  batchSize,
+}) {
+  try {
+    const head = Number(await provider.getBlockNumber());
+    const topics = agentInterface.encodeFilterTopics("ConversationBranched", [
+      null,
+      BigInt(newConversation),
+    ]);
+    return await anyLogInRange({
+      fromBlock,
+      toBlock: head,
+      batchSize,
+      readLogs: (from, to) =>
+        provider.getLogs({ address: agentAddress, topics, fromBlock: from, toBlock: to }),
+    });
+  } catch (error) {
+    throw new Error(
+      `Could not read the chain for the branch's ConversationBranched event: ${describeError(error)}`,
+    );
+  }
+}
+
+// What follows a row in the queue. No time is promised: the oracle handles it on its next retry
+// pass once the row is due.
+const WHAT_FOLLOWS =
+  "A RESOLVED notice follows when the oracle has handled it, and an alert if it fails.";
+
 const OUTCOME_TEXT = Object.freeze({
-  queued: "queued. The oracle's retry pass handles it within a minute and sends a RESOLVED notice.",
-  requeued:
-    "queued again after it had run out of retries. The oracle's retry pass handles it within a minute and sends a RESOLVED notice.",
-  "already-queued": "already waiting in the retry queue; nothing was changed.",
+  queued: `queued. The oracle's retry pass handles it on its next run. ${WHAT_FOLLOWS}`,
+  requeued: `queued again after it had run out of retries. The oracle's retry pass handles it on its next run. ${WHAT_FOLLOWS}`,
+  "already-queued": `already waiting in the retry queue, and now marked as asked to run again. It keeps its own schedule, which can be hours away after several failed attempts. ${WHAT_FOLLOWS}`,
   "already-done": "already done; nothing was queued.",
   superseded:
     "a later update of this conversation was applied, so this one is not; nothing was queued. Refund it if the user asks.",
@@ -278,57 +375,114 @@ function exitCodeFor(error) {
   return error instanceof RerunRefusedError ? 2 : 1;
 }
 
-async function main() {
-  const args = parseArgs(process.argv.slice(2));
-  // Loads ENV_FILE as the oracle does, and learns the secret parts of the configured addresses so
-  // that describeError removes them.
-  const { loadContractArtifact } = require("../src/contractUtility");
-  const { bootstrapPostgresFromEnv } = require("../src/postgresBootstrap");
-  const { CHAIN_IDS } = require("../src/oracleKeys");
-  const { createStateStore } = require("../src/oracleState/runtime");
+// How long the node is given to say its chain id, on a network with none known. ethers keeps
+// asking a node that does not answer, so the wait is bounded here.
+const NETWORK_TIMEOUT_MS = 15 * 1000;
 
-  const settings = settingsFromEnv(process.env);
+function defaultDeps() {
+  return {
+    createProvider: (rpcUrl, chainId) =>
+      chainId === undefined
+        ? new ethers.JsonRpcProvider(rpcUrl)
+        : new ethers.JsonRpcProvider(rpcUrl, chainId, { staticNetwork: true }),
+    bootstrapPostgresFromEnv: (options) =>
+      require("../src/postgresBootstrap").bootstrapPostgresFromEnv(options),
+    createStateStore: (options) => require("../src/oracleState/runtime").createStateStore(options),
+    loadContractArtifact,
+    networkTimeoutMs: NETWORK_TIMEOUT_MS,
+  };
+}
+
+/**
+ * The chain, the agent and the oracle's own state store, as the oracle reaches them: the store in
+ * the database the oracle keeps its state in (POSTGRES_AGENT_DATABASE through the POSTGRES_*
+ * settings, or POSTGRES_URL), scoped to the network's chain id and the agent's address.
+ * `bootstrapPostgresFromEnv` reads process.env, so `env` is process.env outside tests.
+ */
+async function contextFromEnv(env, deps) {
+  const { CHAIN_IDS } = require("../src/oracleKeys");
+  const settings = settingsFromEnv(env);
+
   const knownChainId = CHAIN_IDS[settings.networkName];
-  const provider = new ethers.JsonRpcProvider(
-    settings.rpcUrl,
-    knownChainId === undefined ? undefined : knownChainId,
-    knownChainId === undefined ? undefined : { staticNetwork: true },
-  );
-  const chainId = knownChainId ?? Number((await provider.getNetwork()).chainId);
-  const agentInterface = new ethers.Interface(loadContractArtifact("EVMAIAgent").abi);
-  const postgresUrl =
-    settings.postgresUrl ??
-    bootstrapPostgresFromEnv({ database: settings.agentDatabase, writeEnv: false });
-  const { store } = createStateStore({
+  const provider = deps.createProvider(settings.rpcUrl, knownChainId);
+  let chainId = knownChainId;
+  if (chainId === undefined) {
+    let network;
+    try {
+      network = await withinTime(Promise.resolve(provider.getNetwork()), deps.networkTimeoutMs);
+    } catch (error) {
+      throw new Error(`Could not read the chain id from the node: ${describeError(error)}`);
+    }
+    chainId = Number(network.chainId);
+  }
+
+  let postgresUrl = settings.postgresUrl;
+  if (postgresUrl === undefined) {
+    try {
+      postgresUrl = deps.bootstrapPostgresFromEnv({
+        database: settings.agentDatabase,
+        writeEnv: false,
+      });
+    } catch (error) {
+      throw new RerunRefusedError(
+        `The POSTGRES_* settings could not be used to connect: ${describeError(error)}`,
+      );
+    }
+  }
+  const { store } = deps.createStateStore({
     postgresUrl,
     chainId,
     contractAddress: settings.agentAddress,
   });
 
-  const result = await rerunDroppedRequest({
-    ...args,
+  return {
+    settings,
     provider,
-    agentAddress: settings.agentAddress,
-    agentInterface,
     store,
-  });
-  console.log(formatOutcome(result));
+    agentInterface: new ethers.Interface(deps.loadContractArtifact("EVMAIAgent").abi),
+  };
+}
+
+/**
+ * Runs the script. Gives back its exit code and never throws; prints only the outcome, or an
+ * error's description.
+ */
+async function main({
+  argv = process.argv.slice(2),
+  env = process.env,
+  deps = defaultDeps(),
+  out = console.log,
+  err = console.error,
+} = {}) {
+  try {
+    const args = parseArgs(argv);
+    const { settings, provider, store, agentInterface } = await contextFromEnv(env, deps);
+    const result = await rerunDroppedRequest({
+      ...args,
+      provider,
+      agentAddress: settings.agentAddress,
+      agentInterface,
+      store,
+      batchSize: settings.batchSize,
+    });
+    out(formatOutcome(result));
+    return 0;
+  } catch (error) {
+    err(describeError(error));
+    return exitCodeFor(error);
+  }
 }
 
 if (require.main === module) {
-  main().then(
-    () => process.exit(0),
-    (error) => {
-      console.error(describeError(error));
-      process.exit(exitCodeFor(error));
-    },
-  );
+  main().then((code) => process.exit(code));
 }
 
 module.exports = {
   RerunRefusedError,
+  contextFromEnv,
   exitCodeFor,
   formatOutcome,
+  main,
   parseArgs,
   rerunDroppedRequest,
   settingsFromEnv,

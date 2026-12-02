@@ -25,10 +25,11 @@
  *                                          (scripts/rerun-dropped-request.js): "queued" (no row:
  *                                          one is added, due now), "requeued" (an exhausted job
  *                                          is waiting again, due now, attempts cleared) or
- *                                          "already-queued" (a waiting job is left as it is);
- *                                          one statement on Postgres. A queued or requeued row
- *                                          is marked (isRerunJob, its error replaced by the
- *                                          mark) until it is done or exhausted again
+ *                                          "already-queued" (a waiting job is marked and keeps
+ *                                          its schedule and attempts); one statement on
+ *                                          Postgres. The row is marked in each case (isRerunJob,
+ *                                          its error replaced by the mark) until it is done or
+ *                                          exhausted again
  *   listExhaustedJobs()                  → the jobs given up on, for whoever follows them up
  *   countFailedJobs()                    → { pending, exhausted }
  *   lastMetadataUpdate(conversationId)   → { blockNumber, logIndex } of the newest metadata update
@@ -159,6 +160,14 @@ const RERUN_MARK = "[rerun requested]";
 /** Was this claimed job queued by an operator to run again? */
 function isRerunJob(job) {
   return typeof job?.lastError === "string" && job.lastError.startsWith(RERUN_MARK);
+}
+
+/**
+ * Was this claimed job queued to run again and not attempted since? Its error is the bare mark:
+ * a failed attempt writes its error after the mark.
+ */
+function isUnattemptedRerun(job) {
+  return job?.lastError === RERUN_MARK;
 }
 
 /** The error text a failed attempt leaves, keeping the re-run mark of a row that had it. */
@@ -318,8 +327,10 @@ function createPostgresStateStore({ db, chainId, contractAddress, now = () => ne
       const j = normalizeJob({ ...job, delayMs: 0 });
       const at = now();
       // One statement: a new row is added, a row given up on is put back, and a row still
-      // waiting keeps its schedule (the update's condition is false, so no row comes back).
-      // xmax is 0 on a row this statement inserted and not on one it updated.
+      // waiting is marked and keeps its schedule and attempts (a row being retried right now
+      // must not be handed out a second time). xmax is 0 on a row this statement inserted; the
+      // subquery reads the row as it was before this statement, which cannot see its own change.
+      const exhausted = sql`${jobs.status} = 'exhausted'`;
       const rows = await db
         .insert(jobs)
         .values({
@@ -338,18 +349,20 @@ function createPostgresStateStore({ db, chainId, contractAddress, now = () => ne
           target: [jobs.chainId, jobs.contractAddress, jobs.transactionHash, jobs.logIndex],
           set: {
             status: "pending",
-            attempts: 0,
-            nextAttemptAt: at,
+            attempts: sql`case when ${exhausted} then 0 else ${jobs.attempts} end`,
+            nextAttemptAt: sql`case when ${exhausted} then ${at} else ${jobs.nextAttemptAt} end`,
             lastError: RERUN_MARK,
             eventName: j.eventName,
             blockNumber: j.blockNumber,
             updatedAt: at,
           },
-          setWhere: eq(jobs.status, "exhausted"),
         })
-        .returning({ inserted: sql`(xmax = 0)` });
-      if (rows.length === 0) return "already-queued";
-      return rows[0].inserted === true ? "queued" : "requeued";
+        .returning({
+          inserted: sql`(xmax = 0)`,
+          was: sql`(select prior.status from ${jobs} as prior where prior.id = ${jobs.id})`,
+        });
+      if (rows[0]?.inserted === true) return "queued";
+      return rows[0]?.was === "exhausted" ? "requeued" : "already-queued";
     },
 
     async listExhaustedJobs() {
@@ -449,6 +462,31 @@ function createFileStateStore({ statePath, jobsPath, metadataPath, now = () => n
     const parsed = await readJson(jobsPath);
     if (!Array.isArray(parsed)) return [];
     // Entries written by an older oracle version have a different shape; they cannot be claimed.
+    return parsed.filter(
+      (job) => typeof job?.id === "string" && typeof job.transactionHash === "string",
+    );
+  }
+
+  // As readJobs, but a file that exists and cannot be parsed is an error, not an empty list: a
+  // write after it would lose every job in it. Used by requeueForRerun.
+  async function readJobsOrRefuse() {
+    let text;
+    try {
+      text = await fs.readFile(jobsPath, "utf-8");
+    } catch (error) {
+      if (error?.code === "ENOENT") return [];
+      throw error;
+    }
+    if (text.trim() === "") return [];
+    let parsed;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      throw new Error("The failed-jobs file cannot be parsed; nothing was written to it.");
+    }
+    if (!Array.isArray(parsed)) {
+      throw new Error("The failed-jobs file does not hold a list; nothing was written to it.");
+    }
     return parsed.filter(
       (job) => typeof job?.id === "string" && typeof job.transactionHash === "string",
     );
@@ -589,7 +627,7 @@ function createFileStateStore({ statePath, jobsPath, metadataPath, now = () => n
     async requeueForRerun(job) {
       const j = normalizeJob({ ...job, delayMs: 0 });
       return exclusive(async () => {
-        const list = await readJobs();
+        const list = await readJobsOrRefuse();
         const existing = list.find(
           (entry) => entry.transactionHash === j.transactionHash && entry.logIndex === j.logIndex,
         );
@@ -609,8 +647,12 @@ function createFileStateStore({ statePath, jobsPath, metadataPath, now = () => n
           await writeJobs(list);
           return "queued";
         }
-        if (existing.status !== "exhausted") return "already-queued";
         // The file backend rewrites its list in place (see updateJob); this is the same.
+        if (existing.status !== "exhausted") {
+          existing.lastError = RERUN_MARK;
+          await writeJobs(list);
+          return "already-queued";
+        }
         Object.assign(existing, {
           status: "pending",
           attempts: 0,
@@ -666,4 +708,5 @@ module.exports = {
   createPostgresStateStore,
   isLaterPosition,
   isRerunJob,
+  isUnattemptedRerun,
 };
