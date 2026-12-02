@@ -944,7 +944,11 @@ ENV_FILE=.env.oracle.<env> node scripts/rerun-dropped-request.js --tx <hash> --l
 (exit `2`) and touches nothing, since the loader would otherwise take a default file that may name
 another network or database. Before it reads the event, it prints what it acts on: the network,
 its chain id, the agent address and the database's name. Check them. It never prints a host, a
-user, a password, a connection string or the RPC address.
+user, a password, a connection string or the RPC address. A client certificate or key given inline
+in the `POSTGRES_*` settings is written to a fresh directory of that run under the system temp
+directory, readable by the owner only, and removed when the run ends (also when it is stopped with
+Ctrl-C, `SIGTERM` or `SIGHUP`; a `kill -9` leaves it, so remove `senseai-rerun-certs-*` from the
+temp directory by hand then).
 
 It reads the transaction's receipt from the chain and takes the log at that index. It refuses
 (exit `2`) unless that log was emitted by this agent and is a `BranchRequested` or a

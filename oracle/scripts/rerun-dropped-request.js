@@ -40,7 +40,10 @@
  *   ... --branch-not-submitted   (a branch over the lookup's bound, after the check by hand)
  *
  * ENV_FILE is required and must name a file that can be read. Before it reads the event, the
- * script prints the network, its chain id, the agent address and the database's name.
+ * script prints the network, its chain id, the agent address and the database's name. Any client
+ * certificate or key the POSTGRES_* settings give inline is written to a fresh directory of this
+ * run, readable by the owner only, and removed when the run ends, also on SIGINT, SIGTERM or
+ * SIGHUP.
  *
  * Settings: NETWORK_NAME, that network's RPC setting (BASE_MAINNET_RPC, BASE_SEPOLIA_TESTNET_RPC
  * or BASE_LOCALNET_RPC), AI_AGENT_CONTRACT_ADDRESS, and the oracle's own database: either
