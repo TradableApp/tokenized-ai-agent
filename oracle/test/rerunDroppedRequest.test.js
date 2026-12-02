@@ -3,10 +3,12 @@ const { ethers } = require("ethers");
 
 const { loadContractArtifact } = require("../src/contractUtility");
 const { createTempStateStore } = require("./helpers/tempStateStore");
+const { createOracleStateDb } = require("./helpers/oracleStateDb");
 const {
   RerunRefusedError,
   exitCodeFor,
   formatOutcome,
+  main,
   parseArgs,
   rerunDroppedRequest,
   settingsFromEnv,
@@ -37,10 +39,13 @@ const metadataLog = (options) =>
 const promptLog = (options) =>
   encodedLog("PromptSubmitted", [USER, 12n, 40n, 41n, "0x1234", "0x5678"], options);
 
-function providerWith(logs, { status = 1 } = {}) {
+function providerWith(logs, { status = 1, branchedLogs = [], getLogs } = {}) {
   return {
     getTransactionReceipt: async (hash) =>
       hash.toLowerCase() === TX ? { status, blockNumber: 500, logs } : null,
+    getBlockNumber: async () => 9000,
+    // The agent's ConversationBranched logs, for the one case the script asks the chain.
+    getLogs: getLogs ?? (async () => branchedLogs),
   };
 }
 
@@ -186,13 +191,23 @@ describe("rerun-dropped-request script", () => {
       expect(await store.countFailedJobs()).to.deep.equal({ pending: 1, exhausted: 0 });
     });
 
-    it("says so and changes nothing when the request is already waiting", async () => {
-      await run(providerWith([branchLog()]));
+    it("marks a request already waiting, so the operator is told when it is handled", async () => {
+      const { isRerunJob } = require("../src/oracleState/store");
+      await store.enqueueFailedJob({
+        transactionHash: TX,
+        logIndex: 2,
+        eventName: "BranchRequested",
+        blockNumber: 500,
+        delayMs: 0,
+      });
 
       const second = await run(providerWith([branchLog()]));
 
       expect(second.outcome).to.equal("already-queued");
       expect(await store.countFailedJobs()).to.deep.equal({ pending: 1, exhausted: 0 });
+      const [claimed] = await store.claimDueJobs({ limit: 1, leaseMs: 1000 });
+      expect(isRerunJob(claimed)).to.equal(true);
+      expect(formatOutcome(second)).to.include("RESOLVED");
     });
 
     it("writes nothing on a dry run", async () => {
@@ -228,10 +243,66 @@ describe("rerun-dropped-request script", () => {
       expect(result.outcome).to.equal("already-done");
     });
 
-    it("queues a branch when only a later rename of its new conversation was applied", async () => {
-      await store.recordMetadataUpdate({ conversationId: "13", blockNumber: 501, logIndex: 0 });
+    // An older version recorded a branch only under its new conversation's id; a later rename
+    // moved that record on. Then the chain decides: the branch's ConversationBranched event.
+    describe("a branch whose new conversation was renamed later, with no record of its own", () => {
+      beforeEach(async () => {
+        await store.recordMetadataUpdate({ conversationId: "13", blockNumber: 501, logIndex: 0 });
+      });
 
-      const result = await run(providerWith([branchLog()]));
+      it("queues it when the chain has no ConversationBranched event for it", async () => {
+        const asked = [];
+        const provider = providerWith([branchLog()], {
+          getLogs: async (filter) => {
+            asked.push(filter);
+            return [];
+          },
+        });
+
+        const result = await run(provider, { batchSize: 5000 });
+
+        expect(result.outcome).to.equal("queued");
+        const topics = agentInterface.encodeFilterTopics("ConversationBranched", [null, 13n]);
+        expect(asked.map(({ fromBlock, toBlock }) => [fromBlock, toBlock])).to.deep.equal([
+          [500, 5499],
+          [5500, 9000],
+        ]);
+        for (const filter of asked) {
+          expect(filter.address).to.equal(AGENT);
+          expect(filter.topics).to.deep.equal(topics);
+        }
+      });
+
+      it("queues nothing when the chain has its ConversationBranched event", async () => {
+        const result = await run(providerWith([branchLog()], { branchedLogs: [{}] }));
+
+        expect(result.outcome).to.equal("already-done");
+        expect(await store.countFailedJobs()).to.deep.equal({ pending: 0, exhausted: 0 });
+      });
+
+      it("fails as a read, not a refusal, when the chain cannot be read", async () => {
+        const provider = providerWith([branchLog()], {
+          getLogs: async () => {
+            throw new Error("request to https://rpc.example/v2/SECRETKEY failed");
+          },
+        });
+
+        const error = await refusal(run(provider));
+
+        expect(exitCodeFor(error)).to.equal(1);
+        expect(error.message).to.not.include("SECRETKEY");
+        expect(await store.countFailedJobs()).to.deep.equal({ pending: 0, exhausted: 0 });
+      });
+    });
+
+    it("does not ask the chain for a branch with no record at all", async () => {
+      const provider = providerWith([branchLog()], {
+        getLogs: async () => {
+          throw new Error("the chain was asked");
+        },
+      });
+
+      const result = await run(provider);
 
       expect(result.outcome).to.equal("queued");
     });
@@ -348,6 +419,27 @@ describe("rerun-dropped-request script", () => {
     });
   });
 
+  describe("what the operator is told", () => {
+    // A request queued here is handled by the oracle's retry pass when it next runs. The text
+    // promises the notices that follow, not a time.
+    it("promises a RESOLVED notice or an alert, and no time", () => {
+      for (const outcome of ["queued", "requeued", "already-queued"]) {
+        const text = formatOutcome({
+          outcome,
+          eventName: "BranchRequested",
+          transactionHash: TX,
+          logIndex: 2,
+          blockNumber: 500,
+          conversationId: "12",
+        });
+
+        expect(text, outcome).to.include("RESOLVED");
+        expect(text, outcome).to.include("alert");
+        expect(text, outcome).to.not.match(/within a minute/);
+      }
+    });
+  });
+
   describe("formatOutcome", () => {
     it("says what was done in one line per fact, with no setting in it", () => {
       const text = formatOutcome({
@@ -363,6 +455,199 @@ describe("rerun-dropped-request script", () => {
       expect(text).to.include(TX);
       expect(text).to.include("already done");
       expect(text).to.include("nothing was queued");
+    });
+  });
+
+  // main(): which database and which scope the script writes to, and what it prints and exits
+  // with. A row written anywhere else would be reported as queued and never claimed.
+  describe("main", () => {
+    const CERTS = {
+      POSTGRES_CLIENT_CERT_PATH: "/certs/client.crt",
+      POSTGRES_CLIENT_KEY_PATH: "/certs/client.key",
+      POSTGRES_SERVER_CA_CERT_PATH: "/certs/server-ca.crt",
+    };
+    const POSTGRES = {
+      POSTGRES_HOST: "10.1.2.3",
+      POSTGRES_PORT: "5432",
+      POSTGRES_DATABASE: "senseai",
+      POSTGRES_USER: "oracle",
+      POSTGRES_PASSWORD: "SECRETPASS",
+      ...CERTS,
+    };
+    const ENV = {
+      NETWORK_NAME: "baseSepolia",
+      BASE_SEPOLIA_TESTNET_RPC: " https://rpc.example/v2/SECRETKEY ",
+      AI_AGENT_CONTRACT_ADDRESS: AGENT,
+      POSTGRES_AGENT_DATABASE: "oracle_agent",
+      ...POSTGRES,
+    };
+    const ARGV = ["--tx", TX, "--log", "2"];
+
+    function harness({ provider = providerWith([branchLog()]), storeFor, bootstrap } = {}) {
+      const calls = { createProvider: [], bootstrap: [], createStateStore: [] };
+      const printed = { out: [], err: [] };
+      const deps = {
+        createProvider: (...args) => {
+          calls.createProvider.push(args);
+          return provider;
+        },
+        bootstrapPostgresFromEnv: (options) => {
+          calls.bootstrap.push(options);
+          if (bootstrap) return bootstrap(options);
+          return "postgresql://oracle@10.1.2.3:5432/oracle_agent";
+        },
+        createStateStore: (options) => {
+          calls.createStateStore.push(options);
+          return { store: storeFor ? storeFor(options) : store };
+        },
+        loadContractArtifact,
+        networkTimeoutMs: 50,
+      };
+      const runMain = (env = ENV, argv = ARGV) =>
+        main({
+          argv,
+          env,
+          deps,
+          out: (line) => printed.out.push(String(line)),
+          err: (line) => printed.err.push(String(line)),
+        });
+      return { calls, printed, runMain };
+    }
+
+    it("opens the oracle's own database, scoped to the network's chain id and the agent", async () => {
+      const { calls, runMain } = harness();
+
+      const code = await runMain();
+
+      expect(code).to.equal(0);
+      expect(calls.bootstrap).to.deep.equal([{ database: "oracle_agent", writeEnv: false }]);
+      expect(calls.createStateStore).to.have.lengthOf(1);
+      expect(calls.createStateStore[0]).to.include({
+        postgresUrl: "postgresql://oracle@10.1.2.3:5432/oracle_agent",
+        chainId: 84532,
+        contractAddress: AGENT,
+      });
+      expect(calls.createProvider[0][0]).to.equal("https://rpc.example/v2/SECRETKEY");
+    });
+
+    it("uses POSTGRES_URL as given, trimmed, when no agent database is named", async () => {
+      const { calls, runMain } = harness();
+      const env = {
+        NETWORK_NAME: "baseSepolia",
+        BASE_SEPOLIA_TESTNET_RPC: "https://rpc.example/v2/SECRETKEY",
+        AI_AGENT_CONTRACT_ADDRESS: AGENT,
+        POSTGRES_URL: " postgresql://oracle:SECRETPASS@10.1.2.3:5432/oracle_agent ",
+      };
+
+      expect(await runMain(env)).to.equal(0);
+
+      expect(calls.bootstrap).to.deep.equal([]);
+      expect(calls.createStateStore[0].postgresUrl).to.equal(
+        "postgresql://oracle:SECRETPASS@10.1.2.3:5432/oracle_agent",
+      );
+    });
+
+    it("writes a row the oracle claims, in the oracle's own scope", async () => {
+      const { createPostgresStateStore, isRerunJob } = require("../src/oracleState/store");
+      const realRuntime = require("../src/oracleState/runtime");
+      const { db, close } = await createOracleStateDb();
+      try {
+        const { runMain } = harness({
+          storeFor: (options) => realRuntime.createStateStore({ ...options, createDb: () => db }).store,
+        });
+
+        expect(await runMain()).to.equal(0);
+
+        // As aiAgentOracle.start builds it: the chain id from the provider (a bigint) and the
+        // contract's own address.
+        const oracleStore = createPostgresStateStore({
+          db,
+          chainId: 84532n,
+          contractAddress: ethers.getAddress(AGENT),
+        });
+        const [claimed] = await oracleStore.claimDueJobs({ limit: 10, leaseMs: 1000 });
+        expect(claimed).to.include({ transactionHash: TX, logIndex: 2, eventName: "BranchRequested" });
+        expect(isRerunJob(claimed)).to.equal(true);
+      } finally {
+        await close();
+      }
+    });
+
+    it("writes nothing and exits 0 on a dry run", async () => {
+      const { printed, runMain } = harness();
+
+      expect(await runMain(ENV, [...ARGV, "--dry-run"])).to.equal(0);
+
+      expect(printed.out.join("\n")).to.include("dry run");
+      expect(await store.countFailedJobs()).to.deep.equal({ pending: 0, exhausted: 0 });
+    });
+
+    it("exits 2 on bad arguments and on a request it refuses", async () => {
+      expect(await harness().runMain(ENV, ["--tx", "0x12"])).to.equal(2);
+      expect(await harness({ provider: providerWith([promptLog()]) }).runMain()).to.equal(2);
+    });
+
+    it("exits 2 and names the setting when a POSTGRES_* setting is missing", async () => {
+      const { calls, printed, runMain } = harness();
+
+      const code = await runMain({ ...ENV, POSTGRES_HOST: "" });
+
+      expect(code).to.equal(2);
+      expect(calls.bootstrap).to.deep.equal([]);
+      expect(printed.err.join("\n")).to.include("POSTGRES_HOST");
+      expect(printed.err.join("\n")).to.not.include("SECRETPASS");
+    });
+
+    it("exits 2 when the POSTGRES_* settings cannot be used", async () => {
+      const { printed, runMain } = harness({
+        bootstrap: () => {
+          throw new Error("POSTGRES_PORT is not a port");
+        },
+      });
+
+      expect(await runMain()).to.equal(2);
+      expect(printed.err.join("\n")).to.include("POSTGRES_PORT");
+    });
+
+    it("exits 1 with no address printed when the database cannot be reached", async () => {
+      const failing = {
+        lastMetadataUpdate: async () => {
+          throw new Error("connect ECONNREFUSED 10.1.2.3:5432");
+        },
+      };
+      const { printed, runMain } = harness({ storeFor: () => failing });
+
+      expect(await runMain()).to.equal(1);
+      const text = printed.err.join("\n");
+      expect(text).to.not.include("10.1.2.3");
+      expect(text).to.not.include("SECRETPASS");
+    });
+
+    // A network with no known chain id asks the node for it; a node that never answers must
+    // not hold the script for ever.
+    it("exits 1 with no address printed when the node does not give its chain id in time", async () => {
+      const provider = { ...providerWith([branchLog()]), getNetwork: () => new Promise(() => {}) };
+      const { calls, printed, runMain } = harness({ provider });
+      const env = {
+        ...ENV,
+        NETWORK_NAME: "base-localnet",
+        BASE_LOCALNET_RPC: "http://10.1.2.3:8545/SECRETKEY",
+      };
+
+      expect(await runMain(env)).to.equal(1);
+      expect(calls.createStateStore).to.deep.equal([]);
+      const text = printed.err.join("\n");
+      expect(text).to.not.include("SECRETKEY");
+      expect(text).to.not.include("10.1.2.3");
+    });
+
+    it("reads the chain id from the node on a network with none known", async () => {
+      const provider = { ...providerWith([branchLog()]), getNetwork: async () => ({ chainId: 31337n }) };
+      const { calls, runMain } = harness({ provider });
+      const env = { ...ENV, NETWORK_NAME: "base-localnet", BASE_LOCALNET_RPC: "http://127.0.0.1:8545" };
+
+      expect(await runMain(env)).to.equal(0);
+      expect(calls.createStateStore[0].chainId).to.equal(31337);
     });
   });
 });

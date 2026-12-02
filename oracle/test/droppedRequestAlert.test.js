@@ -5,6 +5,7 @@ const {
   conversationIdOf,
   droppedRequestAlert,
   isDirectFeeEvent,
+  rerunFailingNotice,
   resolvedRequestNotice,
 } = require("../src/droppedRequestAlert");
 
@@ -156,6 +157,23 @@ describe("droppedRequestAlert", () => {
       expect(notice.message).to.include("Outcome: not applied, a later update");
     });
 
+    // Only an outcome a handler is known to give is shown as one: a handler that gave nothing
+    // back must not read as done.
+    it("says the outcome is unknown when it is not one it knows, never done", () => {
+      for (const outcome of [undefined, null, "", "applied ", "done"]) {
+        const notice = resolvedRequestNotice({
+          eventName: "BranchRequested",
+          transactionHash: TX,
+          logIndex: 2,
+          conversationId: "5",
+          outcome,
+        });
+
+        expect(notice.message, String(outcome)).to.include("Outcome: unknown");
+        expect(notice.message, String(outcome)).to.not.include("Outcome: done");
+      }
+    });
+
     it("gives nothing for a prompt or a regeneration", () => {
       expect(
         resolvedRequestNotice({
@@ -167,6 +185,70 @@ describe("droppedRequestAlert", () => {
         }),
       ).to.equal(null);
     });
+  });
+});
+
+// The oracle reads the conversation of a log it cannot decode from its third topic (the second
+// indexed argument), and finds a branch's ConversationBranched event by its new conversation
+// id. Both depend on the agent's ABI, pinned here against the compiled artifact.
+describe("the agent's events, as this build's ABI has them", () => {
+  const { ethers } = require("ethers");
+  const { loadContractArtifact } = require("../src/contractUtility");
+  const agent = new ethers.Interface(loadContractArtifact("EVMAIAgent").abi);
+
+  it("indexes the conversation as the second argument of a branch and a metadata update", () => {
+    for (const name of ["BranchRequested", "MetadataUpdateRequested"]) {
+      const event = agent.getEvent(name);
+      expect(event.inputs[0].indexed, `${name} user`).to.equal(true);
+      expect(event.inputs[1].indexed, `${name} conversation`).to.equal(true);
+    }
+  });
+
+  it("has the topics the oracle matches", () => {
+    expect(agent.getEvent("MetadataUpdateRequested").topicHash).to.equal(
+      ethers.id("MetadataUpdateRequested(address,uint256,bytes,bytes)"),
+    );
+    expect(agent.getEvent("BranchRequested").topicHash).to.equal(
+      ethers.id("BranchRequested(address,uint256,uint256,uint256,bytes,bytes)"),
+    );
+  });
+
+  it("indexes the new conversation of ConversationBranched as its second argument", () => {
+    const event = agent.getEvent("ConversationBranched");
+    expect(event.inputs[1].name).to.equal("newConversationId");
+    expect(event.inputs[1].indexed).to.equal(true);
+  });
+});
+
+describe("rerunFailingNotice", () => {
+  // A request run again that fails is retried with a growing wait. The operator hears of the
+  // first failure at once, not only when the retries run out.
+  it("says a request run again failed once and what follows", () => {
+    const notice = rerunFailingNotice({
+      eventName: "BranchRequested",
+      transactionHash: TX,
+      logIndex: 2,
+      conversationId: "5",
+    });
+
+    expect(notice.title).to.match(/^WARNING: /);
+    expect(notice.title).to.include("branch");
+    expect(notice.message).to.include(`Transaction: ${TX}`);
+    expect(notice.message).to.include("Log index: 2");
+    expect(notice.message).to.include("Conversation: 5");
+    expect(notice.message).to.include("RESOLVED");
+    expect(notice.message).to.include("CRITICAL");
+  });
+
+  it("gives nothing for a prompt or a regeneration", () => {
+    expect(
+      rerunFailingNotice({
+        eventName: "PromptSubmitted",
+        transactionHash: TX,
+        logIndex: 2,
+        conversationId: "5",
+      }),
+    ).to.equal(null);
   });
 });
 
@@ -266,6 +348,64 @@ describe("bad-input dropped alerts, bounded in rate", () => {
 
     expect(message).to.not.include("rpc.example");
     expect(message).to.include("unknown");
+  });
+
+  it("ends a window that collected nothing, so the next drop is sent on its own", () => {
+    const { b, clock } = budget({ perWindow: 3 });
+    [1, 2, 3].forEach((n) => b.admit(request(n)));
+
+    clock.ms = HOUR;
+
+    expect(b.admit(request(4))).to.equal(true);
+  });
+
+  // A digest whose send failed keeps its requests for the next one.
+  describe("a digest that was not sent", () => {
+    it("gives its requests back, and the next digest lists them", () => {
+      const { b, clock } = budget({ perWindow: 0 });
+      [1, 2].forEach((n) => b.admit(request(n)));
+      clock.ms = HOUR;
+      const digest = b.takeDigest();
+
+      digest.restore();
+
+      expect(b.held()).to.equal(2);
+      expect(b.takeDigest(), "not again at once").to.equal(null);
+      b.admit(request(3));
+      clock.ms = 2 * HOUR;
+      const next = b.takeDigest();
+      for (const n of [1, 2, 3]) expect(next.message).to.include(txOf(n));
+      expect(next.message).to.include("3 more");
+    });
+
+    it("gives them back once only, within the same cap", () => {
+      const { b, clock } = budget({ perWindow: 0, maxListed: 2 });
+      [1, 2, 3].forEach((n) => b.admit(request(n)));
+      clock.ms = HOUR;
+      const digest = b.takeDigest();
+      b.admit(request(4));
+
+      digest.restore();
+      digest.restore();
+
+      expect(b.held()).to.equal(2);
+      clock.ms = 2 * HOUR;
+      const { message } = b.takeDigest();
+      expect(message).to.include("4 more");
+      expect(message).to.include("2 not listed");
+    });
+
+    it("keeps nothing once the digest was sent", () => {
+      const { b, clock } = budget({ perWindow: 0 });
+      b.admit(request(1));
+      clock.ms = HOUR;
+
+      expect(b.takeDigest()).to.not.equal(null);
+
+      expect(b.held()).to.equal(0);
+      clock.ms = 3 * HOUR;
+      expect(b.takeDigest()).to.equal(null);
+    });
   });
 
   it("gives up waiting on a send that does not settle in time", async () => {
