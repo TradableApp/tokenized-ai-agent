@@ -1131,10 +1131,11 @@ its storage client (both start before the lock); it serves no answers and stores
 - It needs a connection that keeps one server session for its whole life. A pooler in transaction
   mode (PgBouncer, or a managed pooler) in front of Postgres would defeat a session lock. None is
   used today: the oracle connects straight to the instance.
-- A process stops taking new work and sending once it knows the lock is gone, and it counts the
-  lock as gone before the database can free it (below), also after its event loop was stopped (a
-  suspended machine): work that was waiting is refused when it resumes. A session lock is not a
-  fencing token: a send already handed to the network is not recalled. The contract refuses a
+- A process stops taking new work and sending once it knows the lock is gone, and every send
+  starts at most 15 s after the sending of a check that found the lock held, at least 10 s before
+  the database could free it (below), also after its event loop was stopped (a suspended
+  machine). A session lock is still not a fencing token: work that runs longer than that once
+  started, or a send already handed to the network, is not recalled. The contract refuses a
   second answer to one prompt (`JobAlreadyFinalized`) and a second branch to one id; the cost is
   the model run.
 
@@ -1197,17 +1198,19 @@ of the one before), on the lock's connection, that its session still holds it, e
 - A check does not answer within 5 s: it checks once more at once, and the lock is lost if that one
   does not answer either. The last answered statement is sent at T; the next check is given up at
   T + 15 s and the second at T + 20 s.
-- The lease: the lock counts as held only until T + 20 s (10 + 5 + 5), on a monotonic clock, whether
-  or not the checks ran. A process whose event loop stopped (a suspended machine) finds the lease
-  lapsed when it resumes and stops, sending nothing that was waiting. The database can free the
-  lock no sooner than T + 25 s (25 s after the last packet it had from the holder).
+- Before each send and each save of the chain cursor: when the last check that found the lock
+  held was sent 15 s ago or more (10 + 5, on a monotonic clock), the process sends one check first,
+  with the same rules, and goes on only when it finds the lock held. A holder whose checks run on
+  time never pays for this. A process whose event loop stopped (a suspended machine) therefore
+  checks before it sends anything that was waiting; a stall alone is not a loss. The database can
+  free the lock no sooner than T + 25 s (25 s after the last packet it had from the holder).
 
 From the moment it knows, the process takes no new work and sends nothing: an event's handling and
 a retry stop with no alert and nothing queued or counted, and the chain cursor is not saved (by the
 poll loop, the catch-up or anything else), so the next holder resumes before the work this process
-could not finish. It raises `CRITICAL: Oracle lost its process lock` (with the kind of failure only,
-`lease-expired` among them) and, beside it, lets a transaction already being sent finish and record
-its outcome and flushes its error reports; all of that shares one 5 s bound, and then it exits with
+could not finish. It raises `CRITICAL: Oracle lost its process lock` (with the kind of failure
+only) and, beside it, lets a transaction already being sent finish and record its outcome and
+flushes its error reports; all of that shares one 5 s bound, and then it exits with
 status 1 (also when anything in between fails). So the process is gone by T + 25 s, no later than
 the database can free the lock, and a next holder still has to ask, connect and start its agent
 before it sends anything. A transaction still being sent after those 5 s is cut off by the exit; if it is mined, the next holder finds the

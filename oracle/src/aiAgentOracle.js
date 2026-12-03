@@ -332,8 +332,8 @@ function reportCursorWriteFailure(error, block) {
  * must resume from where the last finished work left the cursor, not past work this process could
  * not finish.
  */
-function mayWriteCursor(caller) {
-  if (lockHeld()) return true;
+async function mayWriteCursor(caller) {
+  if (await confirmLockHeld()) return true;
   console.warn(`[ProcessLock] ${caller} skipped: this process no longer holds the lock.`);
   return false;
 }
@@ -341,7 +341,7 @@ function mayWriteCursor(caller) {
 /** Move the cursor FORWARD. A lower block than the current one is ignored (never an error). */
 async function persistCursor(blockNumber) {
   const n = toCursorBlock(blockNumber, "persistCursor");
-  if (!mayWriteCursor("persistCursor")) return;
+  if (!(await mayWriteCursor("persistCursor"))) return;
 
   // Handlers finish out of order, so one can report an older block after the loop has moved on.
   if (lastProcessedBlockInMemory !== null && n < lastProcessedBlockInMemory) return;
@@ -358,7 +358,7 @@ async function persistCursor(blockNumber) {
 /** Move the cursor BACK. Only the reorg path may: the blocks it had passed no longer exist. */
 async function rewindCursor(blockNumber) {
   const n = toCursorBlock(blockNumber, "rewindCursor");
-  if (!mayWriteCursor("rewindCursor")) return;
+  if (!(await mayWriteCursor("rewindCursor"))) return;
   lastProcessedBlockInMemory = n;
 
   try {
@@ -589,11 +589,20 @@ function lockHeld() {
   return processLock === null || processLock.isHeld();
 }
 
+/**
+ * The same, but asks the lock's session first when its last check is stale (processLock.js,
+ * TIMINGS.freshMs): what a send and a cursor save ask. Costs nothing while the checks run on time.
+ */
+function confirmLockHeld() {
+  return processLock === null || processLock.confirmHeld();
+}
+
 // Transaction Mutex: Ensures we NEVER send 2 transactions simultaneously (prevents Nonce errors)
 // This implements the "Mutual Exclusion" pattern from the async-mutex docs.
 // Guarded: once this process knows the lock is gone, no new work runs under it, so it sends
-// nothing more in the seconds before it exits (work already inside runs to its end).
-const txMutex = guardMutex(new Mutex(), lockHeld);
+// nothing more in the seconds before it exits (work already inside runs to its end); and work
+// starts only after a check of the lock no older than TIMINGS.freshMs.
+const txMutex = guardMutex(new Mutex(), confirmLockHeld);
 
 // How long a transaction's receipt is waited for, inside the lock above, before the wait gives
 // up. Base makes a block every 2 s (Base Sepolia was measured at 200 ms), so a healthy network

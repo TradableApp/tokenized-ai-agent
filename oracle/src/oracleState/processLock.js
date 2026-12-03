@@ -21,15 +21,17 @@
  * - The holder checks every TIMINGS.probeMs that its session still holds it. When the connection
  *   ends, or a check (and the one more check after a check that did not answer) fails, the
  *   process is told (`onLost`) once; the oracle then exits.
- * - The holder counts the lock as held only for TIMINGS.leaseMs from the sending of the last
- *   statement its session answered. Past that, `isHeld()` is false and the loss is told, even
- *   when no check has run, as when the event loop was stopped: work that was waiting when the
- *   loop stopped is refused when it resumes.
+ * - Before work under the guarded mutex (every send) and before a cursor save, `confirmHeld()`
+ *   is asked. When the last check that found the lock held was sent under TIMINGS.freshMs ago it
+ *   answers at once and sends nothing; otherwise (the event loop was stopped, a check is late) it
+ *   sends a check first, with the same rules as the periodic one, and the work runs only when
+ *   that finds the lock held.
  *
  * What it guarantees: a process stops taking new work and sending once it knows the lock is gone,
- * and it counts the lock as gone before the database can free it for anyone else (TIMINGS). A
- * session lock is not a fencing token: a send already handed to the network, or one made by a
- * process whose clock does not advance while it is stopped, is not recalled.
+ * and every send starts no more than TIMINGS.freshMs after the sending of a check that found the
+ * lock held, at least 10 s before the database could free it for anyone else. A session lock is
+ * not a fencing token: work that runs longer than that once started, or a send already handed to
+ * the network, is not recalled.
  *
  * The file state backend (no database) takes no lock.
  */
@@ -77,14 +79,19 @@ const TIMINGS = Object.freeze({
   // has not answered in probeTimeoutMs is checked once more at once, for probeTimeoutMs again.
   probeMs: 10 * 1000,
   probeTimeoutMs: 5 * 1000,
-  // How long the lock counts as held after the sending of the last statement its session
-  // answered. The arithmetic that has to hold: that statement is sent at T. The next check is
-  // sent at T + 10 s and given up at T + 15 s; the one more check, sent at once, is given up at
-  // T + 20 s. So 10 + 5 + 5 = 20 s, and a holder whose checks run on time decides a loss no
-  // later than its lease ends. The database frees the lock no sooner than about 25 s after the
-  // last packet it received from this process (tcp_user_timeout), which is at T or later, and
-  // ends an idle session only after 60 s (idle_session_timeout): both later than T + 20 s.
-  leaseMs: 20 * 1000,
+  //
+  // The arithmetic that has to hold: the last statement the session answered is sent at T. The
+  // next check is sent at T + 10 s and given up at T + 15 s; the one more check, sent at once, is
+  // given up at T + 20 s, when the loss is told. The database frees the lock no sooner than about
+  // 25 s after the last packet it received from this process (tcp_user_timeout), which is at T
+  // or later, and ends an idle session only after 60 s (idle_session_timeout).
+  //
+  // How old that sending may be for work to start with no check of its own: 10 + 5 = 15 s. A
+  // holder whose checks run on time always has one sent within the last 10 s that answers within
+  // 5 s, so it never pays for a check here; older than that means the event loop was stopped or
+  // a check is late, and the work checks first. Work then starts at most T + 15 s, 10 s before
+  // the database could free the lock.
+  freshMs: 15 * 1000,
   connectTimeoutMs: 10 * 1000,
   // Longer than the server takes to drop a vanished holder (25 s, or 60 s through anything that
   // keeps its socket open) plus one ask, so a restart that finds the old session still there
@@ -93,8 +100,8 @@ const TIMINGS = Object.freeze({
   // While it still waits, the alert is sent again this often.
   alertRepeatMs: 60 * 60 * 1000,
   // From a loss to onLost (the oracle exits there): the alert and the drain (the send already
-  // under way, and the error report's flush) run side by side under this one bound. A loss is
-  // decided by T + 20 s (leaseMs), so the process is gone by T + 25 s: no later than the
+  // under way, and the error report's flush) run side by side under this one bound. The periodic
+  // check decides a loss by T + 20 s (above), so the process is gone by T + 25 s: no later than the
   // database can free the lock, and a next holder then still has to ask (every 10 s), connect,
   // and start its agent before it sends anything. Nothing new is taken or sent once the lock is
   // not held, so these seconds only let a send already under way record its outcome.
@@ -219,15 +226,17 @@ function processLockKey(chainId, agentAddress) {
 }
 
 /**
- * Wraps a mutex so its work runs only while `isHeld()` says the process lock is held: asked when
- * the work's turn comes, so work that was waiting when the lock went is refused too. Work already
- * inside runs to its end; `waitForUnlock` says when it has, and `isLocked` whether it is still running.
+ * Wraps a mutex so its work runs only while `isHeld()` (a boolean, or a promise of one, as the
+ * lock's `confirmHeld` gives) says the process lock is held: asked when the work's turn comes,
+ * inside the exclusive section, so work that was waiting when the lock went is refused too. Work
+ * already inside runs to its end; `waitForUnlock` says when it has, and `isLocked` whether it is
+ * still running.
  */
 function guardMutex(mutex, isHeld) {
   return {
     runExclusive(work) {
-      return mutex.runExclusive(() => {
-        if (!isHeld()) throw new ProcessLockLostError();
+      return mutex.runExclusive(async () => {
+        if (!(await isHeld())) throw new ProcessLockLostError();
         return work();
       });
     },
@@ -305,7 +314,7 @@ function createProcessLock({
   // When onLost itself fails, the process must still end: it no longer holds the lock.
   onLostFailed = () => process.exit(1),
   sleep,
-  // A monotonic clock: the lease must not move when the wall clock is set.
+  // A monotonic clock: how old a check is must not change when the wall clock is set.
   now = () => performance.now(),
   log = (line) => console.log(line),
 }) {
@@ -321,7 +330,7 @@ function createProcessLock({
   let asked = false;
   let lostTold = false;
   let heldClient = null;
-  // When the last statement the held session answered was sent (the lease runs from there).
+  // When the last statement the held session answered was sent (TIMINGS.freshMs counts from it).
   let answeredSentAt = 0;
 
   function sendAlert(title, message) {
@@ -353,7 +362,7 @@ function createProcessLock({
     ]);
   }
 
-  /** A statement on the held session; an answer renews the lease from the time it was sent. */
+  /** A statement on the held session; an answer counts from the time it was sent. */
   async function ask(client, text, values, { bound = false } = {}) {
     const sentAt = now();
     const query = client.query(text, values);
@@ -363,10 +372,7 @@ function createProcessLock({
   }
 
   function isHeld() {
-    if (!held) return false;
-    if (now() - answeredSentAt < TIMINGS.leaseMs) return true;
-    void lose("lease-expired");
-    return false;
+    return held;
   }
 
   function runDrain() {
@@ -419,30 +425,54 @@ function createProcessLock({
     }
   }
 
+  // The check under way, which every caller that asks meanwhile shares.
+  let checking = null;
+
+  /**
+   * A check, and one more at once after a check that did not answer (a slow moment on the
+   * database is not yet a loss; the bound in TIMINGS holds). True when the lock is held; the loss
+   * is told otherwise.
+   */
+  function checkHeld(client) {
+    if (checking) return checking;
+    const current = () => held && heldClient === client;
+    checking = (async () => {
+      let result = await checkOnce(client);
+      if (typeof result === "object" && current()) {
+        log(
+          `[ProcessLock] A check of the lock did not answer (${result.failed}); checking once more.`,
+        );
+        result = await checkOnce(client);
+      }
+      if (!current()) return false;
+      if (result === "held") return true;
+      void lose(result === "not-held" ? "not-held" : result.failed);
+      return false;
+    })().finally(() => {
+      checking = null;
+    });
+    return checking;
+  }
+
+  /**
+   * Whether the lock is held, checked first when the last check that found it held was sent
+   * TIMINGS.freshMs ago or more. Gives a boolean when no check is needed, a promise otherwise.
+   */
+  function confirmHeld() {
+    if (!held) return false;
+    if (now() - answeredSentAt < TIMINGS.freshMs) return true;
+    return checkHeld(heldClient);
+  }
+
   async function probeLoop(client) {
     const current = () => held && heldClient === client && !closed;
     // Each check is sent TIMINGS.probeMs after the one before was sent, however long that took.
     let lastSentAt = answeredSentAt;
     while (current()) {
       await sleepHolding(Math.max(0, lastSentAt + TIMINGS.probeMs - now()));
-      // A check that wakes after the lease has lapsed (the event loop was stopped) is not sent:
-      // isHeld() tells the loss.
-      if (!current() || !isHeld()) return;
-      lastSentAt = now();
-      let result = await checkOnce(client);
-      if (typeof result === "object" && current() && isHeld()) {
-        // One check that did not answer is not yet a loss (a slow moment on the database): one
-        // more at once, still inside the lease (TIMINGS).
-        log(
-          `[ProcessLock] A check of the lock did not answer (${result.failed}); checking once more.`,
-        );
-        lastSentAt = now();
-        result = await checkOnce(client);
-      }
       if (!current()) return;
-      if (result === "held") continue;
-      await lose(result === "not-held" ? "not-held" : result.failed);
-      return;
+      lastSentAt = now();
+      if (!(await checkHeld(client))) return;
     }
   }
 
@@ -606,7 +636,7 @@ function createProcessLock({
     }
   }
 
-  return { acquire, isHeld, close };
+  return { acquire, isHeld, confirmHeld, close };
 }
 
 module.exports = {
