@@ -122,8 +122,10 @@ const SQLSTATE = /^[0-9A-Z]{5}$/;
 // Failures that say the server could not be reached, or is starting or stopping: the process
 // waits and asks again. Node's system error codes for a connection that could not be made or was
 // cut (Node.js, "Common system errors"); PostgreSQL class 08 "Connection Exception", 57P01
-// admin_shutdown, 57P02 crash_shutdown, 57P03 cannot_connect_now and 53300 too_many_connections
-// (PostgreSQL, Appendix A "Error Codes"). Every other coded failure is a fault in the settings
+// admin_shutdown, 57P02 crash_shutdown, 57P03 cannot_connect_now, class 53 "Insufficient
+// Resources" (53300 too_many_connections among them) and 57014 query_canceled, which the
+// connection's statement_timeout raises on an overloaded server (PostgreSQL, Appendix A "Error
+// Codes"). Every other coded failure is a fault in the settings
 // (class 28 invalid authorization, 3D000 invalid_catalog_name, 42501 insufficient_privilege, a
 // certificate the TLS layer refuses, a certificate file that cannot be read, a connection string
 // that does not parse) and fails the start.
@@ -140,7 +142,9 @@ const NETWORK_ERROR_CODES = new Set([
   "EAI_AGAIN",
   "ENOTFOUND",
 ]);
-const NETWORK_SQLSTATES = new Set(["57P01", "57P02", "57P03", "53300"]);
+const NETWORK_SQLSTATES = new Set(["57P01", "57P02", "57P03", "57014"]);
+// SQLSTATE classes, by their first two characters, that wait.
+const NETWORK_SQLSTATE_CLASSES = new Set(["08", "53"]);
 // node-postgres's own errors for a connection that ended, or did not answer in time, carry no
 // code (pg 8.17 lib/client.js): these words are matched, never printed.
 const NETWORK_MESSAGES = new Set([
@@ -190,7 +194,7 @@ function isNetworkFailure(error) {
   const code = readCode(error);
   if (typeof code === "string" && code.length > 0) {
     if (NETWORK_ERROR_CODES.has(code) || NETWORK_SQLSTATES.has(code)) return true;
-    return SQLSTATE.test(code) && code.startsWith("08");
+    return SQLSTATE.test(code) && NETWORK_SQLSTATE_CLASSES.has(code.slice(0, 2));
   }
   let message;
   try {
@@ -479,7 +483,10 @@ function createProcessLock({
   async function applySettings(client) {
     // Settings whose statement the server itself refused (it answered with an error code).
     const refusedByServer = [];
+    // A session that ends meanwhile is a loss (lose() has run): nothing more is sent on it.
+    const stillHeld = () => held && heldClient === client;
     for (const [name, value] of SESSION_SETTINGS) {
+      if (!stillHeld()) return;
       try {
         await ask(client, SET_SETTING_SQL, [name, value]);
       } catch (error) {
@@ -488,6 +495,7 @@ function createProcessLock({
         log(`[ProcessLock] The database did not take ${name} (${kind}) on the lock connection.`);
       }
     }
+    if (!stillHeld()) return;
     // Whether each is in force is read back: an answer that timed out may still have been
     // applied, and only what is in force bounds the takeover.
     let notInForce;
@@ -505,7 +513,7 @@ function createProcessLock({
       log(`[ProcessLock] Could not read back the lock connection settings (${errorKind(error)}).`);
       notInForce = refusedByServer;
     }
-    if (notInForce.length > 0) {
+    if (notInForce.length > 0 && stillHeld()) {
       tellReport("setting-refused");
       sendAlert(
         "WARNING: Oracle lock takeover may take longer than documented",
@@ -515,8 +523,9 @@ function createProcessLock({
   }
 
   /**
-   * One ask. Gives back { outcome: "taken" }, { outcome: "held-elsewhere" }, or
-   * { outcome: "unreachable" | "config", kind }.
+   * One ask. Gives back { outcome: "taken" }, { outcome: "held-elsewhere" },
+   * { outcome: "unreachable" | "config", kind }, or { outcome: "lost" } when the lock was taken
+   * and its session ended while the settings were applied (the loss is being told).
    */
   async function attempt() {
     const failed = (error) => ({
@@ -548,6 +557,7 @@ function createProcessLock({
       heldClient = client;
       answeredSentAt = sentAt;
       await applySettings(client);
+      if (!held || heldClient !== client) return { outcome: "lost" };
       return { outcome: "taken" };
     }
     client.end().catch(() => {});
@@ -580,6 +590,12 @@ function createProcessLock({
 
     while (!closed) {
       const result = await attempt();
+      if (result.outcome === "lost") {
+        // Taken and lost before it was ever held for work: the loss handling (alert, drain,
+        // onLost, which ends the process) is under way, and its wait keeps the process alive.
+        // The start does not go on.
+        await new Promise(() => {});
+      }
       if (result.outcome === "taken") {
         const waited = firstRefusedAt === null ? 0 : now() - firstRefusedAt;
         log(
