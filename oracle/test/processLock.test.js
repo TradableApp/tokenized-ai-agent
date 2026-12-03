@@ -31,6 +31,8 @@ const CHAIN_ID = 84532;
 const AGENT = "0x4a0C7e5807f9174499a8F56F2C69c61b39a4c64D";
 const OTHER_AGENT = "0x36ec08471f2b995024967204d7542713cfaf5fa4";
 const SECOND = 1000;
+// The server drops a holder that went silent this long after the last packet it received from it.
+const TCP_USER_TIMEOUT_MS = Number(Object.fromEntries(SESSION_SETTINGS).tcp_user_timeout);
 
 function codedError(message, code) {
   const error = new Error(message);
@@ -48,6 +50,8 @@ function createFakeServer({
   connectError = null,
   tryLockError = null,
   endHangs = false,
+  // Called as each setting arrives, before it is applied: a test can end the session there.
+  onSet = () => {},
 } = {}) {
   const locks = new Map();
   const sessions = [];
@@ -84,6 +88,8 @@ function createFakeServer({
         if (session.hanging) return new Promise(() => {});
         if (text === SET_SETTING_SQL) {
           const [name, value] = values;
+          onSet(session, name);
+          if (session.ended) throw codedError("Connection terminated unexpectedly");
           if (refuseSettings.includes(name)) {
             throw codedError(`permission denied to set parameter "${name}"`, "42501");
           }
@@ -325,12 +331,14 @@ describe("processLock", () => {
       // for 5 s: the holder stops 10 + 5 + 5 = 20 s after its last good check at the latest,
       // before the server frees the lock 25 s after it.
       expect(TIMINGS.probeMs + 2 * TIMINGS.probeTimeoutMs).to.equal(20 * SECOND);
-      expect(TIMINGS.probeMs + 2 * TIMINGS.probeTimeoutMs).to.be.lessThan(25 * SECOND);
+      expect(TIMINGS.probeMs + 2 * TIMINGS.probeTimeoutMs).to.be.lessThan(TCP_USER_TIMEOUT_MS);
       // A live holder is never idle near the server's 60 s.
       expect(TIMINGS.probeMs).to.be.lessThan(60 * SECOND);
       // From a vanished holder to the next holder: 25 s for the server, at most 10 s to the next
       // ask and 10 s to connect: 45 s.
-      expect(25 * SECOND + TIMINGS.retryMs + TIMINGS.connectTimeoutMs).to.equal(45 * SECOND);
+      expect(TCP_USER_TIMEOUT_MS + TIMINGS.retryMs + TIMINGS.connectTimeoutMs).to.equal(
+        45 * SECOND,
+      );
     });
 
     it("still holds the lock when the server refuses a setting, warns once and logs what is in force", async () => {
@@ -373,6 +381,58 @@ describe("processLock", () => {
 
       expect(alert.calls).to.have.lengthOf(0);
       await lock.close();
+    });
+
+    it("does not count as holding when the session ends while its settings are applied", async () => {
+      const server = createFakeServer({
+        onSet: (session, name) => {
+          if (name === "tcp_keepalives_count") server.terminate(session);
+        },
+      });
+      const clock = createClock();
+      const { lock, alert, lost, reports, lines } = makeLock(server, clock);
+
+      const taking = tracked(lock.acquire());
+      await clock.advance(30 * SECOND);
+
+      expect(taking.settled, "the start does not go on").to.equal(false);
+      expect(lock.isHeld()).to.equal(false);
+      expect(await lock.confirmHeld()).to.equal(false);
+      expect(lost).to.deep.equal(["57P01"]);
+      expect(reports).to.deep.equal(["lost"]);
+      expect(titles(alert)).to.deep.equal(["CRITICAL: Oracle lost its process lock"]);
+      expect(lines.some((line) => line.includes("Holding the lock"))).to.equal(false);
+      // Nothing more is sent on the ended session, and no new one is opened.
+      const session = server.sessions[0];
+      expect(session.queries.slice(-1)).to.deep.equal([SET_SETTING_SQL]);
+      expect(server.sessions).to.have.lengthOf(1);
+    });
+
+    it("sends no RESOLVED notice when the session it waited for ends while its settings are applied", async () => {
+      const server = createFakeServer({
+        onSet: (session, name) => {
+          if (session.id > 1 && name === "tcp_keepalives_idle") server.terminate(session);
+        },
+      });
+      const clock = createClock();
+      const first = makeLock(server, clock);
+      await first.lock.acquire();
+      const second = makeLock(server, clock);
+      const waiting = tracked(second.lock.acquire());
+      // Past the waiting alert: asks at 0, 10, …, 100 s.
+      await clock.advance(100 * SECOND);
+      expect(titles(second.alert)).to.have.lengthOf(1);
+
+      await first.lock.close();
+      await clock.advance(30 * SECOND);
+
+      expect(waiting.settled).to.equal(false);
+      expect(second.lock.isHeld()).to.equal(false);
+      expect(second.lost).to.have.lengthOf(1);
+      expect(titles(second.alert)).to.deep.equal([
+        "CRITICAL: Another session holds this oracle's process lock",
+        "CRITICAL: Oracle lost its process lock",
+      ]);
     });
 
     it("never sets anything on a refused ask, and warns once, when it finally holds", async () => {
@@ -536,6 +596,11 @@ describe("processLock", () => {
       ["08006", codedError("connection failure", "08006")],
       ["57P03", codedError("the database system is starting up", "57P03")],
       ["53300", codedError("too many connections", "53300")],
+      // Class 53 "Insufficient Resources" and 57014 query_canceled: an overloaded server.
+      ["53100", codedError("could not extend file: No space left on device", "53100")],
+      ["53200", codedError("out of memory", "53200")],
+      ["53400", codedError("configuration limit exceeded", "53400")],
+      ["57014", codedError("canceling statement due to statement timeout", "57014")],
       // node-postgres's own errors for a connection that ended or timed out carry no code.
       ["a dropped connection", codedError("Connection terminated unexpectedly")],
       ["a connect timeout", codedError("timeout expired")],
@@ -608,6 +673,21 @@ describe("processLock", () => {
         expect(server.sessions).to.have.lengthOf(0);
       });
     }
+
+    it("waits and asks again when the server cancels the lock statement (statement timeout)", async () => {
+      const server = createFakeServer({
+        tryLockError: () => codedError("canceling statement due to statement timeout", "57014"),
+      });
+      const clock = createClock();
+      const { lock } = makeLock(server, clock);
+      const waiting = tracked(lock.acquire());
+
+      await clock.advance(30 * SECOND);
+
+      expect(waiting.settled).to.equal(false);
+      expect(server.sessions.length).to.be.greaterThan(1);
+      await lock.close();
+    });
 
     it("fails the start when the lock statement itself is refused for want of a privilege", async () => {
       const server = createFakeServer({
@@ -1007,14 +1087,14 @@ describe("processLock", () => {
       // last answered check is never 10 + 5 = 15 s old while it runs on time: it pays nothing.
       expect(TIMINGS.freshMs).to.equal(TIMINGS.probeMs + TIMINGS.probeTimeoutMs);
       expect(TIMINGS.freshMs).to.equal(15 * SECOND);
-      // Work starts at most 15 s after a check that found the lock held was sent; the server can
-      // free it no sooner than 25 s after that sending (tcp_user_timeout): 10 s still to run.
-      expect(25 * SECOND - TIMINGS.freshMs).to.equal(10 * SECOND);
-      // The periodic check decides a loss by 10 + 5 + 5 = 20 s after its last answered send, and
-      // the process is told at most 5 s later: 25 s, no later than the server can free the lock.
-      expect(TIMINGS.probeMs + 2 * TIMINGS.probeTimeoutMs + TIMINGS.lostWaitMs).to.equal(
-        25 * SECOND,
-      );
+      // Work starts under the transaction mutex at most 15 s after a check that found the lock
+      // held was sent; a holder that went silent is dropped by the server no sooner than 25 s
+      // after that sending (tcp_user_timeout): 10 s still to run.
+      expect(TCP_USER_TIMEOUT_MS - TIMINGS.freshMs).to.equal(10 * SECOND);
+      // The periodic check decides a loss by 10 + 5 + 5 = 20 s after its last answered send,
+      // before the server would drop a silent holder. The process then exits within 5 s.
+      expect(TIMINGS.probeMs + 2 * TIMINGS.probeTimeoutMs).to.be.lessThan(TCP_USER_TIMEOUT_MS);
+      expect(TIMINGS.lostWaitMs).to.equal(5 * SECOND);
     });
   });
 
