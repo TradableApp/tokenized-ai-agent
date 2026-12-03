@@ -218,7 +218,9 @@ async function settleAll(tasks, log) {
   const thrown = failures.find(({ reason }) => isLockLost(reason)) ?? failures[0];
   for (const failure of failures) {
     if (failure === thrown || isLockLost(failure.reason)) continue;
-    log.error(`[Poll] Another event of the same pass also failed: ${describeError(failure.reason)}`);
+    log.error(
+      `[Poll] Another event of the same pass also failed: ${describeError(failure.reason)}`,
+    );
   }
   throw thrown.reason;
 }
