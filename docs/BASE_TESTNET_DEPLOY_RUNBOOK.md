@@ -343,7 +343,10 @@ transfer or whose balances rebase is not supported.
      paid on the new pair and the oracle cannot read it, so it waits unanswered until it is
      refunded); `VITE_THE_GRAPH_API_URL`, the query URL of the new pair's subgraph deployment (the
      old one indexes the old pair: its conversations would be read into the new pair's store, and
-     the new pair's answers would never appear); and `VITE_REASONING_STREAM_URL`, when the build
+     the new pair's answers would never appear; the `sense-ai-e2e` testnet settings sync writes
+     this setting into the dApp's testnet settings from its own `TESTNET_GRAPH_URL_DAPP`, so on a
+     machine that runs that sync, set the URL there, as its `docs/TESTNET_RUN.md` says, or a
+     value set by hand is replaced at the next sync); and `VITE_REASONING_STREAM_URL`, when the build
      shows the live reasoning stream, the stream of the oracle that serves the new pair. The dApp
      keeps one local database per agent (`SenseAI:<chainId>:<agent address>`), so a user's first
      visit on the new build starts a new local store and syncs the new pair's history; the old
@@ -361,7 +364,9 @@ transfer or whose balances rebase is not supported.
      (`firebase deploy --only functions:default:submitAiFeedback`) and `firestore.rules`
      (`firebase deploy --only firestore:rules`). The testnet build's project (`--project local`)
      is deployed from the `dev` branch, the mainnet build's (`--project prod`) from the `prod`
-     branch, once the change has been promoted to it. Read
+     branch, once the change has been promoted to it. Pull that branch first and deploy from a
+     clean checkout of it: `firebase deploy` publishes the rules file as it is on disk, so a
+     checkout that is behind publishes old rules. Read
      the deployed rules back before publishing a build.
    - **The testnet faucet** (test networks only): `requestTestTokens` in the `Tradable`
      repository's functions, deployed to the sandbox project only, sends the token its functions
@@ -615,55 +620,35 @@ ciphertext only.
   failures (`failures`; each kind is also logged at most once an hour), and frames and answers
   the buffer refused (`refusedAppends`, `refusedOpens`).
 
-#### Load check: an unauthenticated flood (Phase 0)
+#### What the stream server bounds
 
-The stream server runs in the oracle's own process, beside the work that answers paid prompts,
-and anyone can connect to it without a proof. It bounds what such a caller can hold with Node's
-own limits (`httpLimitsFor` in `streamServer.js`, `SOCKET_BUDGET` in `streamConfig.js`):
+The stream server runs in the oracle's own process, beside the work that answers paid prompts.
+It bounds what any caller can hold with Node's own limits (`httpLimitsFor` in `streamServer.js`,
+`SOCKET_BUDGET` in `streamConfig.js`):
 
 - a socket budget of 768 for readers and everyone else together (an assumed descriptor limit of
   1024 less 256 kept for the oracle's own sockets and files); sockets past it are closed on
   arrival, before any parsing, and counted (`refusedSockets`). Readers are capped separately,
   after the proof, at `STREAM_MAX_CONN_TOTAL` (200; at most 256);
 - every answer but an admitted stream (refusals, preflight, `/health`, unknown paths) closes its
-  socket, and a socket that has not sent complete headers, nothing at all included, is closed
-  within 5.5 s; so a caller without a proof holds a place for at most about 5.5 s and must keep
-  reopening sockets to hold many;
+  socket, and a socket that has not sent complete headers is closed within 5.5 s;
 - 31 requests per socket and 4 s for an idle keep-alive socket after an admitted stream ends.
 
-A caller with a valid proof is bounded per answer: at most `STREAM_MAX_CONN_PER_ANSWER` readers
+A reader with a valid proof is bounded per answer: at most `STREAM_MAX_CONN_PER_ANSWER` readers
 at once, and each run of an answer may be replayed in full 8 times; past that a replay larger
 than 16 KiB is refused with 429 (`Retry-After: 5`), while a reconnect that needs only the tail is
 always served. A replay is written 64 KiB at a time, with the event loop let run between slices.
 
-There is no per-address limit, on purpose: the reader's address is never read, and behind the
-proxy every caller may share one address. Nothing that uses this port decides the oracle's
-liveness: no compose file has a healthcheck (they restart only on exit), so a full pool cannot
-get the oracle restarted mid-answer. A healthcheck added later must not use the public port.
+No limit is per address: the reader's address is never read, and behind the proxy every caller
+may share one. Nothing that uses this port decides the oracle's liveness: no compose file has a
+healthcheck (they restart only on exit). A healthcheck added later must not use the public
+port.
 
-Two numbers this rests on are not known yet and are measured here: the container's descriptor
-limit, and what the ROFL proxy in front of the server limits (connections per client and in all,
-request rate, how long it keeps a slow or idle client), since the proxy decides how much of this
-an outside caller can reach. The Phase 0 load check must include, against the real proxy URL:
-
-- [ ] `ulimit -n` inside the oracle's container. If it is below 1024, or far above it, change
-      `ASSUMED_DESCRIPTOR_LIMIT` in `streamConfig.js` to match.
-- [ ] The proxy's own connection limits: how many connections it opens to port 8787 at once, from
-      one client and in all, whether it queues or refuses past that, and whether it closes idle
-      and half-sent clients itself. Record them here.
-- [ ] A flood of connections well past 768 (idle ones, half-sent requests, and requests with a
-      wrong proof) while prompts are answered: prompt answer times and the heartbeat's
-      `blockLag` stay as without the flood, existing readers keep receiving frames, a reader with
-      a valid proof gets in within a few seconds of the flood easing, and
-      `stream.server.refusedSockets` climbs.
-- [ ] A valid-proof replay loop: one wallet's proof for a long finished answer, requested again
-      and again from several sockets during its grace period. After the eighth full replay of
-      the run, further full replays get 429; prompt answer times and `blockLag` stay as without
-      the loop.
-- [ ] The oracle's descriptor use stays well below the container's limit throughout (no
-      `EMFILE` in the log; the RPC and database connections keep working).
-- [ ] If prompt handling slows, record it: the next step is moving the server off the
-      oracle's event loop (a worker thread), not a per-address limit.
+The load check that reads these bounds on a rented machine (the container's descriptor limit,
+the proxy's own limits, answer times and `blockLag` under load) is part of the run day; its
+checklist and readings are kept in `sense-ai-e2e` (`docs/BASE_SEPOLIA_VERIFICATION.md`). If
+`ulimit -n` inside the oracle's container is below 1024, or far above it, change
+`ASSUMED_DESCRIPTOR_LIMIT` in `streamConfig.js` to match.
 
 ---
 
@@ -751,8 +736,11 @@ answer: no duplicate, no lost job. Sequence: **submit → marker → restart →
    SMOKE_SUBMITTED_FILE=/tmp/smoke-submitted.json \
    SMOKE_TIMEOUT_MS=900000 \
    SMOKE_SETTLE_MS=120000 \
+   SMOKE_ESCROW_ADDRESS=0x… SMOKE_AGENT_ADDRESS=0x… SMOKE_TOKEN_ADDRESS=0x… \
+   SMOKE_ORACLE_PUBLIC_KEY=0x04… \
    SMOKE_PRIVATE_KEY=0x… bun run smoke:base-testnet
    ```
+   The four pair settings are required on every run, as in §6 above.
    `SMOKE_TIMEOUT_MS` is the answer-wait budget (positive whole number, default 300000; a decimal or
    exponent form such as `300000.5` or `3e5`, accepted before this check existed, is now refused
    at startup). A restart
@@ -1246,7 +1234,7 @@ time out. Stop the stray oracle.
 Sapphire **testnet** machines are `playground_short` (~1 h) and cannot host a multi-day
 soak, so the full-stack verification runs the **Base Sepolia** oracle config on a **Sapphire
 mainnet** machine under the `base-mainnet` deployment. The `*:sepolia-on-mainnet` scripts
-exist for exactly this: they read `.env.base-testnet` / `compose.base-testnet.yaml` but
+exist for exactly this: they read `oracle/.env.oracle.base-testnet` / `compose.base-testnet.yaml` but
 target the `base-mainnet` app. Rules that fell out of doing it:
 
 - **Build with `rofl:build:sepolia-on-mainnet`, never `rofl:build:base-mainnet`** for this
