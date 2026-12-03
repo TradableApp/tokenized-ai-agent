@@ -800,7 +800,7 @@ describe("aiAgentOracle", function () {
     it("saves no cursor when the lock's check before the save finds it gone", async () => {
       const oracle = loadOracle({ postgresUrl: LOCK_DB_URL });
       await oracle.start();
-      expect(await stateStore.loadCursor()).to.equal(10000);
+      expect(await stateStore.loadCursor()).to.equal(9999);
       confirmAnswer = false;
       confirmCalls = 0;
 
@@ -808,7 +808,7 @@ describe("aiAgentOracle", function () {
       await oracle.rewindCursor(5000);
 
       expect(confirmCalls).to.equal(2);
-      expect(await stateStore.loadCursor()).to.equal(10000);
+      expect(await stateStore.loadCursor()).to.equal(9999);
     });
 
     it("saves no cursor once the lock is gone, from the scan or anywhere else", async () => {
@@ -816,16 +816,16 @@ describe("aiAgentOracle", function () {
       await oracle.start();
       // What the start itself alerted (the key publish on these stubs) is not under test here.
       stubs["./alerting"].sendAlert.resetHistory();
-      // The start's catch-up ends at the head the provider stub gives: 10,000.
-      expect(await stateStore.loadCursor()).to.equal(10000);
+      // The start's catch-up ends one block behind the head the provider stub gives (10,000): 9,999.
+      expect(await stateStore.loadCursor()).to.equal(9999);
       lockHeld = false;
 
       await oracle.persistCursor(20000);
       await oracle.rewindCursor(5000);
       await oracle.processPastEvents(10001, 10010);
 
-      expect(await stateStore.loadCursor()).to.equal(10000);
-      expect(oracle.getLastProcessedBlock()).to.equal(10000);
+      expect(await stateStore.loadCursor()).to.equal(9999);
+      expect(oracle.getLastProcessedBlock()).to.equal(9999);
       expect(criticalAlerts()).to.deep.equal([]);
     });
   });
