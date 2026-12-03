@@ -396,6 +396,9 @@ describe("aiAgentOracle", function () {
     let lockOptions;
     let acquire;
     let lockHeld;
+    // What the lock's own check before a send says; null: the same as lockHeld.
+    let confirmAnswer;
+    let confirmCalls;
     let recordAnswerActivity;
     let savedPostgresUrl;
 
@@ -440,7 +443,15 @@ describe("aiAgentOracle", function () {
           ...realProcessLock,
           createProcessLock: (options) => {
             lockOptions = options;
-            return { acquire, isHeld: () => lockHeld, close: async () => {} };
+            return {
+              acquire,
+              isHeld: () => lockHeld,
+              confirmHeld: async () => {
+                confirmCalls += 1;
+                return confirmAnswer ?? lockHeld;
+              },
+              close: async () => {},
+            };
           },
         },
         "./agentSchemaMigrator": {
@@ -512,6 +523,8 @@ describe("aiAgentOracle", function () {
       order = [];
       lockOptions = undefined;
       lockHeld = true;
+      confirmAnswer = null;
+      confirmCalls = 0;
       acquire = async () => {
         order.push("lock");
       };
@@ -759,6 +772,43 @@ describe("aiAgentOracle", function () {
 
       expect(order).to.not.include("retry");
       expect(await stateStore.countFailedJobs()).to.deep.equal({ pending: 1, exhausted: 0 });
+    });
+
+    it("sends nothing when the lock's check before the send finds it gone", async () => {
+      const oracle = loadOracle({ postgresUrl: LOCK_DB_URL, mockAi: true });
+      await oracle.start();
+      // What the start itself alerted (the key publish on these stubs) is not under test here.
+      stubs["./alerting"].sendAlert.resetHistory();
+      // The process still thinks it holds the lock; the check made before the send says not.
+      confirmAnswer = false;
+      confirmCalls = 0;
+      const { contract } = stubs["./contractUtility"].initializeOracle();
+
+      const thrown = await oracle
+        .handleAndRecord("PromptSubmitted", oracle.handlePrompt, ...promptArgs(), promptEvent())
+        .then(
+          () => null,
+          (error) => error,
+        );
+
+      expect(thrown).to.be.instanceOf(ProcessLockLostError);
+      expect(confirmCalls, "the send asked first").to.be.at.least(1);
+      expect(contract.submitAnswer.called, "nothing is sent").to.equal(false);
+      expect(criticalAlerts()).to.deep.equal([]);
+    });
+
+    it("saves no cursor when the lock's check before the save finds it gone", async () => {
+      const oracle = loadOracle({ postgresUrl: LOCK_DB_URL });
+      await oracle.start();
+      expect(await stateStore.loadCursor()).to.equal(10000);
+      confirmAnswer = false;
+      confirmCalls = 0;
+
+      await oracle.persistCursor(20000);
+      await oracle.rewindCursor(5000);
+
+      expect(confirmCalls).to.equal(2);
+      expect(await stateStore.loadCursor()).to.equal(10000);
     });
 
     it("saves no cursor once the lock is gone, from the scan or anywhere else", async () => {

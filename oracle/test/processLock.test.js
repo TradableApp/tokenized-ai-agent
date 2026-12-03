@@ -873,7 +873,7 @@ describe("processLock", () => {
     });
   });
 
-  describe("the lease", () => {
+  describe("the check before a send", () => {
     async function holding() {
       const server = createFakeServer();
       const clock = createClock();
@@ -881,52 +881,107 @@ describe("processLock", () => {
       await made.lock.acquire();
       const session = server.sessions[0];
       session.sleep = clock.sleep;
-      return { server, clock, ...made, session };
+      const mutex = guardMutex(new Mutex(), made.lock.confirmHeld);
+      const probes = () => session.queries.filter((q) => q === PROBE_SQL).length;
+      return { server, clock, ...made, session, mutex, probes };
     }
 
-    it("is not held once nothing on its session has answered for 20 s, though no check has run (a stalled event loop)", async () => {
-      const { clock, lock, lost, alert, reports, session } = await holding();
-      const mutex = guardMutex(new Mutex(), lock.isHeld);
+    it("runs the work with no extra check while the last answered check is under 15 s old", async () => {
+      const { clock, mutex, probes, lost } = await holding();
 
-      // The lock statement was sent at 0 s and answered. The event loop then stops: time passes
-      // and no sleep wakes. 19.999 s after that send it is still held.
-      clock.jump(20 * SECOND - 1);
+      // The periodic check sent at 10 s answers. 14.999 s after that send the time is fresh.
+      await clock.advance(10 * SECOND);
+      expect(probes()).to.equal(1);
+      clock.jump(15 * SECOND - 1);
+
+      expect(await mutex.runExclusive(async () => "sent")).to.equal("sent");
+      expect(probes(), "no check of its own").to.equal(1);
+      expect(lost).to.deep.equal([]);
+    });
+
+    it("checks once when the time is 15 s old, runs the work when the lock is held, and is fresh again", async () => {
+      const { clock, lock, mutex, probes, lost } = await holding();
+
+      // The lock statement was sent at 0 s; the event loop stops and no periodic check runs.
+      clock.jump(15 * SECOND);
+
+      expect(await mutex.runExclusive(async () => "sent")).to.equal("sent");
+      expect(probes(), "one check before the work").to.equal(1);
+      // That check, sent at 15 s, answered: the next work at 15 s needs none.
+      expect(await mutex.runExclusive(async () => "sent again")).to.equal("sent again");
+      expect(probes()).to.equal(1);
       expect(lock.isHeld()).to.equal(true);
-      // At 20 s (TIMINGS.leaseMs) it is not, and queued work is refused when its turn comes.
-      clock.jump(1);
-      expect(lock.isHeld()).to.equal(false);
-      const refused = await mutex.runExclusive(async () => "sent").catch((error) => error);
-      expect(refused).to.be.instanceOf(ProcessLockLostError);
+      expect(lost).to.deep.equal([]);
+    });
 
+    it("never runs the work when the check finds the lock gone, and tells the loss once", async () => {
+      const { server, clock, mutex, probes, lost, alert, reports } = await holding();
+      clock.jump(15 * SECOND);
+      server.locks.clear();
+      const ran = [];
+
+      // Two pieces of work wait their turn; one check answers for both.
+      const results = await Promise.all([
+        mutex.runExclusive(async () => ran.push("first")).catch((error) => error),
+        mutex.runExclusive(async () => ran.push("second")).catch((error) => error),
+      ]);
       await clock.settle();
-      expect(lost).to.deep.equal(["lease-expired"]);
+
+      expect(results[0]).to.be.instanceOf(ProcessLockLostError);
+      expect(results[1]).to.be.instanceOf(ProcessLockLostError);
+      expect(ran).to.deep.equal([]);
+      expect(probes()).to.equal(1);
+      expect(lost).to.deep.equal(["not-held"]);
       expect(titles(alert)).to.deep.equal(["CRITICAL: Oracle lost its process lock"]);
       expect(reports).to.deep.equal(["lost"]);
-      expect(session.ended, "the held connection is closed").to.equal(true);
     });
 
-    it("is renewed from the time each answered check was sent", async () => {
-      const { clock, lock, lost } = await holding();
+    it("checks once more when its check does not answer, and refuses when that one does not either", async () => {
+      const { server, clock, mutex, probes, lost, session } = await holding();
+      clock.jump(15 * SECOND);
+      server.partition(session);
+      const ran = [];
 
-      // The check sent at 10 s answers: held until 10 + 20 = 30 s.
-      await clock.advance(10 * SECOND);
-      clock.jump(20 * SECOND - 1);
-      expect(lock.isHeld(), "29.999 s").to.equal(true);
-      clock.jump(1);
-      expect(lock.isHeld(), "30 s").to.equal(false);
-      await clock.settle();
-      expect(lost).to.deep.equal(["lease-expired"]);
+      const work = tracked(mutex.runExclusive(async () => ran.push("sent")));
+      // The check sent at 15 s is given up at 20 s; one more is sent at once. The periodic check
+      // that wakes on the way joins it rather than sending its own.
+      await clock.advance(5 * SECOND);
+      expect(probes()).to.equal(2);
+      expect(work.settled).to.equal(false);
+      // That one is given up at 25 s: the work is refused and the loss told.
+      await clock.advance(5 * SECOND);
+
+      expect(work.error).to.be.instanceOf(ProcessLockLostError);
+      expect(ran).to.deep.equal([]);
+      expect(probes()).to.equal(2);
+      expect(lost).to.deep.equal(["probe-timeout"]);
     });
 
-    it("sends no check after a stall that outlasted it, and stops", async () => {
-      const { clock, lost, session } = await holding();
+    it("runs the work when the check after a slow one answers", async () => {
+      const { clock, mutex, probes, lost, session } = await holding();
+      clock.jump(15 * SECOND);
+      // Its check takes 7 s: given up at 20 s; the one more check answers at once.
+      session.slowNextProbeMs = 7 * SECOND;
 
-      // The loop stops for 25 s; the check due at 10 s then wakes at 25 s.
+      const work = tracked(mutex.runExclusive(async () => "sent"));
+      await clock.advance(5 * SECOND);
+
+      expect(work.settled).to.equal(true);
+      expect(work.error).to.equal(null);
+      expect(probes()).to.equal(2);
+      expect(lost).to.deep.equal([]);
+    });
+
+    it("does not count a stalled event loop as a loss: the next check decides", async () => {
+      const { clock, lock, probes, lost } = await holding();
+
+      // The loop stops for 25 s; the periodic check due at 10 s then wakes and is sent.
       clock.jump(25 * SECOND);
       await clock.advance(0);
 
-      expect(session.queries.filter((q) => q === PROBE_SQL)).to.have.lengthOf(0);
-      expect(lost).to.deep.equal(["lease-expired"]);
+      expect(probes()).to.equal(1);
+      expect(lock.isHeld()).to.equal(true);
+      expect(lost).to.deep.equal([]);
     });
 
     it("sends each check 10 s after the one before was sent, however long that one took", async () => {
@@ -947,17 +1002,19 @@ describe("processLock", () => {
       await lock.close();
     });
 
-    it("pins the lease and the stop inside the server's own bound (values only)", () => {
-      // Checks are sent every 10 s; one that does not answer in 5 s is checked once more, for 5 s:
-      // 10 + 5 + 5 = 20 s from the last answered send.
-      expect(TIMINGS.leaseMs).to.equal(TIMINGS.probeMs + 2 * TIMINGS.probeTimeoutMs);
-      expect(TIMINGS.leaseMs).to.equal(20 * SECOND);
-      // From the loss to onLost at most 5 s, so the process is gone by 20 + 5 = 25 s after its
-      // last answered send: no later than the server's tcp_user_timeout (25 s) can free the lock,
-      // and well before idle_session_timeout (60 s).
-      expect(TIMINGS.lostWaitMs).to.equal(5 * SECOND);
-      expect(TIMINGS.leaseMs + TIMINGS.lostWaitMs).to.equal(25 * SECOND);
-      expect(TIMINGS.leaseMs + TIMINGS.lostWaitMs).to.be.at.most(25 * SECOND);
+    it("pins the bounds against the server's own (values only)", () => {
+      // A healthy holder's check is sent every 10 s and answers within 5 s, so the time of its
+      // last answered check is never 10 + 5 = 15 s old while it runs on time: it pays nothing.
+      expect(TIMINGS.freshMs).to.equal(TIMINGS.probeMs + TIMINGS.probeTimeoutMs);
+      expect(TIMINGS.freshMs).to.equal(15 * SECOND);
+      // Work starts at most 15 s after a check that found the lock held was sent; the server can
+      // free it no sooner than 25 s after that sending (tcp_user_timeout): 10 s still to run.
+      expect(25 * SECOND - TIMINGS.freshMs).to.equal(10 * SECOND);
+      // The periodic check decides a loss by 10 + 5 + 5 = 20 s after its last answered send, and
+      // the process is told at most 5 s later: 25 s, no later than the server can free the lock.
+      expect(TIMINGS.probeMs + 2 * TIMINGS.probeTimeoutMs + TIMINGS.lostWaitMs).to.equal(
+        25 * SECOND,
+      );
     });
   });
 
