@@ -481,5 +481,54 @@ describe("eventPoller — one pass of the poll loop", () => {
       expect(() => poller({ confirmationBlocks: 1.5 })).to.throw(/confirmationBlocks/);
       expect(() => poller({ confirmationBlocks: "2" })).to.throw(/confirmationBlocks/);
     });
+
+    it("reads nothing on a chain younger than the depth", () => {
+      // Head 5, depth 10: settled head max(0, 5 - 10) = 0, not past the cursor 0.
+      head = 5;
+      const p = settledPoller({ startBlock: 0, confirmationBlocks: 10 });
+
+      return p.tick().then(() => {
+        expect(queryEvents.called).to.equal(false);
+        expect(persistCursor.called).to.equal(false);
+        expect(rewindCursor.called).to.equal(false);
+        expect(p.cursor()).to.equal(0);
+      });
+    });
+
+    describe("held back by the depth on a network that mines only for a transaction", () => {
+      const heldLines = () =>
+        log.warn.args.map((args) => args.join(" ")).filter((line) => line.includes("settle"));
+
+      it("says once that it is waiting, when asked to", async () => {
+        // Head 115, cursor 100, depth 20: settled 95 is not past the cursor, though the head is.
+        head = 115;
+        const p = settledPoller({ warnWhenHeld: true });
+
+        await p.tick();
+        await p.tick();
+
+        expect(heldLines()).to.have.lengthOf(1);
+        expect(heldLines()[0]).to.include("EVENT_CONFIRMATION_BLOCKS");
+        expect(queryEvents.called).to.equal(false);
+      });
+
+      it("says nothing when not asked to", async () => {
+        head = 115;
+        const p = settledPoller();
+
+        await p.tick();
+
+        expect(heldLines()).to.deep.equal([]);
+      });
+
+      it("says nothing while the head itself has not passed the cursor", async () => {
+        // Head 100 at cursor 100: nothing new on the chain, so nothing is being held back.
+        const p = settledPoller({ warnWhenHeld: true });
+
+        await p.tick();
+
+        expect(heldLines()).to.deep.equal([]);
+      });
+    });
   });
 });

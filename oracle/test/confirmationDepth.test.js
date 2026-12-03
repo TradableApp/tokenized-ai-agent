@@ -3,16 +3,22 @@
 const { expect } = require("chai");
 
 const {
+  DEFAULT_CONFIRMATION_BLOCKS,
   MAX_CONFIRMATION_BLOCKS,
   confirmationBlocksFromEnv,
   confirmationBlocksProblem,
+  confirmationDepthLine,
   defaultConfirmationBlocks,
+  isMinedOnDemand,
+  resolveConfirmationDepth,
   settledHead,
 } = require("../src/confirmationDepth");
+const { SUPPORTED_NETWORKS } = require("../src/contractUtility");
 
 describe("confirmationDepth — how far below the head the oracle reads", () => {
   describe("the default for each network", () => {
-    // About 2 s of chain on each deployed network; 0 where blocks are mined only on demand.
+    // About 2 s of chain on the Base networks, one block (the least) on Sapphire, and 0 where
+    // blocks are mined only on demand.
     it("holds back 1 block on Base mainnet (2 s blocks: 2 s)", () => {
       expect(defaultConfirmationBlocks("base")).to.equal(1);
     });
@@ -88,6 +94,77 @@ describe("confirmationDepth — how far below the head the oracle reads", () => 
 
       expect(problem).to.include("EVENT_CONFIRMATION_BLOCKS");
       expect(problem).not.to.match(/rpc\.example|pass|key/);
+    });
+  });
+
+  describe("every supported network has its own row", () => {
+    it("lists exactly the networks the oracle can be started on", () => {
+      // A network added to the RPC list without a row here would quietly get the unknown
+      // network's default.
+      expect(Object.keys(DEFAULT_CONFIRMATION_BLOCKS).sort()).to.deep.equal(
+        [...SUPPORTED_NETWORKS].sort(),
+      );
+    });
+  });
+
+  describe("a value that start-up validation did not see", () => {
+    for (const value of ["301", "abc", "-1"]) {
+      it(`throws for ${value} rather than using the default, naming the setting and not the value`, () => {
+        let thrown;
+        try {
+          confirmationBlocksFromEnv({ NETWORK_NAME: "baseSepolia", EVENT_CONFIRMATION_BLOCKS: value });
+        } catch (error) {
+          thrown = error;
+        }
+
+        expect(thrown, "no fallback to the default").to.be.an("error");
+        expect(thrown.message).to.include("EVENT_CONFIRMATION_BLOCKS");
+        expect(thrown.message).not.to.include(value);
+      });
+    }
+  });
+
+  describe("which depth is in force, and why", () => {
+    it("says the setting when it is set", () => {
+      const depth = resolveConfirmationDepth({ value: "20", networkName: "baseSepolia" });
+
+      expect(depth).to.deep.equal({ blocks: 20, fromSetting: true });
+      expect(confirmationDepthLine(depth, "baseSepolia")).to.equal(
+        "[Poll] Confirmation depth: 20 blocks (EVENT_CONFIRMATION_BLOCKS)",
+      );
+    });
+
+    it("says the network's default when it is not", () => {
+      const depth = resolveConfirmationDepth({ value: undefined, networkName: "baseSepolia" });
+
+      expect(depth).to.deep.equal({ blocks: 10, fromSetting: false });
+      expect(confirmationDepthLine(depth, "baseSepolia")).to.equal(
+        "[Poll] Confirmation depth: 10 blocks (default for baseSepolia)",
+      );
+    });
+
+    it("names no network it does not list", () => {
+      const depth = resolveConfirmationDepth({ value: "", networkName: "https://rpc.example/key" });
+
+      expect(confirmationDepthLine(depth, "https://rpc.example/key")).to.equal(
+        "[Poll] Confirmation depth: 10 blocks (default for an unlisted network)",
+      );
+    });
+
+    it("says 1 block, not 1 blocks", () => {
+      expect(confirmationDepthLine({ blocks: 1, fromSetting: false }, "base")).to.equal(
+        "[Poll] Confirmation depth: 1 block (default for base)",
+      );
+    });
+  });
+
+  describe("networks that mine a block only for a transaction", () => {
+    it("are the two local networks", () => {
+      expect(isMinedOnDemand("base-localnet")).to.equal(true);
+      expect(isMinedOnDemand("sapphire-localnet")).to.equal(true);
+      for (const network of ["base", "baseSepolia", "sapphire", "sapphire-testnet", "mars"]) {
+        expect(isMinedOnDemand(network), network).to.equal(false);
+      }
     });
   });
 

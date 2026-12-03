@@ -394,7 +394,25 @@ describe("E2E: Oracle Event Listener", function () {
     });
   });
 
+  /**
+   * A confirmation depth of 1 block for the start-up cases below, set here so neither the
+   * network these tests run on nor a developer's own settings file decides their numbers.
+   */
+  function withDepthOfOneBlock() {
+    let depthBefore;
+    beforeEach(() => {
+      depthBefore = process.env.EVENT_CONFIRMATION_BLOCKS;
+      process.env.EVENT_CONFIRMATION_BLOCKS = "1";
+    });
+    afterEach(() => {
+      if (depthBefore === undefined) delete process.env.EVENT_CONFIRMATION_BLOCKS;
+      else process.env.EVENT_CONFIRMATION_BLOCKS = depthBefore;
+    });
+  }
+
   describe("Oracle State Persistence", function () {
+    withDepthOfOneBlock();
+
     it("resumes from lastProcessedBlock after simulated restart, avoiding duplicate processing", async function () {
       process.env.EVENT_BATCH_SIZE = "10000";
       mockedOracleComponents.contract.isOracle.resolves(true);
@@ -406,8 +424,7 @@ describe("E2E: Oracle Event Listener", function () {
 
       await aiAgentOracle.start();
 
-      // The stored cursor is the settled head: 10000 less the default confirmation depth of 1
-      // block on the network these tests run on (confirmationDepth.js) = 9999.
+      // The stored cursor is the settled head: 10000 less the depth of 1 set above = 9999.
       expect(await stateStore.loadCursor()).to.equal(9999);
 
       // Simulate restart: the second start reads back what the first one stored
@@ -425,6 +442,8 @@ describe("E2E: Oracle Event Listener", function () {
   });
 
   describe("Oracle Start Lifecycle", function () {
+    withDepthOfOneBlock();
+
     beforeEach(() => {
       process.env.EVENT_BATCH_SIZE = "10000";
       mockedOracleComponents.contract.isOracle.resolves(true);
@@ -441,7 +460,7 @@ describe("E2E: Oracle Event Listener", function () {
 
       // start() chose its store through createStateStore (no Postgres configured here, so the
       // file backend) and caught the cursor up to the settled head before polling: 10000 less
-      // the default confirmation depth of 1 block on this network (confirmationDepth.js).
+      // the depth of 1 set above.
       expect(stubs["./oracleState/runtime"].createStateStore.calledOnce).to.be.true;
       expect(await stateStore.loadCursor()).to.equal(9999);
     });
@@ -452,8 +471,7 @@ describe("E2E: Oracle Event Listener", function () {
 
       await aiAgentOracle.start();
 
-      // From the block after the stored one to the settled head, 10000 - 1 (this network's
-      // default confirmation depth).
+      // From the block after the stored one to the settled head, 10000 - 1 (the depth set above).
       const queryFilterCall = mockedOracleComponents.contract.queryFilter.firstCall;
       expect(queryFilterCall.args[1]).to.equal(9001);
       expect(queryFilterCall.args[2]).to.equal(9999);
@@ -468,7 +486,7 @@ describe("E2E: Oracle Event Listener", function () {
 
       await aiAgentOracle.start();
 
-      // Rewound to the settled head: 10000 less this network's default confirmation depth of 1.
+      // Rewound to the settled head: 10000 less the depth of 1 set above.
       expect(await stateStore.loadCursor()).to.equal(9999);
       expect(aiAgentOracle.getLastProcessedBlock()).to.equal(9999);
     });
@@ -481,7 +499,7 @@ describe("E2E: Oracle Event Listener", function () {
       await aiAgentOracle.start();
 
       // The look-back is the escrow's one-hour refund window: 3,600 s / 2 s = 1,800 blocks, up to
-      // the settled head 10000 - 1 (this network's default confirmation depth).
+      // the settled head 10000 - 1 (the depth set above).
       const queryFilterCall = mockedOracleComponents.contract.queryFilter.firstCall;
       expect(queryFilterCall.args[1]).to.equal(8200);
       expect(queryFilterCall.args[2]).to.equal(9999);
