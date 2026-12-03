@@ -30,4 +30,23 @@ describe("reconcileCursor (reorg/revert-aware polling cursor)", function () {
   it("never returns a negative cursor", () => {
     expect(reconcileCursor(5, 0)).to.be.at.least(0);
   });
+
+  describe("with a confirmation depth", () => {
+    it("rewinds to just below the settled head", () => {
+      // Head 90 under cursor 105, depth 20: 90 - 20 - 1 = 69, so the next pass reads from the
+      // settled head 70.
+      expect(reconcileCursor(105, 90, 20)).to.equal(69);
+    });
+
+    it("leaves the cursor alone while the head is at or above it, even inside the depth", () => {
+      // Head 120 is above cursor 105; that its settled head (100) is below the cursor is not a
+      // reorg, only a backend that is behind.
+      expect(reconcileCursor(105, 120, 20)).to.equal(105);
+    });
+
+    it("clamps at 0 when the settled head is below genesis", () => {
+      // 3 - 20 - 1 is negative.
+      expect(reconcileCursor(5, 3, 20)).to.equal(0);
+    });
+  });
 });

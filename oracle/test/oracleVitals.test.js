@@ -263,4 +263,23 @@ describe("collectVitals", () => {
     // not a signal — clamp it, but do not pretend the cursor is unknown.
     expect(v.blockLag).to.equal(0);
   });
+
+  it("carries the confirmation depth beside blockLag, so a healthy lag can be told from a backlog", async () => {
+    const { collectVitals } = load();
+    const deps = { ...OK_DEPS(), confirmationBlocks: 10 };
+
+    const v = await collectVitals(deps);
+
+    // Head 45714325 less cursor 45714300 = 25 blocks behind, of which 10 are the depth.
+    expect(v.blockLag).to.equal(25);
+    expect(v.confirmationBlocks).to.equal(10);
+  });
+
+  it("reports the depth as unknown when it was not given, never as 0", async () => {
+    const { collectVitals } = load();
+
+    const v = await collectVitals(OK_DEPS());
+
+    expect(v.confirmationBlocks).to.equal(null);
+  });
 });

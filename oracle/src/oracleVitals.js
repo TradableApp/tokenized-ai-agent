@@ -90,6 +90,9 @@ async function probeDisk(diskPath) {
  * @param {Function} [deps.streamSnapshot] - live reasoning stream counts; see
  *   stream/answerStream.js
  * @param {string} [deps.diskPath] - a real path to measure
+ * @param {number} [deps.confirmationBlocks] - the confirmation depth in force (see
+ *   confirmationDepth.js): the poll loop stops that many blocks below the head, so a healthy
+ *   blockLag is at least this
  * @returns {Promise<object>} vitals, every field either a value or null
  */
 async function collectVitals(deps = {}) {
@@ -98,6 +101,7 @@ async function collectVitals(deps = {}) {
     walletAddress,
     queue,
     getLastProcessedBlock,
+    confirmationBlocks,
     countFailedJobs,
     fetchAccountInfo,
     providerTally,
@@ -164,6 +168,8 @@ async function collectVitals(deps = {}) {
     lastProcessedBlock,
     chainHead,
     blockLag,
+    // Read blockLag against this: while healthy it is at least the depth, not 0.
+    confirmationBlocks: Number.isInteger(confirmationBlocks) ? confirmationBlocks : null,
 
     walletBalanceEth: walletBalanceWei === null ? null : Number(walletBalanceWei) / WEI_PER_ETH,
 

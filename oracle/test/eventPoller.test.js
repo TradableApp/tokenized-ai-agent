@@ -355,4 +355,180 @@ describe("eventPoller — one pass of the poll loop", () => {
     expect(() => poller({ batchSize: 0 })).to.throw(/batchSize/);
     expect(() => poller({ batchSize: 2.5 })).to.throw(/batchSize/);
   });
+
+  describe("a confirmation depth: nothing past the head less the depth is read or saved", () => {
+    // Every case here passes the depth itself, so none depends on a network's default.
+    const DEPTH = 20;
+    const settledPoller = (overrides = {}) => poller({ confirmationBlocks: DEPTH, ...overrides });
+
+    it("stops the range at the settled head and saves the cursor there", async () => {
+      // Settled head 125 - 20 = 105, below cursor + batch (100 + 10 = 110): one query 101..105.
+      head = 125;
+      const p = settledPoller();
+
+      const wait = await p.tick();
+
+      expect(queryEvents.args).to.deep.equal([[101, 105]]);
+      expect(persistCursor.args).to.deep.equal([[105]]);
+      expect(p.cursor()).to.equal(105);
+      // The settled head was reached, so the base interval, not the 500 ms catch-up wait.
+      expect(wait).to.equal(4000);
+    });
+
+    it("asks for nothing and saves nothing while the settled head is not past the cursor", async () => {
+      // Settled head 115 - 20 = 95, below the cursor 100, though the head itself is past it.
+      head = 115;
+      const p = settledPoller();
+
+      const wait = await p.tick();
+
+      expect(queryEvents.called).to.equal(false);
+      expect(persistCursor.called).to.equal(false);
+      expect(rewindCursor.called).to.equal(false);
+      expect(p.cursor()).to.equal(100);
+      expect(wait).to.equal(4000);
+    });
+
+    it("still moves the cursor on an idle chain, up to the settled head and no further", async () => {
+      // Settled head 200 - 20 = 180: eight ranges of 10 (101..110 to 171..180), the last one
+      // reaching it; a ninth pass finds nothing to read.
+      head = 200;
+      const p = settledPoller();
+
+      const waits = [];
+      for (let pass = 0; pass < 9; pass += 1) waits.push(await p.tick());
+
+      expect(queryEvents.args).to.deep.equal([
+        [101, 110],
+        [111, 120],
+        [121, 130],
+        [131, 140],
+        [141, 150],
+        [151, 160],
+        [161, 170],
+        [171, 180],
+      ]);
+      expect(persistCursor.args.map(([block]) => block)).to.deep.equal([
+        110, 120, 130, 140, 150, 160, 170, 180,
+      ]);
+      // Seven 500 ms catch-up waits while behind, then the base interval twice (pass 8 reached
+      // the settled head, pass 9 had nothing to read).
+      expect(waits).to.deep.equal([500, 500, 500, 500, 500, 500, 500, 4000, 4000]);
+      expect(p.cursor()).to.equal(180);
+    });
+
+    it("does not pass a block that the backend answering the logs has not seen yet", async () => {
+      // The head comes from an up-to-date backend; the logs from one that has seen only up to
+      // `seen` and answers an empty list for anything after it, as a backend that is behind
+      // does. A prompt sits in block 110.
+      let seen = 105;
+      const prompt = event("PromptSubmitted", 110, 0);
+      queryEvents.callsFake(async (fromBlock, toBlock) =>
+        [prompt].filter(
+          (e) => e.blockNumber >= fromBlock && e.blockNumber <= Math.min(toBlock, seen),
+        ),
+      );
+      const p = settledPoller();
+
+      // Head 125, settled 105: reads 101..105, which the lagging backend has; block 110 is not
+      // asked for, so it cannot be skipped.
+      head = 125;
+      await p.tick();
+      expect(p.cursor()).to.equal(105);
+      expect(handled).to.deep.equal([]);
+
+      // Head 130, settled 110; the lagging backend has now seen 110: the prompt is delivered.
+      head = 130;
+      seen = 110;
+      await p.tick();
+      expect(queryEvents.lastCall.args).to.deep.equal([106, 110]);
+      expect(handled).to.deep.equal(["PromptSubmitted@110:0"]);
+      expect(p.cursor()).to.equal(110);
+    });
+
+    it("does not read a head behind by less than the depth as a reorg", async () => {
+      // Cursor 105, saved when the head was 125 (125 - 20). A backend behind by 5 blocks then
+      // answers 120: at or above the cursor, so no rewind; its settled head 100 is below the
+      // cursor, so nothing is read.
+      head = 120;
+      const p = settledPoller({ startBlock: 105 });
+
+      await p.tick();
+
+      expect(rewindCursor.called).to.equal(false);
+      expect(onReorg.called).to.equal(false);
+      expect(queryEvents.called).to.equal(false);
+      expect(p.cursor()).to.equal(105);
+    });
+
+    it("on a head below the cursor, rewinds to just under the settled head and reads on from there", async () => {
+      // Head 90 under cursor 100: rewound to 90 - 20 - 1 = 69, then the settled head 70 is read.
+      head = 90;
+      const p = settledPoller();
+
+      await p.tick();
+
+      expect(rewindCursor.calledOnceWithExactly(69)).to.equal(true);
+      expect(onReorg.calledOnceWithExactly({ head: 90, cursor: 100, rewoundTo: 69 })).to.equal(
+        true,
+      );
+      expect(queryEvents.firstCall.args).to.deep.equal([70, 70]);
+      expect(p.cursor()).to.equal(70);
+    });
+
+    it("refuses a depth that is not a whole number of 0 or more", () => {
+      expect(() => poller({ confirmationBlocks: -1 })).to.throw(/confirmationBlocks/);
+      expect(() => poller({ confirmationBlocks: 1.5 })).to.throw(/confirmationBlocks/);
+      expect(() => poller({ confirmationBlocks: "2" })).to.throw(/confirmationBlocks/);
+    });
+
+    it("reads nothing on a chain younger than the depth", () => {
+      // Head 5, depth 10: settled head max(0, 5 - 10) = 0, not past the cursor 0.
+      head = 5;
+      const p = settledPoller({ startBlock: 0, confirmationBlocks: 10 });
+
+      return p.tick().then(() => {
+        expect(queryEvents.called).to.equal(false);
+        expect(persistCursor.called).to.equal(false);
+        expect(rewindCursor.called).to.equal(false);
+        expect(p.cursor()).to.equal(0);
+      });
+    });
+
+    describe("held back by the depth on a network that mines only for a transaction", () => {
+      const heldLines = () =>
+        log.warn.args.map((args) => args.join(" ")).filter((line) => line.includes("settle"));
+
+      it("says once that it is waiting, when asked to", async () => {
+        // Head 115, cursor 100, depth 20: settled 95 is not past the cursor, though the head is.
+        head = 115;
+        const p = settledPoller({ warnWhenHeld: true });
+
+        await p.tick();
+        await p.tick();
+
+        expect(heldLines()).to.have.lengthOf(1);
+        expect(heldLines()[0]).to.include("EVENT_CONFIRMATION_BLOCKS");
+        expect(queryEvents.called).to.equal(false);
+      });
+
+      it("says nothing when not asked to", async () => {
+        head = 115;
+        const p = settledPoller();
+
+        await p.tick();
+
+        expect(heldLines()).to.deep.equal([]);
+      });
+
+      it("says nothing while the head itself has not passed the cursor", async () => {
+        // Head 100 at cursor 100: nothing new on the chain, so nothing is being held back.
+        const p = settledPoller({ warnWhenHeld: true });
+
+        await p.tick();
+
+        expect(heldLines()).to.deep.equal([]);
+      });
+    });
+  });
 });

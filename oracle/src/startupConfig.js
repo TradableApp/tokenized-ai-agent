@@ -20,6 +20,7 @@
  * build, an on-chain update and a restart.
  */
 
+const { confirmationBlocksProblem } = require("./confirmationDepth");
 const { SUPPORTED_NETWORKS } = require("./contractUtility");
 const { keyModeFor } = require("./oracleKeys");
 const { DEFAULT_POLL_BACKOFF_CAP_MS, DEFAULT_POLL_INTERVAL_MS } = require("./pollBackoff");
@@ -436,6 +437,10 @@ function validatePollSettings(env, problems) {
         `wait cannot be shorter than the normal one`,
     );
   }
+
+  // 0 is a valid depth, so it is not one of the positive numbers above (confirmationDepth.js).
+  const depthProblem = confirmationBlocksProblem(env.EVENT_CONFIRMATION_BLOCKS);
+  if (depthProblem) problems.push(depthProblem);
 }
 
 /**
