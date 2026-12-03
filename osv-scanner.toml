@@ -27,9 +27,19 @@ effectiveUntil = 2027-02-28
 reason = "glob 10.5.0, glob 13.0.7: fixed only in glob 14; the 10.x and 13.x lines required by mocha, hardhat-gas-reporter and solhint have no fix. Build and test tooling only; not part of the oracle image."
 
 [[IgnoredVulns]]
+id = "GHSA-qxr8-q827-836c"
+effectiveUntil = 2027-02-28
+reason = "glob 13.0.7: required as ^13.0.6 by solhint; fixed only in glob 14.0.6, and the 13.x line has no fix. The advisory concerns brace expansion of ignore patterns, which solhint takes from this repository's own lint command and settings. Lint tooling only; not part of the oracle image."
+
+[[IgnoredVulns]]
 id = "GHSA-g3hv-75wg-m249"
 effectiveUntil = 2027-02-28
 reason = "minimatch 10.2.6, minimatch 9.0.9: fixed only in minimatch 11; required as ^9 and ^10 by glob, mocha, solhint and @openzeppelin/upgrades-core. Build and test tooling only; not part of the oracle image."
+
+[[IgnoredVulns]]
+id = "GHSA-c859-jr93-m5j4"
+effectiveUntil = 2027-02-28
+reason = "minimatch 10.2.6, minimatch 9.0.9: fixed only in minimatch 11.0.8; required as ^9 by glob 10 and mocha, and as ^10 by solhint's glob 13 and @openzeppelin/upgrades-core. The advisory concerns minimatch.escape(); patterns come from this repository's own tooling. Build and test tooling only; not part of the oracle image."
 
 [[IgnoredVulns]]
 id = "GHSA-5c6j-r48x-rmvq"
