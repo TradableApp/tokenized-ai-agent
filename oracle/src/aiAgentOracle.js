@@ -128,7 +128,12 @@ const {
 } = require("./pollBackoff");
 const { describeError, describedError, errorKind } = require("./errorDescription");
 const { refundWindowBlocks, resumeFrom } = require("./catchUpWindow");
-const { confirmationBlocksFromEnv, settledHead } = require("./confirmationDepth");
+const {
+  confirmationDepthLine,
+  isMinedOnDemand,
+  resolveConfirmationDepth,
+  settledHead,
+} = require("./confirmationDepth");
 
 // The plugin logs to the same place as the oracle: it describes its errors with the oracle's own
 // describer, which knows the secret parts of every configured address. Handed over here, when the
@@ -546,6 +551,7 @@ function initForTest(testComponents) {
   if (testComponents.monotonicNow) buildAlertThrottles(testComponents.monotonicNow);
   catchUpSleep = testComponents.catchUpSleep ?? sleepMs;
   lookupSleep = testComponents.lookupSleep ?? sleepMs;
+  pollSleep = testComponents.pollSleep ?? sleepMs;
   metadataInProcessLimit = testComponents.metadataInProcessLimit ?? METADATA_IN_PROCESS_LIMIT;
   if (testComponents.stateStore) {
     stateStore = testComponents.stateStore;
@@ -4251,6 +4257,8 @@ function sleepMs(ms) {
 let catchUpSleep = sleepMs;
 // The pause the branch lookup takes between its queries and before a retry (branchMinedSince).
 let lookupSleep = sleepMs;
+// The poll loop's wait between passes. A test hands in its own to run each pass when it says.
+let pollSleep = sleepMs;
 
 /**
  * A positive whole number from the environment, or the default when unset. Start-up validation
@@ -4394,6 +4402,8 @@ async function pollEvents(startBlock, confirmationBlocks) {
     batchSize: positiveIntFromEnv("EVENT_BATCH_SIZE", DEFAULT_EVENT_BATCH_SIZE),
     // The same depth as the catch-up: nothing past the settled head is read or saved.
     confirmationBlocks,
+    // Where a block is made only for a transaction, a depth above 0 waits for the next one.
+    warnWhenHeld: isMinedOnDemand(NETWORK_NAME) && confirmationBlocks > 0,
     getHead: () => provider.getBlockNumber(),
     roleReady: () => oracleRole.ready(),
     queryEvents: (fromBlock, toBlock) =>
@@ -4420,7 +4430,7 @@ async function pollEvents(startBlock, confirmationBlocks) {
 
   while (true) {
     const waitMs = await poller.tick();
-    await new Promise((resolve) => setTimeout(resolve, waitMs));
+    await pollSleep(waitMs);
   }
 }
 
@@ -4517,6 +4527,17 @@ async function start() {
   }));
   console.log(`[OracleState] Cursor and failed jobs are kept in: ${stateStore.backend}.`);
 
+  // Nothing past the head less this depth is read or saved, in the catch-up or the poll loop
+  // (confirmationDepth.js). Resolved once, so both use the same depth, and said once, with where
+  // it came from: the heartbeat's blockLag is at least the depth while healthy. A set value that
+  // cannot be used throws here, also when start-up validation did not run.
+  const confirmationDepth = resolveConfirmationDepth({
+    value: process.env.EVENT_CONFIRMATION_BLOCKS,
+    networkName: NETWORK_NAME,
+  });
+  const confirmationBlocks = confirmationDepth.blocks;
+  console.log(confirmationDepthLine(confirmationDepth, NETWORK_NAME));
+
   // Liveness beat. Standalone and entirely off the prompt path — core reads the newest
   // `kind: "heartbeat"` row and checks its AGE, which is what distinguishes a silent oracle from
   // a healthy-but-idle one. Awaited only to resolve the Brain handles; the chain itself is
@@ -4533,6 +4554,7 @@ async function start() {
     walletAddress: signer.address,
     queue,
     getLastProcessedBlock,
+    confirmationBlocks,
     countFailedJobs,
     fetchAccountInfo: () => require("./storage/autonomys").fetchAccountInfo(),
     mirrorSnapshot: () => require("./storage/mirror").snapshot(),
@@ -4563,9 +4585,6 @@ async function start() {
     log("No stored cursor found. Will start processing from a recent block.");
   }
 
-  // Nothing past the head less this depth is read or saved, here or in the poll loop
-  // (confirmationDepth.js). Read once, so the catch-up and the poll loop use the same depth.
-  const confirmationBlocks = confirmationBlocksFromEnv();
   const bootBlock = await provider.getBlockNumber();
   let resumeCursor = resume.cursor;
   if (resumeCursor !== null && resumeCursor > bootBlock) {

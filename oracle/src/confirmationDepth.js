@@ -17,11 +17,12 @@
 
 const SETTING = "EVENT_CONFIRMATION_BLOCKS";
 
-// About 2 s of chain on each deployed network, one ordinary lag of a backend behind a load
-// balancer: Base produces a block every 2 s, Base Sepolia every 200 ms (10 x 0.2 s = 2 s),
-// Sapphire about every 6 s (one block is the least). The local networks mine a block only when a
-// transaction arrives, so a depth there would leave the newest block unread until the next
-// transaction, and the oracle's own answer is that transaction: 0.
+// About 2 s of chain on the Base networks, one ordinary lag of a backend behind a load balancer:
+// Base produces a block every 2 s (1 block), Base Sepolia every 200 ms (10 x 0.2 s = 2 s).
+// Sapphire makes a block about every 6 s, so its default is one block, the least, about 6 s.
+// The local networks mine a block only when a transaction arrives, so a depth there would leave
+// the newest block unread until the next transaction, and the oracle's own answer is that
+// transaction: 0.
 const DEFAULT_CONFIRMATION_BLOCKS = Object.freeze({
   base: 1,
   baseSepolia: 10,
@@ -65,16 +66,55 @@ function confirmationBlocksProblem(value) {
 }
 
 /**
- * The depth to use: the setting when it is set and usable, otherwise the network's default.
- * Start-up validation (startupConfig.js) has already refused a set value that is not usable.
+ * The depth to use and where it came from: the setting when it is set, otherwise the network's
+ * default. A set value that cannot be used throws, naming the setting and not the value, rather
+ * than falling back to the default: start-up validation (startupConfig.js) refuses it first, and
+ * this holds for a caller that did not run it.
+ *
+ * @param {{ value: string | undefined, networkName: string | undefined }} options
+ * @returns {{ blocks: number, fromSetting: boolean }}
  */
+function resolveConfirmationDepth({ value, networkName }) {
+  if (isBlank(value)) {
+    return { blocks: defaultConfirmationBlocks(networkName), fromSetting: false };
+  }
+  const problem = confirmationBlocksProblem(value);
+  if (problem !== null) throw new Error(problem);
+
+  return { blocks: Number(String(value).trim()), fromSetting: true };
+}
+
+/** The depth to use, from the environment (see resolveConfirmationDepth). */
 function confirmationBlocksFromEnv(env = process.env) {
-  const value = env[SETTING];
-  if (!isBlank(value) && confirmationBlocksProblem(value) === null) {
-    return Number(String(value).trim());
+  return resolveConfirmationDepth({ value: env[SETTING], networkName: env.NETWORK_NAME }).blocks;
+}
+
+/**
+ * The one log line that says which depth is in force and why, so the heartbeat's blockLag, which
+ * is at least the depth while healthy, can be read against it. Names a network only from the
+ * table, never a value it was handed.
+ */
+function confirmationDepthLine({ blocks, fromSetting }, networkName) {
+  const unit = blocks === 1 ? "block" : "blocks";
+  let source = SETTING;
+  if (!fromSetting) {
+    source = Object.hasOwn(DEFAULT_CONFIRMATION_BLOCKS, networkName)
+      ? `default for ${networkName}`
+      : "default for an unlisted network";
   }
 
-  return defaultConfirmationBlocks(env.NETWORK_NAME);
+  return `[Poll] Confirmation depth: ${blocks} ${unit} (${source})`;
+}
+
+// The networks whose chain makes a block only when a transaction arrives.
+const MINED_ON_DEMAND = new Set(["base-localnet", "sapphire-localnet"]);
+
+/**
+ * Whether the network makes a block only when a transaction arrives. There a depth above 0
+ * leaves the newest blocks unread until another transaction, so the poll loop says so once.
+ */
+function isMinedOnDemand(networkName) {
+  return MINED_ON_DEMAND.has(networkName);
 }
 
 /** The newest block the oracle reads: the head less the depth, never below block 0. */
@@ -87,6 +127,9 @@ module.exports = {
   MAX_CONFIRMATION_BLOCKS,
   confirmationBlocksFromEnv,
   confirmationBlocksProblem,
+  confirmationDepthLine,
   defaultConfirmationBlocks,
+  isMinedOnDemand,
+  resolveConfirmationDepth,
   settledHead,
 };

@@ -809,10 +809,13 @@ The metrics file gains a `settle` block (`settleMs`, `durationMs`, `fromBlock`, 
   the head less `EVENT_CONFIRMATION_BLOCKS` (`oracle/src/confirmationDepth.js`), because the head
   and the log query can be answered by different backends and one that has not seen a block
   answers an empty list for it. Optional; the default is 10 on Base Sepolia (2 s of 200 ms
-  blocks), 1 on Base mainnet, 0 on the local networks, and a set value must be a whole number
-  from 0 to 300 or start-up stops. Each prompt is read about 2 s later. A stored cursor past the
-  head is rewound to the settled head; one inside the depth is kept. While healthy the
-  heartbeat's `blockLag` is at least the depth (10 on Base Sepolia), not 0.
+  blocks), 1 on Base mainnet (2 s), 1 on Sapphire (one block, about 6 s), 0 on the local
+  networks, and a set value must be a whole number from 0 to 300 or start-up stops. On the Base
+  networks each prompt is read about 2 s later. The depth in force is logged once at start-up
+  (`[Poll] Confirmation depth: 10 blocks (default for baseSepolia)`). A stored cursor past the
+  head is rewound to the settled head; one inside the depth, as an earlier version with no depth
+  could store it, is kept as it is. While healthy the heartbeat's `blockLag` is at least the
+  depth (10 on Base Sepolia), not 0; the heartbeat carries the depth as `confirmationBlocks`.
 - **Branch replay.** A branch already submitted is skipped before its key is read, from the
   record kept with the metadata updates (`oracle_state.oracle_metadata_updates`).
 - **Duplicate guard.** Before sending, the oracle checks `isJobFinalized` and skips finalised

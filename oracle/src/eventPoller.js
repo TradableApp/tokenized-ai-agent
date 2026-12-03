@@ -30,6 +30,7 @@ const { retryAfterMs } = require("./pollBackoff");
  *   startBlock: number,
  *   batchSize: number,
  *   confirmationBlocks?: number,
+ *   warnWhenHeld?: boolean,
  *   getHead: () => Promise<number>,
  *   roleReady: () => Promise<void>,
  *   queryEvents: (fromBlock: number, toBlock: number) => Promise<any[]>,
@@ -48,6 +49,9 @@ function createRangePoller({
   startBlock,
   batchSize,
   confirmationBlocks = 0,
+  // For a network that makes a block only when a transaction arrives: say once when the depth is
+  // all that holds a new block back, since there it waits for the next transaction.
+  warnWhenHeld = false,
   getHead,
   roleReady,
   queryEvents,
@@ -71,7 +75,16 @@ function createRangePoller({
   }
 
   let cursor = startBlock;
+  let saidHeld = false;
   const settleTasks = settle ?? ((tasks) => settleAll(tasks, log));
+
+  function sayHeldOnce(head) {
+    if (!warnWhenHeld || saidHeld || head <= cursor) return;
+    saidHeld = true;
+    log.warn(
+      `  ⏸ Head ${head} is past cursor ${cursor} but within the confirmation depth of ${confirmationBlocks}: waiting for those blocks to settle. This network makes a block only when a transaction arrives, so they are read after the next one; EVENT_CONFIRMATION_BLOCKS=0 reads them at once.`,
+    );
+  }
 
   async function reconcileWithHead(head) {
     const rewoundTo = reconcileCursor(cursor, head, confirmationBlocks);
@@ -98,7 +111,10 @@ function createRangePoller({
     const head = await getHead();
     await reconcileWithHead(head);
     const settled = settledHead(head, confirmationBlocks);
-    if (settled <= cursor) return { reachedHead: true };
+    if (settled <= cursor) {
+      sayHeldOnce(head);
+      return { reachedHead: true };
+    }
 
     const fromBlock = cursor + 1;
     const toBlock = Math.min(cursor + batchSize, settled);

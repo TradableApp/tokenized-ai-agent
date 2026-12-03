@@ -112,7 +112,10 @@ describe("confirmationDepth — how far below the head the oracle reads", () => 
       it(`throws for ${value} rather than using the default, naming the setting and not the value`, () => {
         let thrown;
         try {
-          confirmationBlocksFromEnv({ NETWORK_NAME: "baseSepolia", EVENT_CONFIRMATION_BLOCKS: value });
+          confirmationBlocksFromEnv({
+            NETWORK_NAME: "baseSepolia",
+            EVENT_CONFIRMATION_BLOCKS: value,
+          });
         } catch (error) {
           thrown = error;
         }
