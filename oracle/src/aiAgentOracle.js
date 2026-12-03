@@ -3739,6 +3739,12 @@ function flushDroppedRequestDigest() {
 }
 
 /**
+ * Rows dropped as bad input on a retry, alerted, and still in the queue because their removal
+ * failed. Each is taken out again when its removal succeeds, so it holds only such rows.
+ */
+const droppedButNotRemoved = new Set();
+
+/**
  * The one alert for a branch, rename or delete given up on (droppedRequestAlert.js); nothing for
  * any other event. `event` is the chain event when it was read, and `args` its arguments; the
  * fallbacks are what the retry queue's row holds. Every give-up is logged first, one "[Dropped]"
@@ -3908,14 +3914,21 @@ async function retryClaimedJob(job) {
       console.warn(
         `[Retry] ${job.eventName} (tx ${job.transactionHash}) is bad input; dropped. Error: ${describeError(error)}`,
       );
+      let removed = true;
       try {
         await stateStore.completeJob(job.id);
       } catch (storeError) {
+        removed = false;
         console.error(
           `[Retry] ${job.eventName} (tx ${job.transactionHash}) could not be removed from the queue: ${describeError(storeError)}`,
         );
       }
-      alertDroppedRequest({ eventName: job.eventName, event, job, reason: "bad-input" });
+      // Alerted at once, removed or not, and once: a row that stays is offered and dropped again.
+      if (!droppedButNotRemoved.has(job.id)) {
+        alertDroppedRequest({ eventName: job.eventName, event, job, reason: "bad-input" });
+      }
+      if (removed) droppedButNotRemoved.delete(job.id);
+      else droppedButNotRemoved.add(job.id);
       return;
     }
     if (error instanceof BranchLookupTooLongError) {

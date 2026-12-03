@@ -344,7 +344,8 @@ function createPostgresStateStore({ db, chainId, contractAddress, now = () => ne
         .set({
           attempts: sql`${jobs.attempts} + 1`,
           nextAttemptAt: new Date(at.getTime() + delayMs),
-          // In the statement, so the mark read is the row's own.
+          // The condition is in the statement, so the mark it reads is the row's own. The texts
+          // it chooses between are made here: each keeps its mark and carries this attempt's error.
           lastError: sql`case when left(${jobs.lastError}, ${BRANCH_ASSERTED_MARK.length}) = ${BRANCH_ASSERTED_MARK} then ${failedAttemptText(BRANCH_ASSERTED_MARK, error)} when left(${jobs.lastError}, ${RERUN_MARK.length}) = ${RERUN_MARK} then ${failedAttemptText(RERUN_MARK, error)} else ${errorText(error)} end`,
           updatedAt: at,
         })

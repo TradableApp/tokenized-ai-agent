@@ -170,10 +170,11 @@ async function anyLogInRange({
   if (calls > maxCalls) throw new BranchLookupTooLongError(calls);
 
   let retriesLeft = BRANCH_LOOKUP_RETRIES;
-  let first = true;
+  // The pause is between one range and the next; a range read again has waited already.
+  let pause = false;
   for (let from = fromBlock; from <= toBlock;) {
-    if (!first) await sleep(BRANCH_LOOKUP_GAP_MS);
-    first = false;
+    if (pause) await sleep(BRANCH_LOOKUP_GAP_MS);
+    pause = false;
     const to = Math.min(from + batchSize - 1, toBlock);
     let logs;
     try {
@@ -187,6 +188,7 @@ async function anyLogInRange({
     }
     if (logs.length > 0) return true;
     from += batchSize;
+    pause = true;
   }
   return false;
 }
