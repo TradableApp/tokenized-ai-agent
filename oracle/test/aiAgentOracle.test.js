@@ -1619,11 +1619,12 @@ describe("aiAgentOracle", function () {
       // scanned, so 8,199 is the last block treated as done.
       expect(cursorDuringWait).to.equal(8199);
       // Prompts submitted during the wait (blocks 10,001 to 20,000) are scanned, from the block
-      // fixed at boot up to the head as it is once the role is held.
+      // fixed at boot up to the settled head once the role is held: 20,000 less this suite's
+      // network's default confirmation depth of 1 block (confirmationDepth.js) = 19,999.
       const [, firstFrom, firstTo] = mockedContract.queryFilter.firstCall.args;
       expect(firstFrom).to.equal(8200);
-      expect(firstTo).to.equal(20000);
-      expect(await stateStore.loadCursor()).to.equal(20000);
+      expect(firstTo).to.equal(19999);
+      expect(await stateStore.loadCursor()).to.equal(19999);
     });
 
     it("start() does not write a starting block over a cursor it could not read", async () => {

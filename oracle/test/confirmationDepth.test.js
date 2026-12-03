@@ -52,7 +52,10 @@ describe("confirmationDepth — how far below the head the oracle reads", () => 
         confirmationBlocksFromEnv({ NETWORK_NAME: "baseSepolia", EVENT_CONFIRMATION_BLOCKS: "0" }),
       ).to.equal(0);
       expect(
-        confirmationBlocksFromEnv({ NETWORK_NAME: "base-localnet", EVENT_CONFIRMATION_BLOCKS: " 7 " }),
+        confirmationBlocksFromEnv({
+          NETWORK_NAME: "base-localnet",
+          EVENT_CONFIRMATION_BLOCKS: " 7 ",
+        }),
       ).to.equal(7);
       expect(
         confirmationBlocksFromEnv({ NETWORK_NAME: "base", EVENT_CONFIRMATION_BLOCKS: "300" }),
