@@ -616,9 +616,10 @@ async function requireLockBeforeSend() {
 
 // Transaction Mutex: Ensures we NEVER send 2 transactions simultaneously (prevents Nonce errors)
 // This implements the "Mutual Exclusion" pattern from the async-mutex docs.
-// Guarded: once this process knows the lock is gone, no new work runs under it, so it sends
-// nothing more in the seconds before it exits (work already inside runs to its end); and work
-// starts only after a check of the lock no older than TIMINGS.freshMs.
+// Guarded: work starts under it only after a check of the lock no older than TIMINGS.freshMs, and
+// asks the lock again right before it hands a transaction to the wallet (requireLockBeforeSend).
+// Once this process knows the lock is gone no new work starts under it and no further transaction
+// is handed to the wallet; one already handed over is left to finish before the exit.
 const txMutex = guardMutex(new Mutex(), confirmLockHeld);
 
 // How long a transaction's receipt is waited for, inside the lock above, before the wait gives

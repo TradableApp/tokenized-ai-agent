@@ -21,17 +21,19 @@
  * - The holder checks every TIMINGS.probeMs that its session still holds it. When the connection
  *   ends, or a check (and the one more check after a check that did not answer) fails, the
  *   process is told (`onLost`) once; the oracle then exits.
- * - Before work under the guarded mutex (every send) and before a cursor save, `confirmHeld()`
- *   is asked. When the last check that found the lock held was sent under TIMINGS.freshMs ago it
- *   answers at once and sends nothing; otherwise (the event loop was stopped, a check is late) it
- *   sends a check first, with the same rules as the periodic one, and the work runs only when
- *   that finds the lock held.
+ * - Before work under the guarded mutex, again right before each transaction is handed to the
+ *   wallet, and before a cursor save, `confirmHeld()` is asked. When the last check that found
+ *   the lock held was sent under TIMINGS.freshMs ago it answers at once and sends nothing;
+ *   otherwise (the event loop was stopped, a check is late) it sends a check first, with the same
+ *   rules as the periodic one, and the caller goes on only when that finds the lock held.
  *
- * What it guarantees: a process stops taking new work and sending once it knows the lock is gone,
- * and every send starts no more than TIMINGS.freshMs after the sending of a check that found the
- * lock held, at least 10 s before the database could free it for anyone else. A session lock is
- * not a fencing token: work that runs longer than that once started, or a send already handed to
- * the network, is not recalled.
+ * What it guarantees: work starts under the guarded mutex only after a check no older than
+ * TIMINGS.freshMs found the lock held, and the lock is asked again right before each transaction
+ * is handed to the wallet. Once the process knows the lock is gone it takes no new work, hands no
+ * further transaction to the wallet and saves no cursor. It ends the lock's connection at that
+ * moment, so the database frees the lock then. It lets a transaction already handed over finish
+ * under one TIMINGS.lostWaitMs bound, and exits with status 1. A session lock is not a fencing
+ * token: a transaction already handed to the wallet is not recalled.
  *
  * The file state backend (no database) takes no lock.
  */
@@ -86,11 +88,12 @@ const TIMINGS = Object.freeze({
   // 25 s after the last packet it received from this process (tcp_user_timeout), which is at T
   // or later, and ends an idle session only after 60 s (idle_session_timeout).
   //
-  // How old that sending may be for work to start with no check of its own: 10 + 5 = 15 s. A
+  // How old that sending may be for work to go on with no check of its own: 10 + 5 = 15 s. A
   // holder whose checks run on time always has one sent within the last 10 s that answers within
   // 5 s, so it never pays for a check here; older than that means the event loop was stopped or
-  // a check is late, and the work checks first. Work then starts at most T + 15 s, 10 s before
-  // the database could free the lock.
+  // a check is late, and the caller checks first. So work enters the guarded mutex, and a
+  // transaction is handed to the wallet, at most T + 15 s after the sending of a check that found
+  // the lock held: 10 s before the database would drop a holder that went silent at T.
   freshMs: 15 * 1000,
   connectTimeoutMs: 10 * 1000,
   // Longer than the server takes to drop a vanished holder (25 s, or 60 s through anything that
@@ -99,12 +102,12 @@ const TIMINGS = Object.freeze({
   alertAfterMs: 90 * 1000,
   // While it still waits, the alert is sent again this often.
   alertRepeatMs: 60 * 60 * 1000,
-  // From a loss to onLost (the oracle exits there): the alert and the drain (the send already
-  // under way, and the error report's flush) run side by side under this one bound. The periodic
-  // check decides a loss by T + 20 s (above), so the process is gone by T + 25 s: no later than the
-  // database can free the lock, and a next holder then still has to ask (every 10 s), connect,
-  // and start its agent before it sends anything. Nothing new is taken or sent once the lock is
-  // not held, so these seconds only let a send already under way record its outcome.
+  // From a loss to onLost (the oracle exits there): the alert and the drain (a transaction already
+  // handed to the wallet, and the error report's flush) run side by side under this one bound.
+  // The lock's connection is ended when the loss is known, so the database frees the lock then,
+  // not at the exit. Nothing new is taken, handed to the wallet or saved once the lock is not
+  // held, so these seconds only let a transaction already handed over finish and record its
+  // outcome.
   lostWaitMs: 5 * 1000,
   // close() waits this long for its connection to end.
   closeWaitMs: 5 * 1000,
@@ -398,12 +401,12 @@ function createProcessLock({
     heldClient = null;
     if (client) client.end().catch(() => {});
     console.error(
-      `[ProcessLock] Lost the lock for ${subject} (${kind}). This process takes no more work and sends nothing; it is stopping.`,
+      `[ProcessLock] Lost the lock for ${subject} (${kind}). This process takes no more work and hands no further transaction to the wallet; it is stopping.`,
     );
     tellReport("lost");
     const sent = sendAlert(
       "CRITICAL: Oracle lost its process lock",
-      `The connection that holds the lock for ${subject} was lost (${kind}). The process takes no more work, sends nothing more and is stopping; the supervisor restarts it and it answers again once it holds the lock. See ${RUNBOOK_SECTION}.`,
+      `The connection that holds the lock for ${subject} was lost (${kind}). The process takes no more work, hands no further transaction to the wallet and is stopping; the supervisor restarts it and it answers again once it holds the lock. See ${RUNBOOK_SECTION}.`,
     );
     // The alert and the drain share one bound, so the exit that follows cuts neither short before
     // it and comes no later than TIMINGS.lostWaitMs after the loss.

@@ -1130,13 +1130,15 @@ its storage client (both start before the lock); it serves no answers and stores
 - It needs a connection that keeps one server session for its whole life. A pooler in transaction
   mode (PgBouncer, or a managed pooler) in front of Postgres would defeat a session lock. None is
   used today: the oracle connects straight to the instance.
-- A process stops taking new work and sending once it knows the lock is gone, and every send
-  starts at most 15 s after the sending of a check that found the lock held, at least 10 s before
-  the database could free it (below), also after its event loop was stopped (a suspended
-  machine). A session lock is still not a fencing token: work that runs longer than that once
-  started, or a send already handed to the network, is not recalled. The contract refuses a
-  second answer to one prompt (`JobAlreadyFinalized`) and a second branch to one id; the cost is
-  the model run.
+- Work starts under the transaction lock only after a lock check no older than 15 s, and the
+  lock is asked again right before each transaction is handed to the wallet, also after the
+  event loop was stopped (a suspended machine).
+- Once the process knows the lock is gone it takes no new work, hands no further transaction to
+  the wallet and saves no cursor. It lets a transaction already handed over finish under one 5 s
+  bound, and exits with status 1.
+- A session lock is not a fencing token: a transaction already handed to the wallet is not
+  recalled. The contract refuses a second answer to one prompt (`JobAlreadyFinalized`) and a
+  second branch to one id; the cost is the model run.
 
 **What the lock is.** `pg_try_advisory_lock(1397050963, <key>)`: the first number is the fixed
 class `"SENS"`, the second the first four bytes of sha256 of `senseai-oracle-process`, the chain
@@ -1197,22 +1199,22 @@ of the one before), on the lock's connection, that its session still holds it, e
 - A check does not answer within 5 s: it checks once more at once, and the lock is lost if that one
   does not answer either. The last answered statement is sent at T; the next check is given up at
   T + 15 s and the second at T + 20 s.
-- Before each send and each save of the chain cursor: when the last check that found the lock
-  held was sent 15 s ago or more (10 + 5, on a monotonic clock), the process sends one check first,
-  with the same rules, and goes on only when it finds the lock held. A holder whose checks run on
-  time never pays for this. A process whose event loop stopped (a suspended machine) therefore
-  checks before it sends anything that was waiting; a stall alone is not a loss. The database can
-  free the lock no sooner than T + 25 s (25 s after the last packet it had from the holder).
+- Before work starts under the transaction lock, again right before each transaction is handed
+  to the wallet, and before each save of the chain cursor: when the last check that found the
+  lock held was sent 15 s ago or more (10 + 5, on a monotonic clock), the process sends one check
+  first, with the same rules, and goes on only when it finds the lock held. A holder whose checks
+  run on time never pays for this. A process whose event loop stopped (a suspended machine)
+  therefore checks before it sends anything that was waiting; a stall alone is not a loss.
 
-From the moment it knows, the process takes no new work and sends nothing: an event's handling and
-a retry stop with no alert and nothing queued or counted, and the chain cursor is not saved (by the
-poll loop, the catch-up or anything else), so the next holder resumes before the work this process
-could not finish. It raises `CRITICAL: Oracle lost its process lock` (with the kind of failure
-only) and, beside it, lets a transaction already being sent finish and record its outcome and
-flushes its error reports; all of that shares one 5 s bound, and then it exits with
-status 1 (also when anything in between fails). So the process is gone by T + 25 s, no later than
-the database can free the lock, and a next holder still has to ask, connect and start its agent
-before it sends anything. A transaction still being sent after those 5 s is cut off by the exit; if it is mined, the next holder finds the
+From the moment it knows, the process takes no new work and hands no further transaction to the
+wallet: an event's handling and a retry stop with no alert and nothing queued or counted, the poll
+loop runs no further pass, and the chain cursor is not saved (by the poll loop, the catch-up or
+anything else), so the next holder resumes before the work this process could not finish. It ends
+the lock's connection at that moment, so the database frees the lock then. It raises `CRITICAL: Oracle lost its process lock` (with the kind of failure
+only) and, beside it, lets a transaction already handed to the wallet finish and record its
+outcome and flushes its error reports; all of that shares one 5 s bound, and then it exits with
+status 1 (also when anything in between fails). A transaction still being sent after those 5 s is
+cut off by the exit; if it is mined, the next holder finds the
 answer's job finalized, finds a branch on the chain within its lookup bound, or sends a rename or
 delete again (the same update, a second network fee). A retry job it had claimed waits out its
 15-minute lease before the next holder takes it. Every compose file restarts the container on
@@ -1221,7 +1223,8 @@ in flight is run again, and a connection that keeps failing makes the oracle res
 
 **When the database cannot be used at start.**
 - It cannot be reached (refused, timed out, unreachable, a name that does not resolve, a server
-  starting up or shutting down, too many connections): the process waits as above, asks every 10 s,
+  starting up or shutting down, too many connections or another shortage of resources, a lock
+  statement the server cancelled for its statement timeout): the process waits as above, asks every 10 s,
   raises `CRITICAL: Oracle cannot reach its database to take its lock` after 90 s and then hourly,
   and never answers without the lock.
 - It refuses the connection's settings (a wrong password or user, an unknown database, a missing
