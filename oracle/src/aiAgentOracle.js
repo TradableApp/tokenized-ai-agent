@@ -604,6 +604,16 @@ function confirmLockHeld() {
   return processLock === null || processLock.confirmHeld();
 }
 
+/**
+ * Asked right before a transaction is handed to the wallet. Work enters the transaction mutex on
+ * a check of the lock, then reads the chain or the state store before it sends; this is the check
+ * for those reads' duration, so work that began before the lock went sends nothing after it. A
+ * transaction already handed over is left to finish.
+ */
+async function requireLockBeforeSend() {
+  if (!(await confirmLockHeld())) throw new ProcessLockLostError();
+}
+
 // Transaction Mutex: Ensures we NEVER send 2 transactions simultaneously (prevents Nonce errors)
 // This implements the "Mutual Exclusion" pattern from the async-mutex docs.
 // Guarded: once this process knows the lock is gone, no new work runs under it, so it sends
@@ -2682,6 +2692,7 @@ async function handlePrompt(
         }
         console.log(`  Submitting transaction for prompt ${promptMessageId}...`);
 
+        await requireLockBeforeSend();
         const tx = await contract.submitAnswer(promptMessageId, answerMessageId, cidBundle);
         sentTxHash = tx.hash;
 
@@ -2969,6 +2980,7 @@ async function handleRegeneration(
         }
         console.log(`  Submitting transaction for prompt ${promptMessageId}...`);
 
+        await requireLockBeforeSend();
         const tx = await contract.submitAnswer(promptMessageId, answerMessageId, cidBundle);
         sentTxHash = tx.hash;
 
@@ -3189,6 +3201,7 @@ async function handleBranch(
       // This run's own submitBranch transaction once sent (see handlePrompt).
       let sentTxHash = null;
       try {
+        await requireLockBeforeSend();
         const tx = await contract.submitBranch(
           user,
           originalConversationId,
@@ -3460,6 +3473,7 @@ async function handleMetadataUpdate(user, conversationId, payload, roflEncrypted
       // This run's own submitConversationMetadata transaction once sent (see handlePrompt).
       let sentTxHash = null;
       try {
+        await requireLockBeforeSend();
         const tx = await contract.submitConversationMetadata(conversationId, metadataCID);
         sentTxHash = tx.hash;
 
