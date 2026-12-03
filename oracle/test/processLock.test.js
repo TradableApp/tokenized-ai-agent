@@ -47,6 +47,7 @@ function createFakeServer({
   slowSettings = [],
   connectError = null,
   tryLockError = null,
+  endHangs = false,
 } = {}) {
   const locks = new Map();
   const sessions = [];
@@ -119,6 +120,7 @@ function createFakeServer({
         throw new Error(`unexpected statement: ${text}`);
       },
       async end() {
+        if (endHangs) return new Promise(() => {});
         if (session.ended) return;
         session.ended = true;
         release(session);
@@ -175,7 +177,8 @@ function createClock() {
       const next = pending[0];
       if (!next || next.due > end) break;
       pending = pending.slice(1);
-      nowMs = next.due;
+      // A sleep that was due while the loop was stopped (jump) wakes late, at the present time.
+      nowMs = Math.max(nowMs, next.due);
       next.resolve();
       await settle();
     }
@@ -183,7 +186,12 @@ function createClock() {
     await settle();
   }
 
-  return { sleep, now: () => nowMs, advance, settle };
+  /** Time passes and no sleep wakes: an event loop that was stopped (a suspended machine). */
+  function jump(ms) {
+    nowMs += ms;
+  }
+
+  return { sleep, now: () => nowMs, advance, settle, jump };
 }
 
 function recorder() {
@@ -789,6 +797,185 @@ describe("processLock", () => {
 
       expect(ended).to.deep.equal(["exit"]);
     });
+
+    it("lets the drain run beside the alert, and stops once both are done", async () => {
+      const server = createFakeServer();
+      const clock = createClock();
+      const lost = [];
+      const lock = createProcessLock({
+        connect: server.connect,
+        chainId: CHAIN_ID,
+        agentAddress: AGENT,
+        alert: async () => {},
+        // The work under way finishes 2 s after the loss.
+        drain: () => clock.sleep(2 * SECOND),
+        onLost: (kind) => lost.push(kind),
+        sleep: clock.sleep,
+        now: clock.now,
+        log: () => {},
+      });
+      await lock.acquire();
+      server.terminate(server.sessions[0]);
+
+      await clock.advance(2 * SECOND - 1);
+      expect(lost, "the drain is not done").to.deep.equal([]);
+      await clock.advance(1);
+      expect(lost).to.deep.equal(["57P01"]);
+    });
+
+    it("stops 5 s after the loss in all when neither the alert nor the drain is done, not 5 + 5", async () => {
+      const server = createFakeServer();
+      const clock = createClock();
+      const lost = [];
+      const lock = createProcessLock({
+        connect: server.connect,
+        chainId: CHAIN_ID,
+        agentAddress: AGENT,
+        alert: () => new Promise(() => {}),
+        drain: () => new Promise(() => {}),
+        onLost: (kind) => lost.push(kind),
+        sleep: clock.sleep,
+        now: clock.now,
+        log: () => {},
+      });
+      await lock.acquire();
+      server.terminate(server.sessions[0]);
+
+      // One bound of TIMINGS.lostWaitMs (5 s) covers the alert and the drain together.
+      await clock.advance(5 * SECOND - 1);
+      expect(lost).to.deep.equal([]);
+      await clock.advance(1);
+      expect(lost).to.deep.equal(["57P01"]);
+    });
+
+    it("still stops when the drain throws", async () => {
+      const server = createFakeServer();
+      const clock = createClock();
+      const lost = [];
+      const lock = createProcessLock({
+        connect: server.connect,
+        chainId: CHAIN_ID,
+        agentAddress: AGENT,
+        alert: async () => {},
+        drain: () => {
+          throw new Error("drain failed");
+        },
+        onLost: (kind) => lost.push(kind),
+        sleep: clock.sleep,
+        now: clock.now,
+        log: () => {},
+      });
+      await lock.acquire();
+      server.terminate(server.sessions[0]);
+      await clock.settle();
+
+      expect(lost).to.deep.equal(["57P01"]);
+    });
+  });
+
+  describe("the lease", () => {
+    async function holding() {
+      const server = createFakeServer();
+      const clock = createClock();
+      const made = makeLock(server, clock);
+      await made.lock.acquire();
+      const session = server.sessions[0];
+      session.sleep = clock.sleep;
+      return { server, clock, ...made, session };
+    }
+
+    it("is not held once nothing on its session has answered for 20 s, though no check has run (a stalled event loop)", async () => {
+      const { clock, lock, lost, alert, reports, session } = await holding();
+      const mutex = guardMutex(new Mutex(), lock.isHeld);
+
+      // The lock statement was sent at 0 s and answered. The event loop then stops: time passes
+      // and no sleep wakes. 19.999 s after that send it is still held.
+      clock.jump(20 * SECOND - 1);
+      expect(lock.isHeld()).to.equal(true);
+      // At 20 s (TIMINGS.leaseMs) it is not, and queued work is refused when its turn comes.
+      clock.jump(1);
+      expect(lock.isHeld()).to.equal(false);
+      const refused = await mutex.runExclusive(async () => "sent").catch((error) => error);
+      expect(refused).to.be.instanceOf(ProcessLockLostError);
+
+      await clock.settle();
+      expect(lost).to.deep.equal(["lease-expired"]);
+      expect(titles(alert)).to.deep.equal(["CRITICAL: Oracle lost its process lock"]);
+      expect(reports).to.deep.equal(["lost"]);
+      expect(session.ended, "the held connection is closed").to.equal(true);
+    });
+
+    it("is renewed from the time each answered check was sent", async () => {
+      const { clock, lock, lost } = await holding();
+
+      // The check sent at 10 s answers: held until 10 + 20 = 30 s.
+      await clock.advance(10 * SECOND);
+      clock.jump(20 * SECOND - 1);
+      expect(lock.isHeld(), "29.999 s").to.equal(true);
+      clock.jump(1);
+      expect(lock.isHeld(), "30 s").to.equal(false);
+      await clock.settle();
+      expect(lost).to.deep.equal(["lease-expired"]);
+    });
+
+    it("sends no check after a stall that outlasted it, and stops", async () => {
+      const { clock, lost, session } = await holding();
+
+      // The loop stops for 25 s; the check due at 10 s then wakes at 25 s.
+      clock.jump(25 * SECOND);
+      await clock.advance(0);
+
+      expect(session.queries.filter((q) => q === PROBE_SQL)).to.have.lengthOf(0);
+      expect(lost).to.deep.equal(["lease-expired"]);
+    });
+
+    it("sends each check 10 s after the one before was sent, however long that one took", async () => {
+      const { clock, lock, session } = await holding();
+      const sentAt = [];
+      const query = session.client.query;
+      session.client.query = (text, values) => {
+        if (text === PROBE_SQL) sentAt.push(clock.now());
+        return query(text, values);
+      };
+
+      // The check at 10 s takes 4 s to answer; the next is sent at 20 s, not 24 s.
+      session.slowNextProbeMs = 4 * SECOND;
+      await clock.advance(30 * SECOND);
+
+      expect(sentAt).to.deep.equal([10 * SECOND, 20 * SECOND, 30 * SECOND]);
+      expect(lock.isHeld()).to.equal(true);
+      await lock.close();
+    });
+
+    it("pins the lease and the stop inside the server's own bound (values only)", () => {
+      // Checks are sent every 10 s; one that does not answer in 5 s is checked once more, for 5 s:
+      // 10 + 5 + 5 = 20 s from the last answered send.
+      expect(TIMINGS.leaseMs).to.equal(TIMINGS.probeMs + 2 * TIMINGS.probeTimeoutMs);
+      expect(TIMINGS.leaseMs).to.equal(20 * SECOND);
+      // From the loss to onLost at most 5 s, so the process is gone by 20 + 5 = 25 s after its
+      // last answered send: no later than the server's tcp_user_timeout (25 s) can free the lock,
+      // and well before idle_session_timeout (60 s).
+      expect(TIMINGS.lostWaitMs).to.equal(5 * SECOND);
+      expect(TIMINGS.leaseMs + TIMINGS.lostWaitMs).to.equal(25 * SECOND);
+      expect(TIMINGS.leaseMs + TIMINGS.lostWaitMs).to.be.at.most(25 * SECOND);
+    });
+  });
+
+  describe("closing it", () => {
+    it("does not hang on a connection whose end never answers: 5 s at most", async () => {
+      const server = createFakeServer({ endHangs: true });
+      const clock = createClock();
+      const { lock } = makeLock(server, clock);
+      await lock.acquire();
+
+      const closing = tracked(lock.close());
+      await clock.advance(5 * SECOND - 1);
+      expect(closing.settled).to.equal(false);
+      await clock.advance(1);
+      expect(closing.settled).to.equal(true);
+      expect(closing.error).to.equal(null);
+      expect(lock.isHeld()).to.equal(false);
+    });
   });
 
   describe("the transaction lock", () => {
@@ -861,6 +1048,50 @@ describe("processLock", () => {
       await waiting;
 
       expect(freed).to.equal(true);
+    });
+  });
+
+  describe("the wait after a loss", () => {
+    it("keeps the process alive until it is told, so it ends with status 1 and not 0", async function () {
+      this.timeout(15 * SECOND);
+      // A holder whose connection ends, whose alert never answers and which has nothing else to
+      // keep it alive. With a wait that does not hold the event loop open, Node would exit with
+      // status 0 before onLost runs, and a supervisor that restarts only on failure would not
+      // restart it. With the module's own wait, onLost runs after TIMINGS.lostWaitMs (5 s).
+      const modulePath = path.resolve(__dirname, "../src/oracleState/processLock.js");
+      const script = `
+        const m = require(${JSON.stringify(modulePath)});
+        let ended;
+        const lock = m.createProcessLock({
+          chainId: 84532,
+          agentAddress: ${JSON.stringify(AGENT)},
+          connect: async () => ({
+            on(event, fn) { if (event === "end") ended = fn; },
+            async query(text, values) {
+              if (text === m.TRY_LOCK_SQL) return { rows: [{ taken: true }] };
+              if (text === m.SET_SETTING_SQL) return { rows: [{}] };
+              if (text === m.READ_SETTINGS_SQL) {
+                return { rows: m.SESSION_SETTINGS.map(([name, setting]) => ({ name, setting })) };
+              }
+              throw new Error("unexpected");
+            },
+            async end() {},
+          }),
+          alert: () => new Promise(() => {}),
+          onLost: () => process.exit(1),
+          log: () => {},
+        });
+        lock.acquire().then(() => ended());
+      `;
+      const child = spawn(process.execPath, ["-e", script], { stdio: ["ignore", "pipe", "pipe"] });
+      try {
+        const code = await new Promise((resolve) => {
+          child.on("exit", (exitCode) => resolve(exitCode));
+        });
+        expect(code).to.equal(1);
+      } finally {
+        child.kill("SIGKILL");
+      }
     });
   });
 

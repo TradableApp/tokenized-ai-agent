@@ -612,6 +612,7 @@ describe("aiAgentOracle", function () {
       stubs["@sentry/node"].flush = sinon.stub().rejects(new Error("flush failed"));
 
       try {
+        await lockOptions.drain();
         await lockOptions.onLost("57P01");
       } finally {
         delete stubs["@sentry/node"].flush;
@@ -636,13 +637,19 @@ describe("aiAgentOracle", function () {
       expect(mine, "the answer is being sent").to.be.a("function");
       const exit = sinon.stub(process, "exit");
 
-      const losing = lockOptions.onLost("57P01");
+      // The lock module runs the drain (bounded by its own 5 s) and then onLost.
+      let drained = false;
+      const draining = lockOptions.drain().then(() => {
+        drained = true;
+      });
       await settle();
-      sinon.assert.notCalled(exit);
+      expect(drained, "the send under way is waited for").to.equal(false);
 
       mine();
       await answering;
-      await losing;
+      await draining;
+      sinon.assert.notCalled(exit);
+      await lockOptions.onLost("57P01");
       sinon.assert.calledOnceWithExactly(exit, 1);
     });
 
