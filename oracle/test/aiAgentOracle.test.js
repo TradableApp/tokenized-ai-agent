@@ -797,6 +797,57 @@ describe("aiAgentOracle", function () {
       expect(criticalAlerts()).to.deep.equal([]);
     });
 
+    it("sends nothing when the lock goes after the work began and before its send", async () => {
+      const oracle = loadOracle({ postgresUrl: LOCK_DB_URL, mockAi: true });
+      await oracle.start();
+      // What the start itself alerted (the key publish on these stubs) is not under test here.
+      stubs["./alerting"].sendAlert.resetHistory();
+      const { contract } = stubs["./contractUtility"].initializeOracle();
+      const upload = stubs["./storage/storage"].uploadData;
+      upload.resetHistory();
+      let readsUnderTheMutex = 0;
+      // The lock's session ends while the work, its answer stored, reads the chain a last time
+      // under the transaction mutex.
+      contract.isJobFinalized.callsFake(async () => {
+        if (upload.called) {
+          readsUnderTheMutex += 1;
+          confirmAnswer = false;
+        }
+        return false;
+      });
+
+      const thrown = await oracle
+        .handleAndRecord("PromptSubmitted", oracle.handlePrompt, ...promptArgs(), promptEvent())
+        .then(
+          () => null,
+          (error) => error,
+        );
+
+      expect(readsUnderTheMutex, "the work had begun under the mutex").to.equal(1);
+      expect(thrown).to.be.instanceOf(ProcessLockLostError);
+      expect(contract.submitAnswer.called, "nothing is sent").to.equal(false);
+      expect(criticalAlerts()).to.deep.equal([]);
+    });
+
+    it("asks the lock right before every answer, branch and metadata transaction", () => {
+      const source = require("node:fs").readFileSync(
+        require("node:path").join(__dirname, "../src/aiAgentOracle.js"),
+        "utf8",
+      );
+      const code = source.split("\n").filter((line) => {
+        const text = line.trim();
+        return text !== "" && !text.startsWith("//") && !text.startsWith("*");
+      });
+      const sends = code
+        .map((line, index) => ({ line, index }))
+        .filter(({ line }) => /contract\.submit[A-Za-z]+\(/.test(line));
+
+      expect(sends).to.have.length(4);
+      for (const { line, index } of sends) {
+        expect(code[index - 1].trim(), line.trim()).to.equal("await requireLockBeforeSend();");
+      }
+    });
+
     it("saves no cursor when the lock's check before the save finds it gone", async () => {
       const oracle = loadOracle({ postgresUrl: LOCK_DB_URL });
       await oracle.start();
