@@ -287,6 +287,27 @@ describe("branchRecord", () => {
       for (const ms of waits) expect(ms).to.be.above(0);
     });
 
+    it("waits once, not also the gap between queries, before reading a failed chunk again", async () => {
+      const waits = [];
+      let failures = 1;
+      await anyLogInRange({
+        fromBlock: 0,
+        toBlock: 9,
+        batchSize: 10,
+        sleep: async (ms) => waits.push(ms),
+        readLogs: async () => {
+          if (failures > 0) {
+            failures -= 1;
+            throw new Error("node busy");
+          }
+          return [];
+        },
+      });
+
+      // One chunk, read twice: the retry's wait and nothing else.
+      expect(waits).to.have.lengthOf(1);
+    });
+
     it("reads a chunk that failed again, not the whole range", async () => {
       const ranges = [];
       let failures = 2;

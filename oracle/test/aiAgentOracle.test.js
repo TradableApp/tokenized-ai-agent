@@ -3536,6 +3536,26 @@ describe("aiAgentOracle", function () {
         expect(await stateStore.countFailedJobs()).to.deep.equal({ pending: 0, exhausted: 0 });
       });
 
+      it("raises one alert when the dropped row could not be removed and is retried", async () => {
+        await queueAndServe(
+          "bad-retry-not-removed",
+          "MetadataUpdateRequested",
+          metadataArgs(unreadable),
+        );
+        const completeJob = sinon.stub(stateStore, "completeJob");
+        completeJob.onCall(0).rejects(new Error("store down"));
+        completeJob.callThrough();
+
+        await aiAgentOracle.retryFailedJobs();
+        expect(await stateStore.countFailedJobs()).to.deep.equal({ pending: 1, exhausted: 0 });
+        // The row kept its lease; once that runs out it is offered, and dropped, again.
+        storeClock.ms += 24 * 60 * 60 * 1000;
+        await aiAgentOracle.retryFailedJobs();
+
+        expect(await stateStore.countFailedJobs()).to.deep.equal({ pending: 0, exhausted: 0 });
+        expect(droppedAlerts()).to.have.lengthOf(1);
+      });
+
       const rerunOf = (event, eventName) =>
         stateStore.requeueForRerun({
           transactionHash: event.transactionHash,
