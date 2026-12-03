@@ -272,6 +272,244 @@ function behavesLikeAStateStore(setup) {
     });
   });
 
+  describe("an event queued to run again (requeueForRerun)", () => {
+    // An operator asks for a dropped branch, rename or delete to be done again. The row is the
+    // same pointer the retry pass already reads: the oracle re-reads the event from the chain.
+    const rerun = (overrides = {}) =>
+      job({ eventName: "BranchRequested", delayMs: undefined, ...overrides });
+
+    it("queues an event with no row, due at once and with no attempts", async () => {
+      const outcome = await ctx.store.requeueForRerun(rerun());
+
+      expect(outcome).to.equal("queued");
+      const [claimed] = await ctx.store.claimDueJobs({ limit: 10, leaseMs: MINUTE });
+      expect(claimed).to.include({
+        transactionHash: TX_A,
+        logIndex: 3,
+        eventName: "BranchRequested",
+        blockNumber: 100,
+        attempts: 0,
+      });
+    });
+
+    it("puts an exhausted event back to waiting, its attempts and error cleared, due at once", async () => {
+      await ctx.store.enqueueFailedJob(rerun());
+      const [claimed] = await ctx.store.claimDueJobs({ limit: 10, leaseMs: MINUTE });
+      await ctx.store.exhaustJob(claimed.id, { error: "gave up" });
+
+      const outcome = await ctx.store.requeueForRerun(rerun());
+
+      expect(outcome).to.equal("requeued");
+      expect(await ctx.store.countFailedJobs()).to.deep.equal({ pending: 1, exhausted: 0 });
+      const [again] = await ctx.store.claimDueJobs({ limit: 10, leaseMs: MINUTE });
+      expect(again).to.include({ transactionHash: TX_A, logIndex: 3, attempts: 0 });
+      expect(again.lastError).to.not.include("gave up");
+    });
+
+    // The operator who asked is told when it is handled, so a waiting row is marked; its
+    // schedule and attempts are left as they are.
+    it("marks an event already waiting, and leaves its schedule and attempts as they are", async () => {
+      const { isRerunJob } = loadStore();
+      await ctx.store.enqueueFailedJob(rerun({ delayMs: 0 }));
+      const [claimed] = await ctx.store.claimDueJobs({ limit: 10, leaseMs: MINUTE });
+      await ctx.store.rescheduleJob(claimed.id, { delayMs: 10 * MINUTE, error: "503" });
+
+      const outcome = await ctx.store.requeueForRerun(rerun());
+
+      expect(outcome).to.equal("already-queued");
+      expect(await ctx.store.countFailedJobs()).to.deep.equal({ pending: 1, exhausted: 0 });
+      expect(await ctx.store.claimDueJobs({ limit: 10, leaseMs: MINUTE })).to.have.length(0);
+      clock.ms += 10 * MINUTE;
+      const [again] = await ctx.store.claimDueJobs({ limit: 10, leaseMs: MINUTE });
+      expect(isRerunJob(again)).to.equal(true);
+      expect(again.attempts).to.equal(1);
+    });
+
+    it("takes the event's name and block from the request when it puts an exhausted row back", async () => {
+      await ctx.store.enqueueFailedJob(rerun({ eventName: "MetadataUpdateRequested" }));
+      const [claimed] = await ctx.store.claimDueJobs({ limit: 10, leaseMs: MINUTE });
+      await ctx.store.exhaustJob(claimed.id, { error: "gave up" });
+
+      await ctx.store.requeueForRerun(rerun({ blockNumber: 101 }));
+
+      const [again] = await ctx.store.claimDueJobs({ limit: 10, leaseMs: MINUTE });
+      expect(again).to.include({ eventName: "BranchRequested", blockNumber: 101 });
+    });
+
+    it("keeps one row when the same event is asked for twice at once", async () => {
+      const outcomes = await Promise.all([
+        ctx.store.requeueForRerun(rerun()),
+        ctx.store.requeueForRerun(rerun()),
+      ]);
+
+      expect([...outcomes].sort()).to.deep.equal(["already-queued", "queued"]);
+      expect(await ctx.store.countFailedJobs()).to.deep.equal({ pending: 1, exhausted: 0 });
+    });
+
+    it("tells a re-run not yet attempted from one that failed an attempt", async () => {
+      const { isUnattemptedRerun } = loadStore();
+      await ctx.store.requeueForRerun(rerun());
+      const [claimed] = await ctx.store.claimDueJobs({ limit: 10, leaseMs: MINUTE });
+      expect(isUnattemptedRerun(claimed)).to.equal(true);
+
+      await ctx.store.rescheduleJob(claimed.id, { delayMs: 0, error: "503" });
+
+      const [again] = await ctx.store.claimDueJobs({ limit: 10, leaseMs: MINUTE });
+      expect(isUnattemptedRerun(again)).to.equal(false);
+      expect(isUnattemptedRerun({ lastError: null })).to.equal(false);
+    });
+
+    it("keeps the bare mark through an attempt rescheduled with no error", async () => {
+      const { RERUN_MARK } = loadStore();
+      await ctx.store.requeueForRerun(rerun());
+      const [claimed] = await ctx.store.claimDueJobs({ limit: 10, leaseMs: MINUTE });
+
+      await ctx.store.rescheduleJob(claimed.id, { delayMs: 0, error: null });
+
+      const [again] = await ctx.store.claimDueJobs({ limit: 10, leaseMs: MINUTE });
+      expect(again.lastError).to.equal(RERUN_MARK);
+    });
+
+    // The operator asserts a branch was never submitted when the range is too long for the
+    // oracle to check: the row carries that, and keeps it through a failed attempt.
+    it("carries the operator's word that a branch was not submitted", async () => {
+      const { isBranchAsserted, isRerunJob, isUnattemptedRerun } = loadStore();
+      await ctx.store.requeueForRerun(rerun({ branchNotSubmitted: true }));
+      const [claimed] = await ctx.store.claimDueJobs({ limit: 10, leaseMs: MINUTE });
+      expect(isRerunJob(claimed)).to.equal(true);
+      expect(isBranchAsserted(claimed)).to.equal(true);
+      expect(isUnattemptedRerun(claimed)).to.equal(true);
+
+      await ctx.store.rescheduleJob(claimed.id, { delayMs: 0, error: "503" });
+
+      const [again] = await ctx.store.claimDueJobs({ limit: 10, leaseMs: MINUTE });
+      expect(isBranchAsserted(again)).to.equal(true);
+      expect(isUnattemptedRerun(again)).to.equal(false);
+      expect(again.lastError).to.include("503");
+    });
+
+    it("does not carry that word on an ordinary re-run, or on any other event", async () => {
+      const { isBranchAsserted } = loadStore();
+      await ctx.store.requeueForRerun(rerun());
+      const [claimed] = await ctx.store.claimDueJobs({ limit: 10, leaseMs: MINUTE });
+      expect(isBranchAsserted(claimed)).to.equal(false);
+
+      const error = await ctx.store
+        .requeueForRerun(
+          rerun({
+            transactionHash: TX_B,
+            eventName: "MetadataUpdateRequested",
+            branchNotSubmitted: true,
+          }),
+        )
+        .then(
+          () => null,
+          (e) => e,
+        );
+      expect(error).to.be.instanceOf(TypeError);
+    });
+
+    // The notice is decided by the row as it is removed, so a mark made while a retry of the
+    // row is under way still counts.
+    it("gives back the error text of the row it removes, and null when none is removed", async () => {
+      const { isRerunJob } = loadStore();
+      await ctx.store.enqueueFailedJob(rerun({ delayMs: 0 }));
+      const [claimed] = await ctx.store.claimDueJobs({ limit: 10, leaseMs: MINUTE });
+      expect(isRerunJob(claimed)).to.equal(false);
+      await ctx.store.requeueForRerun(rerun());
+
+      const removed = await ctx.store.completeJob(claimed.id);
+
+      expect(isRerunJob({ lastError: removed })).to.equal(true);
+      expect(await ctx.store.completeJob(claimed.id)).to.equal(null);
+    });
+
+    it("drops the mark when a re-run is exhausted", async () => {
+      const { isRerunJob } = loadStore();
+      await ctx.store.requeueForRerun(rerun());
+      const [claimed] = await ctx.store.claimDueJobs({ limit: 10, leaseMs: MINUTE });
+
+      await ctx.store.exhaustJob(claimed.id, { error: "gave up" });
+
+      const [exhausted] = await ctx.store.listExhaustedJobs();
+      expect(isRerunJob(exhausted)).to.equal(false);
+    });
+
+    it("treats the same transaction hash in another letter case as the same event", async () => {
+      await ctx.store.requeueForRerun(rerun());
+
+      const outcome = await ctx.store.requeueForRerun(
+        rerun({ transactionHash: TX_A.toUpperCase().replace("0X", "0x") }),
+      );
+
+      expect(outcome).to.equal("already-queued");
+      expect(await ctx.store.countFailedJobs()).to.deep.equal({ pending: 1, exhausted: 0 });
+    });
+
+    it("rejects what does not identify an on-chain event, as a queued failure does", async () => {
+      for (const bad of [{ transactionHash: "0x1234" }, { logIndex: -1 }, { eventName: "" }]) {
+        let error;
+        try {
+          await ctx.store.requeueForRerun(rerun(bad));
+        } catch (e) {
+          error = e;
+        }
+        expect(error, JSON.stringify(bad)).to.be.instanceOf(TypeError);
+      }
+      expect(await ctx.store.countFailedJobs()).to.deep.equal({ pending: 0, exhausted: 0 });
+    });
+
+    // The oracle tells the operator a request is done only when the operator asked for it to be
+    // run again, so a row queued here must read differently from an ordinary failed attempt.
+    it("marks an event queued to run again, and not an ordinary failed one", async () => {
+      const { isRerunJob } = loadStore();
+      await ctx.store.requeueForRerun(rerun());
+      await ctx.store.enqueueFailedJob(rerun({ transactionHash: TX_B, delayMs: 0 }));
+
+      const claimed = await ctx.store.claimDueJobs({ limit: 10, leaseMs: MINUTE });
+
+      const byTx = Object.fromEntries(claimed.map((j) => [j.transactionHash, isRerunJob(j)]));
+      expect(byTx).to.deep.equal({ [TX_A]: true, [TX_B]: false });
+    });
+
+    it("marks an exhausted event put back to waiting", async () => {
+      const { isRerunJob } = loadStore();
+      await ctx.store.enqueueFailedJob(rerun());
+      const [claimed] = await ctx.store.claimDueJobs({ limit: 10, leaseMs: MINUTE });
+      await ctx.store.exhaustJob(claimed.id, { error: "gave up" });
+
+      await ctx.store.requeueForRerun(rerun());
+
+      const [again] = await ctx.store.claimDueJobs({ limit: 10, leaseMs: MINUTE });
+      expect(isRerunJob(again)).to.equal(true);
+    });
+
+    it("keeps the mark through a failed attempt, with that attempt's error", async () => {
+      const { isRerunJob } = loadStore();
+      await ctx.store.requeueForRerun(rerun());
+      const [claimed] = await ctx.store.claimDueJobs({ limit: 10, leaseMs: MINUTE });
+
+      await ctx.store.rescheduleJob(claimed.id, { delayMs: 0, error: "503 from storage" });
+
+      const [again] = await ctx.store.claimDueJobs({ limit: 10, leaseMs: MINUTE });
+      expect(isRerunJob(again)).to.equal(true);
+      expect(again.attempts).to.equal(1);
+      expect(again.lastError).to.include("503 from storage");
+    });
+
+    it("does not mark an ordinary failed attempt whose error text starts like the mark", async () => {
+      const { isRerunJob, RERUN_MARK } = loadStore();
+      await ctx.store.enqueueFailedJob(rerun({ delayMs: 0 }));
+      const [claimed] = await ctx.store.claimDueJobs({ limit: 10, leaseMs: MINUTE });
+
+      await ctx.store.rescheduleJob(claimed.id, { delayMs: 0, error: `${RERUN_MARK} 503` });
+
+      const [again] = await ctx.store.claimDueJobs({ limit: 10, leaseMs: MINUTE });
+      expect(isRerunJob(again)).to.equal(false);
+      expect(again.lastError).to.include("503");
+    });
+  });
+
   describe("metadata updates", () => {
     const at = (blockNumber, logIndex, conversationId = "7") => ({
       conversationId,
@@ -350,6 +588,23 @@ function behavesLikeAStateStore(setup) {
         logIndex: 0,
       });
       expect(await ctx.store.lastMetadataUpdate((big - 1n).toString())).to.equal(null);
+    });
+
+    // A branch's own record is kept under the new conversation's id plus 2^256: 78 decimal
+    // digits at most, which the Postgres column must keep whole and its check must accept.
+    it("keeps a branch's own record apart from its conversation's, up to the largest id", async () => {
+      const { branchRecordKey } = require("../src/oracleState/branchRecord");
+      for (const id of [0n, 2n ** 256n - 1n]) {
+        const key = branchRecordKey(id);
+        expect(await ctx.store.recordMetadataUpdate(at(9, 1, key))).to.equal(true);
+
+        expect(await ctx.store.lastMetadataUpdate(key)).to.deep.equal({
+          blockNumber: 9,
+          logIndex: 1,
+        });
+        expect(await ctx.store.lastMetadataUpdate(id.toString())).to.equal(null);
+      }
+      expect(branchRecordKey(2n ** 256n - 1n)).to.have.lengthOf(78);
     });
 
     it("rejects a malformed conversation id or position", async () => {
@@ -508,6 +763,52 @@ describe("oracle state store", () => {
         );
       });
 
+      // One statement, so two re-runs of one event at once cannot both read it as exhausted, or
+      // both miss it, between an insert and an update.
+      it("queues an event to run again in one statement, and says which of the three it did", async () => {
+        const { createPostgresStateStore } = loadStore();
+        const statements = [];
+        const counted = new Proxy(db, {
+          get(target, prop) {
+            const value = Reflect.get(target, prop);
+            if (typeof value !== "function") return value;
+            return (...args) => {
+              if (["insert", "update", "delete", "execute", "transaction"].includes(prop)) {
+                statements.push(prop);
+              }
+              return value.apply(target, args);
+            };
+          },
+        });
+        const store = createPostgresStateStore({
+          db: counted,
+          chainId: CHAIN_ID,
+          contractAddress: CONTRACT,
+        });
+        const event = {
+          transactionHash: TX_A,
+          logIndex: 3,
+          eventName: "BranchRequested",
+          blockNumber: 100,
+        };
+        const outcomeIn = async (step) => {
+          statements.length = 0;
+          const outcome = await step();
+          return { outcome, statements: [...statements] };
+        };
+
+        const queued = await outcomeIn(() => store.requeueForRerun(event));
+        const waiting = await outcomeIn(() => store.requeueForRerun(event));
+        const [claimed] = await store.claimDueJobs({ limit: 1, leaseMs: MINUTE });
+        await store.exhaustJob(claimed.id, { error: "gave up" });
+        const requeued = await outcomeIn(() => store.requeueForRerun(event));
+
+        expect(queued).to.deep.equal({ outcome: "queued", statements: ["insert"] });
+        expect(waiting).to.deep.equal({ outcome: "already-queued", statements: ["insert"] });
+        expect(requeued).to.deep.equal({ outcome: "requeued", statements: ["insert"] });
+        expect(await store.countFailedJobs()).to.deep.equal({ pending: 1, exhausted: 0 });
+      });
+
       it("the status list in code is the one the database enforces", () => {
         const { ORACLE_JOB_STATUSES } = require("../src/oracleState/schema");
 
@@ -527,6 +828,53 @@ describe("oracle state store", () => {
         now,
       });
       return { store, close: () => fs.rm(dir, { recursive: true, force: true }) };
+    });
+
+    // A jobs file that cannot be read is not taken as empty and written over.
+    it("refuses to queue a re-run over a jobs file it cannot parse, and leaves the file", async () => {
+      const { createFileStateStore } = loadStore();
+      const dir = await fs.mkdtemp(path.join(os.tmpdir(), "oracle-state-"));
+      const jobsPath = path.join(dir, "failed-jobs.json");
+      await fs.writeFile(jobsPath, '[{"id": "half-writ');
+      const store = createFileStateStore({
+        statePath: path.join(dir, "oracle-state.json"),
+        jobsPath,
+      });
+
+      const error = await store
+        .requeueForRerun({
+          transactionHash: TX_A,
+          logIndex: 3,
+          eventName: "BranchRequested",
+          blockNumber: 100,
+        })
+        .then(
+          () => null,
+          (e) => e,
+        );
+
+      expect(error).to.be.instanceOf(Error);
+      expect(await fs.readFile(jobsPath, "utf-8")).to.equal('[{"id": "half-writ');
+      await fs.rm(dir, { recursive: true, force: true });
+    });
+
+    it("queues a re-run when the jobs file does not exist yet", async () => {
+      const { createFileStateStore } = loadStore();
+      const dir = await fs.mkdtemp(path.join(os.tmpdir(), "oracle-state-"));
+      const store = createFileStateStore({
+        statePath: path.join(dir, "oracle-state.json"),
+        jobsPath: path.join(dir, "failed-jobs.json"),
+      });
+
+      const outcome = await store.requeueForRerun({
+        transactionHash: TX_A,
+        logIndex: 3,
+        eventName: "BranchRequested",
+        blockNumber: 100,
+      });
+
+      expect(outcome).to.equal("queued");
+      await fs.rm(dir, { recursive: true, force: true });
     });
 
     it("keeps metadata positions through a restart (a new store on the same file)", async () => {

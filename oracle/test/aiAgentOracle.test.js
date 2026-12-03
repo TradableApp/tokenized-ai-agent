@@ -97,6 +97,10 @@ describe("aiAgentOracle", function () {
           RegenerationRequested: sinon.stub(),
           BranchRequested: sinon.stub(),
           MetadataUpdateRequested: sinon.stub(),
+          // The one chain read a branch can need (isAppliedBranch).
+          ConversationBranched: sinon
+            .stub()
+            .callsFake((...args) => ({ event: "ConversationBranched", args })),
         },
         // The interface is needed for retryFailedJobs to parse logs from receipts.
         interface: {
@@ -106,6 +110,8 @@ describe("aiAgentOracle", function () {
         },
       },
       isSapphire: false,
+      // The branch lookup's pause between queries and its retry waits.
+      lookupSleep: () => Promise.resolve(),
     };
 
     // Prevent the terminal from hanging after tests by stubbing the global setInterval.
@@ -504,6 +510,29 @@ describe("aiAgentOracle", function () {
 
         expect(queryFilter.firstCall.args[1]).to.equal(6400);
         expect(cursorAtFirstScan).to.equal(5000);
+      });
+
+      it("says in its alert that branches, renames and deletes before the window are lost too, and not refunded", async () => {
+        resumeCursorOverride = async ({ onUnavailable }) => {
+          await onUnavailable(new Error("read timed out"));
+          return { cursor: null, source: "unavailable" };
+        };
+        queryFilter.resolves([]);
+
+        try {
+          await aiAgentOracle.start();
+        } finally {
+          resumeCursorOverride = undefined;
+        }
+
+        const call = stubs["./alerting"].sendAlert
+          .getCalls()
+          .find((c) => c.args[0] === "Oracle could not read its stored cursor");
+        expect(call, "the cursor alert").to.not.equal(undefined);
+        const message = call.args[1];
+        expect(message).to.include("branches, renames and deletes");
+        expect(message).to.include("no timeout refunds");
+        expect(message).to.include("A dropped branch, rename or delete");
       });
 
       it("falls back to 200 ms blocks when the block time cannot be measured", async () => {
@@ -2784,10 +2813,11 @@ describe("aiAgentOracle", function () {
     });
 
     it("processes a branch with no record as before", async () => {
-      await branch(aiAgentOracle, branchEvent(10));
+      expect(await branch(aiAgentOracle, branchEvent(10))).to.equal("applied");
 
       expect(uploads.callCount).to.equal(3);
       sinon.assert.calledOnce(contract.submitBranch);
+      sinon.assert.notCalled(contract.queryFilter);
     });
 
     it("makes no key read, no upload and no transaction for a branch already submitted", async () => {
@@ -2795,11 +2825,12 @@ describe("aiAgentOracle", function () {
       const readsBefore = keyReads.callCount;
       const uploadsBefore = uploads.callCount;
 
-      await branch(aiAgentOracle, branchEvent(10));
+      expect(await branch(aiAgentOracle, branchEvent(10))).to.equal("already-applied");
 
       expect(keyReads.callCount, "no key read").to.equal(readsBefore);
       expect(uploads.callCount, "no upload").to.equal(uploadsBefore);
       sinon.assert.calledOnce(contract.submitBranch);
+      sinon.assert.notCalled(contract.queryFilter);
     });
 
     it("skips it after a restart too, from the stored record", async () => {
@@ -2856,10 +2887,1099 @@ describe("aiAgentOracle", function () {
       await branch(aiAgentOracle, branchEvent(10));
       await rename(aiAgentOracle, branchEvent(11));
 
-      // The scan meets the branch again: the record is now the rename's, which is after it.
+      // The scan meets the branch again: its own record says it was submitted.
       await branch(aiAgentOracle, branchEvent(10));
 
       sinon.assert.calledOnce(contract.submitBranch);
+    });
+
+    it("skips it after a restart too, once a later rename was applied", async () => {
+      await branch(aiAgentOracle, branchEvent(10));
+      await rename(aiAgentOracle, branchEvent(11));
+      const restarted = withTestKeys(proxyquire("../src/aiAgentOracle", stubs), stubs["./ecies"]);
+      restarted.initForTest({ ...stubs["./contractUtility"].initializeOracle(), stateStore });
+
+      await branch(restarted, branchEvent(10));
+
+      sinon.assert.calledOnce(contract.submitBranch);
+    });
+
+    it("submits a branch never submitted, though a later rename of its conversation was applied", async () => {
+      // The agent accepts a rename of the new conversation once the branch is requested, so the
+      // rename can land first. Its record is not the branch's, and the chain has no
+      // ConversationBranched for it.
+      await rename(aiAgentOracle, branchEvent(11));
+      contract.queryFilter.resolves([]);
+
+      expect(await branch(aiAgentOracle, branchEvent(10))).to.equal("applied");
+
+      sinon.assert.calledOnce(contract.submitBranch);
+    });
+
+    // A branch an older version recorded only under its new conversation's id, whose
+    // conversation was renamed since: no record is at its position any more, so the chain
+    // decides, from the request's block.
+    describe("recorded by an older version and renamed since", () => {
+      const ranges = () => contract.queryFilter.getCalls().map((c) => [c.args[1], c.args[2]]);
+
+      beforeEach(async () => {
+        await stateStore.recordMetadataUpdate({
+          conversationId: String(NEW_CONVERSATION),
+          blockNumber: 11,
+          logIndex: 0,
+        });
+      });
+
+      it("is done when the chain has its ConversationBranched event, and its own record is written", async () => {
+        contract.queryFilter.onCall(0).resolves([]);
+        contract.queryFilter.onCall(1).resolves([{ blockNumber: 2500 }]);
+
+        expect(await branch(aiAgentOracle, branchEvent(10))).to.equal("already-applied");
+
+        sinon.assert.notCalled(contract.submitBranch);
+        expect(uploads.callCount, "no upload").to.equal(0);
+        expect(ranges(), "stops at the first hit").to.deep.equal([
+          [10, 2009],
+          [2010, 4009],
+        ]);
+        const filter = contract.queryFilter.firstCall.args[0];
+        expect(filter.event).to.equal("ConversationBranched");
+        expect(filter.args[1]).to.equal(BigInt(NEW_CONVERSATION));
+        const { branchRecordKey } = require("../src/oracleState/branchRecord");
+        expect(
+          await stateStore.lastMetadataUpdate(branchRecordKey(String(NEW_CONVERSATION))),
+        ).to.deep.equal({ blockNumber: 10, logIndex: 0 });
+      });
+
+      it("reads the chain only once, then the record it wrote", async () => {
+        contract.queryFilter.resolves([{ blockNumber: 12 }]);
+        await branch(aiAgentOracle, branchEvent(10));
+        contract.queryFilter.resetHistory();
+
+        expect(await branch(aiAgentOracle, branchEvent(10))).to.equal("already-applied");
+
+        sinon.assert.notCalled(contract.queryFilter);
+      });
+
+      it("is submitted when the chain has no such event, read to the head in batches", async () => {
+        contract.queryFilter.resolves([]);
+
+        expect(await branch(aiAgentOracle, branchEvent(10))).to.equal("applied");
+
+        sinon.assert.calledOnce(contract.submitBranch);
+        expect(ranges()).to.deep.equal([
+          [10, 2009],
+          [2010, 4009],
+          [4010, 6009],
+          [6010, 8009],
+          [8010, 10000],
+        ]);
+      });
+
+      // Too many blocks to look up: the oracle cannot tell, so it neither submits nor skips.
+      it("gives up at once, with its alert, when the range is too long to check", async () => {
+        contract.isOracle.resolves(true);
+        stubs["./contractUtility"].initializeOracle().provider.getBlockNumber.resolves(10_000_000);
+        const logged = sinon.stub(console, "error");
+
+        await aiAgentOracle.handleAndRecord(
+          "BranchRequested",
+          aiAgentOracle.handleBranch,
+          USER,
+          123,
+          457,
+          NEW_CONVERSATION,
+          encrypted({ originalTitle: "My Conversation" }),
+          "0x6b6579",
+          branchEvent(10),
+        );
+
+        sinon.assert.notCalled(contract.submitBranch);
+        sinon.assert.notCalled(contract.queryFilter);
+        expect(await stateStore.countFailedJobs()).to.deep.equal({ pending: 0, exhausted: 0 });
+        const dropped = stubs["./alerting"].sendAlert
+          .getCalls()
+          .map((call) => call.args)
+          .filter(([title]) => /dropped/i.test(title));
+        expect(dropped).to.have.lengthOf(1);
+        expect(dropped[0][1]).to.include("Reason: branch-unclear");
+        const lines = logged
+          .getCalls()
+          .map((call) => String(call.args[0]))
+          .filter((line) => line.startsWith("[Dropped]"));
+        expect(lines).to.have.lengthOf(1);
+        expect(lines[0]).to.include("reason branch-unclear");
+      });
+
+      it("is retried, not taken as not found, when the head is below the request's block", async () => {
+        contract.isOracle.resolves(true);
+        stubs["./contractUtility"].initializeOracle().provider.getBlockNumber.resolves(5);
+
+        await aiAgentOracle.handleAndRecord(
+          "BranchRequested",
+          aiAgentOracle.handleBranch,
+          USER,
+          123,
+          457,
+          NEW_CONVERSATION,
+          encrypted({ originalTitle: "My Conversation" }),
+          "0x6b6579",
+          branchEvent(10),
+        );
+
+        sinon.assert.notCalled(contract.submitBranch);
+        expect(await stateStore.countFailedJobs()).to.deep.equal({ pending: 1, exhausted: 0 });
+      });
+
+      it("reads a chunk that failed again, and goes on from there", async () => {
+        contract.queryFilter.resolves([]);
+        contract.queryFilter.onCall(1).rejects(new Error("429 Too Many Requests"));
+
+        expect(await branch(aiAgentOracle, branchEvent(10))).to.equal("applied");
+
+        expect(ranges()).to.deep.equal([
+          [10, 2009],
+          [2010, 4009],
+          [2010, 4009],
+          [4010, 6009],
+          [6010, 8009],
+          [8010, 10000],
+        ]);
+      });
+
+      it("is retried, not submitted, when the chain cannot be read", async () => {
+        contract.isOracle.resolves(true);
+        contract.queryFilter.rejects(new Error("connect ECONNREFUSED 10.1.2.3:8545"));
+
+        await aiAgentOracle.handleAndRecord(
+          "BranchRequested",
+          aiAgentOracle.handleBranch,
+          USER,
+          123,
+          457,
+          NEW_CONVERSATION,
+          encrypted({ originalTitle: "My Conversation" }),
+          "0x6b6579",
+          branchEvent(10),
+        );
+
+        sinon.assert.notCalled(contract.submitBranch);
+        expect(await stateStore.countFailedJobs()).to.deep.equal({ pending: 1, exhausted: 0 });
+      });
+    });
+
+    it("takes a record at the branch's own position, kept before branches had their own, as done", async () => {
+      await stateStore.recordMetadataUpdate({
+        conversationId: String(NEW_CONVERSATION),
+        blockNumber: 10,
+        logIndex: 0,
+      });
+
+      await branch(aiAgentOracle, branchEvent(10));
+
+      sinon.assert.notCalled(contract.submitBranch);
+    });
+  });
+
+  // The record of updates applied in this process is a fallback for a record the store could not
+  // write; it keeps only the newest ones, so it cannot grow for the life of the process.
+  describe("updates applied in this process", () => {
+    const encrypted = (obj) => ethers.toUtf8Bytes(createEncryptedString(obj, FAKE_SESSION_KEY));
+    const at = (blockNumber) => ({
+      blockNumber,
+      index: 0,
+      transactionHash: txHash(`kept-${blockNumber}-${Math.random()}`),
+      getBlock: () => Promise.resolve({ timestamp: Math.floor(Date.now() / 1000) }),
+    });
+    const rename = (conversationId, blockNumber) =>
+      aiAgentOracle.handleMetadataUpdate(
+        "0xUser",
+        conversationId,
+        encrypted({ title: "Renamed", isDeleted: false }),
+        "0x6b6579",
+        at(blockNumber),
+      );
+
+    it("keeps at most its limit, the oldest going first", async () => {
+      aiAgentOracle.initForTest({
+        ...stubs["./contractUtility"].initializeOracle(),
+        stateStore,
+        metadataInProcessLimit: 2,
+      });
+      sinon.stub(stateStore, "recordMetadataUpdate").rejects(new Error("connection terminated"));
+      sinon.stub(console, "error");
+      const { contract } = stubs["./contractUtility"].initializeOracle();
+
+      for (const id of [1, 2, 3]) await rename(id, 20);
+      expect(contract.submitConversationMetadata.callCount).to.equal(3);
+
+      // Conversation 3 is still held: an earlier update of it is skipped.
+      expect(await rename(3, 19)).to.equal("superseded");
+      // Conversation 1 went first: the process no longer holds it.
+      expect(await rename(1, 19)).to.equal("applied");
+    });
+  });
+
+  describe("a dropped branch, rename or delete", () => {
+    // A branch, a rename and a delete are paid straight to the treasury, and nothing refunds
+    // them. Every place the oracle gives one up raises one alert naming the event, and a request
+    // queued again (by the operator's script) that the oracle completes is told of once.
+    const USER = "0xUser";
+    const AGENT_ADDRESS = "0x000000000000000000000000000000000000C0dE";
+    const encrypted = (obj) => ethers.toUtf8Bytes(createEncryptedString(obj, FAKE_SESSION_KEY));
+    const unreadable = ethers.toUtf8Bytes("not a sealed payload");
+    const eventAt = (seed, { blockNumber = 20, index = 3 } = {}) => ({
+      blockNumber,
+      index,
+      transactionHash: txHash(seed),
+      getBlock: () => Promise.resolve({ timestamp: Math.floor(Date.now() / 1000) }),
+    });
+    const branchArgs = (payload) => [USER, 123, 457, 124, payload, "0x6b6579"];
+    const metadataArgs = (payload) => [USER, 77, payload, "0x6b6579"];
+
+    const alerts = () => stubs["./alerting"].sendAlert.getCalls().map((call) => call.args);
+    const droppedAlerts = () => alerts().filter(([title]) => /dropped/i.test(title));
+    const settle = () => new Promise((resolve) => setImmediate(resolve));
+    // The one log line every give-up writes, whatever happens to its alert.
+    const droppedLines = (logged) =>
+      logged
+        .getCalls()
+        .map((call) => String(call.args[0]))
+        .filter((line) => line.startsWith("[Dropped]"));
+
+    let contract;
+    let provider;
+
+    beforeEach(() => {
+      ({ contract, provider } = stubs["./contractUtility"].initializeOracle());
+      contract.isOracle.resolves(true);
+      provider.getBlock.resolves({ timestamp: Math.floor(Date.now() / 1000) });
+    });
+
+    describe("bad input in a burst", () => {
+      // One alert per paid request a sender spoils would hold the shared work queue while it is
+      // sent, and flood the channel. The first few of an hour go out one by one; the rest are
+      // listed in one digest an hour, transaction hash and log index each, for the refunds.
+      const HOUR = 60 * 60 * 1000;
+      let clock;
+
+      beforeEach(() => {
+        clock = { ms: 0 };
+        aiAgentOracle.initForTest({
+          ...stubs["./contractUtility"].initializeOracle(),
+          stateStore,
+          monotonicNow: () => clock.ms,
+        });
+      });
+
+      const dropBranch = (n) =>
+        aiAgentOracle.handleAndRecord(
+          "BranchRequested",
+          aiAgentOracle.handleBranch,
+          ...branchArgs(unreadable),
+          eventAt(`burst-${n}`, { index: n }),
+        );
+
+      it("does not hold the work while the alert is being sent", async () => {
+        stubs["./alerting"].sendAlert.returns(new Promise(() => {}));
+
+        // Settles although the send never does.
+        await dropBranch(1);
+
+        expect(droppedAlerts()).to.have.lengthOf(1);
+      });
+
+      it("sends the first ones one by one and the rest in one digest an hour", async () => {
+        for (let n = 0; n < 15; n++) await dropBranch(n);
+
+        const single = droppedAlerts().filter(([title]) => /Paid branch dropped$/.test(title));
+        expect(single).to.have.lengthOf(10);
+        expect(alerts().filter(([title]) => /digest/i.test(title))).to.have.lengthOf(0);
+
+        clock.ms = HOUR;
+        aiAgentOracle.flushDroppedRequestDigest();
+
+        const digests = alerts().filter(([title]) => /digest/i.test(title));
+        expect(digests).to.have.lengthOf(1);
+        for (let n = 10; n < 15; n++) {
+          expect(digests[0][1]).to.include(eventAt(`burst-${n}`).transactionHash);
+        }
+      });
+
+      it("logs one [Dropped] line per drop, also for those held for the digest", async () => {
+        const logged = sinon.stub(console, "error");
+
+        for (let n = 0; n < 15; n++) await dropBranch(n);
+
+        const lines = logged
+          .getCalls()
+          .map((call) => String(call.args[0]))
+          .filter((line) => line.startsWith("[Dropped]"));
+        expect(lines).to.have.lengthOf(15);
+        lines.forEach((line, n) => {
+          expect(line).to.include("branch");
+          expect(line).to.include(`tx ${eventAt(`burst-${n}`).transactionHash}`);
+          expect(line).to.include(`log ${n}`);
+          expect(line).to.include("conversation 123");
+          expect(line).to.include("reason bad-input");
+          expect(line).to.not.include("not a sealed payload");
+          expect(line).to.not.include(ethers.hexlify(unreadable).slice(2));
+        });
+      });
+
+      it("sends a digest due from the retry pass, with no new drop to send it", async () => {
+        for (let n = 0; n < 15; n++) await dropBranch(n);
+        clock.ms = HOUR;
+
+        await aiAgentOracle.retryFailedJobs();
+
+        const digests = alerts().filter(([title]) => /digest/i.test(title));
+        expect(digests).to.have.lengthOf(1);
+        expect(digests[0][1]).to.include(eventAt("burst-14").transactionHash);
+      });
+
+      it("keeps a digest's requests for the next digest when its send fails", async () => {
+        for (let n = 0; n < 12; n++) await dropBranch(n);
+        clock.ms = HOUR;
+        stubs["./alerting"].sendAlert.rejects(new Error("channel down"));
+        sinon.stub(console, "error");
+
+        aiAgentOracle.flushDroppedRequestDigest();
+        await settle();
+        stubs["./alerting"].sendAlert.resolves();
+        clock.ms = 2 * HOUR;
+        aiAgentOracle.flushDroppedRequestDigest();
+
+        const digests = alerts().filter(([title]) => /digest/i.test(title));
+        expect(digests).to.have.lengthOf(2);
+        for (const n of [10, 11]) {
+          expect(digests[1][1]).to.include(eventAt(`burst-${n}`).transactionHash);
+        }
+      });
+
+      // The send is not waited for, so its failure is only logged: by its kind, never its text.
+      describe("an alert whose send fails", () => {
+        const alertLines = (logged) =>
+          logged
+            .getCalls()
+            .map((call) => call.args.map(String).join(" "))
+            .filter((line) => line.startsWith("[Alerts]"));
+
+        it("logs a send that throws, and the work goes on", async () => {
+          const logged = sinon.stub(console, "error");
+          stubs["./alerting"].sendAlert.throws(new TypeError("thrown at https://hooks.example/x"));
+
+          await dropBranch(1);
+          await settle();
+
+          const lines = alertLines(logged);
+          expect(lines).to.have.lengthOf(1);
+          expect(lines[0]).to.include("TypeError");
+          expect(lines[0]).to.not.include("hooks.example");
+        });
+
+        it("logs a send that rejects", async () => {
+          const logged = sinon.stub(console, "error");
+          stubs["./alerting"].sendAlert.rejects(new Error("rejected at https://hooks.example/x"));
+
+          await dropBranch(1);
+          await settle();
+
+          const lines = alertLines(logged);
+          expect(lines).to.have.lengthOf(1);
+          expect(lines[0]).to.not.include("hooks.example");
+        });
+
+        it("logs a send that has not settled after 15 s as not confirmed", async () => {
+          const logged = sinon.stub(console, "error");
+          stubs["./alerting"].sendAlert.returns(new Promise(() => {}));
+          const timers = sinon.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+          try {
+            await dropBranch(1);
+            expect(alertLines(logged), "nothing before the bound").to.deep.equal([]);
+
+            await timers.tickAsync(15 * 1000);
+          } finally {
+            timers.restore();
+          }
+
+          const lines = alertLines(logged);
+          expect(lines).to.have.lengthOf(1);
+          expect(lines[0]).to.include("not confirmed");
+          expect(lines[0]).to.include("AlertTimeoutError");
+        });
+      });
+
+      it("keeps one alert each for the other reasons, whatever the burst", async () => {
+        for (let n = 0; n < 12; n++) await dropBranch(n);
+        contract.submitConversationMetadata.rejects(new Error("a failure nothing retries"));
+
+        await aiAgentOracle.handleAndRecord(
+          "MetadataUpdateRequested",
+          aiAgentOracle.handleMetadataUpdate,
+          ...metadataArgs(encrypted({ title: "Renamed", isDeleted: false })),
+          eventAt("fatal-after-burst"),
+        );
+
+        expect(
+          droppedAlerts().filter(([, message]) => message.includes("Reason: not-retryable")),
+        ).to.have.lengthOf(1);
+      });
+    });
+
+    describe("on its first handling", () => {
+      it("raises one alert for a branch whose payload cannot be read", async () => {
+        const event = eventAt("bad-branch");
+
+        await aiAgentOracle.handleAndRecord(
+          "BranchRequested",
+          aiAgentOracle.handleBranch,
+          ...branchArgs(unreadable),
+          event,
+        );
+
+        expect(droppedAlerts()).to.have.lengthOf(1);
+        const [title, message] = droppedAlerts()[0];
+        expect(title).to.match(/^CRITICAL: /);
+        expect(title).to.include("branch");
+        expect(message).to.include(`Transaction: ${event.transactionHash}`);
+        expect(message).to.include("Log index: 3");
+        expect(message).to.include("Conversation: 123");
+        expect(message).to.include("Reason: bad-input");
+        sinon.assert.notCalled(contract.submitBranch);
+      });
+
+      it("still raises nothing for a prompt whose payload cannot be read", async () => {
+        await aiAgentOracle.handleAndRecord(
+          "PromptSubmitted",
+          aiAgentOracle.handlePrompt,
+          USER,
+          1,
+          2,
+          3,
+          unreadable,
+          "0x6b6579",
+          eventAt("bad-prompt"),
+        );
+
+        expect(droppedAlerts()).to.have.lengthOf(0);
+        expect(alerts().filter(([title]) => String(title).includes("CRITICAL"))).to.deep.equal([]);
+      });
+
+      it("raises one alert, and not the general one, for a rename that fails for good", async () => {
+        contract.submitConversationMetadata.rejects(new Error("a failure nothing retries"));
+        const event = eventAt("fatal-rename");
+
+        await aiAgentOracle.handleAndRecord(
+          "MetadataUpdateRequested",
+          aiAgentOracle.handleMetadataUpdate,
+          ...metadataArgs(encrypted({ title: "Renamed", isDeleted: false })),
+          event,
+        );
+
+        expect(droppedAlerts()).to.have.lengthOf(1);
+        const [title, message] = droppedAlerts()[0];
+        expect(title).to.include("rename or delete");
+        expect(message).to.include("Conversation: 77");
+        expect(message).to.include("Reason: not-retryable");
+        expect(message).to.not.include("a failure nothing retries");
+        expect(alerts().filter(([t]) => t === "CRITICAL: Oracle Fatal Error")).to.deep.equal([]);
+        sinon.assert.calledWithMatch(stubs["@sentry/node"].captureException, sinon.match.any, {
+          tags: { site: "handle_and_record_fatal" },
+        });
+      });
+
+      it("logs one [Dropped] line for a rename that fails for good", async () => {
+        const logged = sinon.stub(console, "error");
+        contract.submitConversationMetadata.rejects(new Error("a failure nothing retries"));
+        const event = eventAt("fatal-rename-line");
+
+        await aiAgentOracle.handleAndRecord(
+          "MetadataUpdateRequested",
+          aiAgentOracle.handleMetadataUpdate,
+          ...metadataArgs(encrypted({ title: "Renamed", isDeleted: false })),
+          event,
+        );
+
+        expect(droppedLines(logged)).to.deep.equal([
+          `[Dropped] rename or delete: tx ${event.transactionHash} log 3 conversation 77 reason not-retryable`,
+        ]);
+      });
+
+      // The give-up stands whether or not its alert can be built or sent.
+      it("never throws from the alert, and still logs the give-up", async () => {
+        const logged = sinon.stub(console, "error");
+        const event = eventAt("odd-reason");
+
+        expect(() =>
+          aiAgentOracle.alertDroppedRequest({
+            eventName: "BranchRequested",
+            event,
+            args: branchArgs("0x"),
+            reason: "a reason no code passes",
+          }),
+        ).to.not.throw();
+
+        expect(droppedLines(logged)).to.deep.equal([
+          `[Dropped] branch: tx ${event.transactionHash} log 3 conversation 123 reason unknown`,
+        ]);
+        expect(droppedAlerts()).to.have.lengthOf(0);
+      });
+
+      it("raises no dropped alert for a branch queued for a retry", async () => {
+        stubs["./storage/storage"].uploadData.rejects(new RetryableError("storage busy"));
+
+        await aiAgentOracle.handleAndRecord(
+          "BranchRequested",
+          aiAgentOracle.handleBranch,
+          ...branchArgs(encrypted({ originalTitle: "My Conversation" })),
+          eventAt("retryable-branch"),
+        );
+
+        expect(droppedAlerts()).to.have.lengthOf(0);
+        expect(await stateStore.countFailedJobs()).to.deep.equal({ pending: 1, exhausted: 0 });
+      });
+    });
+
+    describe("on a retry", () => {
+      const queueAndServe = async (seed, eventName, args) => {
+        const event = eventAt(seed);
+        await stateStore.enqueueFailedJob({
+          transactionHash: event.transactionHash,
+          logIndex: event.index,
+          eventName,
+          blockNumber: event.blockNumber,
+          delayMs: 0,
+        });
+        provider.getTransactionReceipt.resolves({
+          logs: [
+            { address: AGENT_ADDRESS, index: event.index, transactionHash: event.transactionHash },
+          ],
+          blockNumber: event.blockNumber,
+          transactionHash: event.transactionHash,
+        });
+        contract.interface.parseLog.returns({ name: eventName, args });
+        return event;
+      };
+
+      it("raises one alert, and not the general one, for a branch that ran out of retries", async () => {
+        const event = await queueAndServe(
+          "exhausted-branch",
+          "BranchRequested",
+          branchArgs(encrypted({ originalTitle: "My Conversation" })),
+        );
+        await failJobAttempts(stateStore, 9);
+        contract.submitBranch.rejects(new Error("still failing"));
+
+        await aiAgentOracle.retryFailedJobs();
+
+        expect(droppedAlerts()).to.have.lengthOf(1);
+        const [title, message] = droppedAlerts()[0];
+        expect(title).to.include("branch");
+        expect(message).to.include(`Transaction: ${event.transactionHash}`);
+        expect(message).to.include("Log index: 3");
+        expect(message).to.include("Conversation: 123");
+        expect(message).to.include("Reason: retries-exhausted");
+        const generic = alerts().filter(([t]) => t === "CRITICAL: Job Failed Permanently");
+        expect(generic).to.deep.equal([]);
+        expect(await stateStore.countFailedJobs()).to.deep.equal({ pending: 0, exhausted: 1 });
+      });
+
+      it("logs one [Dropped] line for a branch that ran out of retries", async () => {
+        const event = await queueAndServe(
+          "exhausted-branch-line",
+          "BranchRequested",
+          branchArgs(encrypted({ originalTitle: "My Conversation" })),
+        );
+        await failJobAttempts(stateStore, 9);
+        contract.submitBranch.rejects(new Error("still failing"));
+        const logged = sinon.stub(console, "error");
+
+        await aiAgentOracle.retryFailedJobs();
+
+        expect(droppedLines(logged)).to.deep.equal([
+          `[Dropped] branch: tx ${event.transactionHash} log 3 conversation 123 reason retries-exhausted`,
+        ]);
+      });
+
+      it("names the conversation unknown when the event itself could not be read again", async () => {
+        await stateStore.enqueueFailedJob({
+          transactionHash: txHash("unreadable-retry"),
+          logIndex: 3,
+          eventName: "MetadataUpdateRequested",
+          blockNumber: 20,
+          delayMs: 0,
+        });
+        await failJobAttempts(stateStore, 9);
+        provider.getTransactionReceipt.rejects(new Error("RPC Down"));
+
+        await aiAgentOracle.retryFailedJobs();
+
+        expect(droppedAlerts()).to.have.lengthOf(1);
+        const [, message] = droppedAlerts()[0];
+        expect(message).to.include("Log index: 3");
+        expect(message).to.include("Conversation: unknown");
+        expect(message).to.include("Reason: retries-exhausted");
+      });
+
+      it("raises one alert for a retried rename that turns out to be bad input", async () => {
+        await queueAndServe(
+          "bad-retry-rename",
+          "MetadataUpdateRequested",
+          metadataArgs(unreadable),
+        );
+
+        await aiAgentOracle.retryFailedJobs();
+
+        expect(droppedAlerts()).to.have.lengthOf(1);
+        expect(droppedAlerts()[0][1]).to.include("Reason: bad-input");
+        expect(await stateStore.countFailedJobs()).to.deep.equal({ pending: 0, exhausted: 0 });
+      });
+
+      it("raises one alert when the dropped row could not be removed and is retried", async () => {
+        await queueAndServe(
+          "bad-retry-not-removed",
+          "MetadataUpdateRequested",
+          metadataArgs(unreadable),
+        );
+        const completeJob = sinon.stub(stateStore, "completeJob");
+        completeJob.onCall(0).rejects(new Error("store down"));
+        completeJob.callThrough();
+
+        await aiAgentOracle.retryFailedJobs();
+        expect(await stateStore.countFailedJobs()).to.deep.equal({ pending: 1, exhausted: 0 });
+        // The row kept its lease; once that runs out it is offered, and dropped, again.
+        storeClock.ms += 24 * 60 * 60 * 1000;
+        await aiAgentOracle.retryFailedJobs();
+
+        expect(await stateStore.countFailedJobs()).to.deep.equal({ pending: 0, exhausted: 0 });
+        expect(droppedAlerts()).to.have.lengthOf(1);
+      });
+
+      const rerunOf = (event, eventName) =>
+        stateStore.requeueForRerun({
+          transactionHash: event.transactionHash,
+          logIndex: event.index,
+          eventName,
+          blockNumber: event.blockNumber,
+        });
+
+      it("tells nothing for a rename that works on an ordinary retry", async () => {
+        await queueAndServe(
+          "ordinary-retry-rename",
+          "MetadataUpdateRequested",
+          metadataArgs(encrypted({ title: "Renamed", isDeleted: false })),
+        );
+
+        await aiAgentOracle.retryFailedJobs();
+
+        sinon.assert.calledOnce(contract.submitConversationMetadata);
+        const resolved = alerts().filter(([title]) => String(title).startsWith("RESOLVED:"));
+        expect(resolved).to.deep.equal([]);
+      });
+
+      it("tells once that a re-run that failed one attempt was then done", async () => {
+        const event = await queueAndServe(
+          "rerun-after-failure",
+          "MetadataUpdateRequested",
+          metadataArgs(encrypted({ title: "Renamed", isDeleted: false })),
+        );
+        const [queued] = await stateStore.claimDueJobs({ limit: 1, leaseMs: 0 });
+        await stateStore.completeJob(queued.id);
+        await rerunOf(event, "MetadataUpdateRequested");
+        await failJobAttempts(stateStore, 1);
+
+        await aiAgentOracle.retryFailedJobs();
+
+        const resolved = alerts().filter(([title]) => String(title).startsWith("RESOLVED:"));
+        expect(resolved).to.have.lengthOf(1);
+        expect(resolved[0][1]).to.include("Outcome: done");
+      });
+
+      it("tells once that a rename queued again was done", async () => {
+        const event = await queueAndServe(
+          "rerun-rename",
+          "MetadataUpdateRequested",
+          metadataArgs(encrypted({ title: "Renamed", isDeleted: false })),
+        );
+        await failJobAttempts(stateStore, 9);
+        contract.submitConversationMetadata.rejects(new Error("still failing"));
+        await aiAgentOracle.retryFailedJobs();
+        contract.submitConversationMetadata.resolves({
+          wait: () => Promise.resolve({ hash: "0xTxHash" }),
+        });
+        expect(await rerunOf(event, "MetadataUpdateRequested")).to.equal("requeued");
+
+        await aiAgentOracle.retryFailedJobs();
+
+        const resolved = alerts().filter(([title]) => String(title).startsWith("RESOLVED:"));
+        expect(resolved).to.have.lengthOf(1);
+        expect(resolved[0][1]).to.include(`Transaction: ${event.transactionHash}`);
+        expect(resolved[0][1]).to.include("Conversation: 77");
+        expect(resolved[0][1]).to.include("Outcome: done");
+      });
+
+      it("does a branch queued a second time only once, and says the second changed nothing", async () => {
+        const args = branchArgs(encrypted({ originalTitle: "My Conversation" }));
+        const event = await queueAndServe("rerun-branch", "BranchRequested", args);
+        await aiAgentOracle.retryFailedJobs();
+
+        await stateStore.requeueForRerun({
+          transactionHash: event.transactionHash,
+          logIndex: event.index,
+          eventName: "BranchRequested",
+          blockNumber: event.blockNumber,
+        });
+        await aiAgentOracle.retryFailedJobs();
+
+        sinon.assert.calledOnce(contract.submitBranch);
+        // The first run was an ordinary retry, so only the re-run is told.
+        const resolved = alerts().filter(([title]) => String(title).startsWith("RESOLVED:"));
+        expect(resolved).to.have.lengthOf(1);
+        expect(resolved[0][1]).to.include("Outcome: already done, nothing changed");
+      });
+
+      // A re-run names one exact log. The single-candidate fallback is for a reorg that moved an
+      // event the oracle itself queued; a re-run whose log is not at its index is not guessed.
+      const servedAtAnotherIndex = (event) =>
+        provider.getTransactionReceipt.resolves({
+          logs: [
+            { address: AGENT_ADDRESS, index: event.index + 4, transactionHash: event.transactionHash },
+          ],
+          blockNumber: event.blockNumber,
+          transactionHash: event.transactionHash,
+        });
+
+      it("takes the only matching log of an ordinary retry when its index moved", async () => {
+        const event = await queueAndServe(
+          "moved-ordinary",
+          "MetadataUpdateRequested",
+          metadataArgs(encrypted({ title: "Renamed", isDeleted: false })),
+        );
+        servedAtAnotherIndex(event);
+
+        await aiAgentOracle.retryFailedJobs();
+
+        sinon.assert.calledOnce(contract.submitConversationMetadata);
+      });
+
+      // The receipt does not change, so retrying it for hours cannot help: it is given up at
+      // once, and the operator is told.
+      it("gives up at once, with its alert, on a re-run whose log is not at its index", async () => {
+        const event = eventAt("moved-rerun");
+        await rerunOf(event, "MetadataUpdateRequested");
+        contract.interface.parseLog.returns({
+          name: "MetadataUpdateRequested",
+          args: metadataArgs(encrypted({ title: "Renamed", isDeleted: false })),
+        });
+        servedAtAnotherIndex(event);
+
+        await aiAgentOracle.retryFailedJobs();
+
+        sinon.assert.notCalled(contract.submitConversationMetadata);
+        expect(await stateStore.countFailedJobs()).to.deep.equal({ pending: 0, exhausted: 1 });
+        expect(droppedAlerts()).to.have.lengthOf(1);
+        expect(droppedAlerts()[0][1]).to.include(`Transaction: ${event.transactionHash}`);
+        expect(droppedAlerts()[0][1]).to.include("Reason: not-retryable");
+      });
+
+      it("gives up at once, with its alert, on a re-run that fails with an error not retried", async () => {
+        const event = eventAt("fatal-rerun");
+        await rerunOf(event, "MetadataUpdateRequested");
+        await queueAndServe(
+          "fatal-rerun",
+          "MetadataUpdateRequested",
+          metadataArgs(encrypted({ title: "Renamed", isDeleted: false })),
+        );
+        contract.submitConversationMetadata.rejects(new Error("a failure nothing retries"));
+
+        await aiAgentOracle.retryFailedJobs();
+
+        expect(await stateStore.countFailedJobs()).to.deep.equal({ pending: 0, exhausted: 1 });
+        expect(droppedAlerts()).to.have.lengthOf(1);
+        expect(droppedAlerts()[0][1]).to.include("Reason: not-retryable");
+        expect(droppedAlerts()[0][1]).to.not.include("a failure nothing retries");
+      });
+
+      it("still retries an ordinary job that fails with an error not retried", async () => {
+        await queueAndServe(
+          "fatal-ordinary",
+          "MetadataUpdateRequested",
+          metadataArgs(encrypted({ title: "Renamed", isDeleted: false })),
+        );
+        contract.submitConversationMetadata.rejects(new Error("a failure nothing retries"));
+
+        await aiAgentOracle.retryFailedJobs();
+
+        expect(await stateStore.countFailedJobs()).to.deep.equal({ pending: 1, exhausted: 0 });
+        expect(droppedAlerts()).to.have.lengthOf(0);
+      });
+
+      describe("a re-run that fails in a way that is retried", () => {
+        const warnings = () => alerts().filter(([title]) => String(title).startsWith("WARNING:"));
+
+        it("is told on its first failed attempt, once, and is retried", async () => {
+          const event = await queueAndServe(
+            "retryable-rerun",
+            "MetadataUpdateRequested",
+            metadataArgs(encrypted({ title: "Renamed", isDeleted: false })),
+          );
+          const [queued] = await stateStore.claimDueJobs({ limit: 1, leaseMs: 0 });
+          await stateStore.completeJob(queued.id);
+          await rerunOf(event, "MetadataUpdateRequested");
+          stubs["./storage/storage"].uploadData.rejects(new RetryableError("storage busy"));
+
+          await aiAgentOracle.retryFailedJobs();
+          storeClock.ms += 10 * 60 * 1000;
+          await aiAgentOracle.retryFailedJobs();
+
+          expect(await stateStore.countFailedJobs()).to.deep.equal({ pending: 1, exhausted: 0 });
+          expect(warnings()).to.have.lengthOf(1);
+          expect(warnings()[0][1]).to.include(`Transaction: ${event.transactionHash}`);
+          expect(warnings()[0][1]).to.include("Conversation: 77");
+          expect(warnings()[0][1]).to.not.include("storage busy");
+          expect(droppedAlerts()).to.have.lengthOf(0);
+        });
+
+        it("tells nothing for an ordinary job that fails the same way", async () => {
+          await queueAndServe(
+            "retryable-ordinary",
+            "MetadataUpdateRequested",
+            metadataArgs(encrypted({ title: "Renamed", isDeleted: false })),
+          );
+          stubs["./storage/storage"].uploadData.rejects(new RetryableError("storage busy"));
+
+          await aiAgentOracle.retryFailedJobs();
+
+          expect(warnings()).to.deep.equal([]);
+        });
+      });
+
+      it("tells a re-run once, when the row is removed, though removing it failed the first time", async () => {
+        const event = await queueAndServe(
+          "rerun-complete-fails",
+          "MetadataUpdateRequested",
+          metadataArgs(encrypted({ title: "Renamed", isDeleted: false })),
+        );
+        const [queued] = await stateStore.claimDueJobs({ limit: 1, leaseMs: 0 });
+        await stateStore.completeJob(queued.id);
+        await rerunOf(event, "MetadataUpdateRequested");
+        const complete = sinon.stub(stateStore, "completeJob");
+        complete.onFirstCall().rejects(new Error("connection terminated"));
+        complete.callThrough();
+        sinon.stub(console, "error");
+
+        await aiAgentOracle.retryFailedJobs();
+        const resolvedAfterFirst = alerts().filter(([t]) => String(t).startsWith("RESOLVED:"));
+        storeClock.ms += 16 * 60 * 1000;
+        await aiAgentOracle.retryFailedJobs();
+
+        expect(resolvedAfterFirst, "not while the row is still there").to.deep.equal([]);
+        const resolved = alerts().filter(([t]) => String(t).startsWith("RESOLVED:"));
+        expect(resolved).to.have.lengthOf(1);
+        sinon.assert.calledOnce(contract.submitConversationMetadata);
+        expect(await stateStore.countFailedJobs()).to.deep.equal({ pending: 0, exhausted: 0 });
+      });
+
+      it("tells a re-run of a rename already applied that nothing changed", async () => {
+        const event = eventAt("rerun-already-applied");
+        await stateStore.recordMetadataUpdate({
+          conversationId: "77",
+          blockNumber: event.blockNumber,
+          logIndex: event.index,
+        });
+        await queueAndServe(
+          "rerun-already-applied",
+          "MetadataUpdateRequested",
+          metadataArgs(encrypted({ title: "Renamed", isDeleted: false })),
+        );
+        const [queued] = await stateStore.claimDueJobs({ limit: 1, leaseMs: 0 });
+        await stateStore.completeJob(queued.id);
+        await rerunOf(event, "MetadataUpdateRequested");
+
+        await aiAgentOracle.retryFailedJobs();
+
+        sinon.assert.notCalled(contract.submitConversationMetadata);
+        const resolved = alerts().filter(([t]) => String(t).startsWith("RESOLVED:"));
+        expect(resolved).to.have.lengthOf(1);
+        expect(resolved[0][1]).to.include("Outcome: already done, nothing changed");
+      });
+
+      it("tells a re-run of a rename a later one replaced that it was not applied", async () => {
+        const event = eventAt("rerun-superseded");
+        await stateStore.recordMetadataUpdate({
+          conversationId: "77",
+          blockNumber: event.blockNumber + 1,
+          logIndex: 0,
+        });
+        await queueAndServe(
+          "rerun-superseded",
+          "MetadataUpdateRequested",
+          metadataArgs(encrypted({ title: "Renamed", isDeleted: false })),
+        );
+        const [queued] = await stateStore.claimDueJobs({ limit: 1, leaseMs: 0 });
+        await stateStore.completeJob(queued.id);
+        await rerunOf(event, "MetadataUpdateRequested");
+
+        await aiAgentOracle.retryFailedJobs();
+
+        sinon.assert.notCalled(contract.submitConversationMetadata);
+        const resolved = alerts().filter(([t]) => String(t).startsWith("RESOLVED:"));
+        expect(resolved).to.have.lengthOf(1);
+        expect(resolved[0][1]).to.include("Outcome: not applied, a later update");
+      });
+
+      // A branch mined whose record was never written looks like one never submitted, so a
+      // re-run of a branch always asks the chain, whatever the records say.
+      it("asks the chain for a re-run of a branch with no record, and does not submit it again", async () => {
+        const args = branchArgs(encrypted({ originalTitle: "My Conversation" }));
+        const event = await queueAndServe("rerun-branch-on-chain", "BranchRequested", args);
+        const [queued] = await stateStore.claimDueJobs({ limit: 1, leaseMs: 0 });
+        await stateStore.completeJob(queued.id);
+        await rerunOf(event, "BranchRequested");
+        contract.queryFilter.resolves([{ blockNumber: 25 }]);
+
+        await aiAgentOracle.retryFailedJobs();
+
+        sinon.assert.notCalled(contract.submitBranch);
+        sinon.assert.called(contract.queryFilter);
+        const resolved = alerts().filter(([t]) => String(t).startsWith("RESOLVED:"));
+        expect(resolved).to.have.lengthOf(1);
+        expect(resolved[0][1]).to.include("Outcome: already done, nothing changed");
+      });
+
+      it("gives up at once on an ordinary retry of a branch it cannot tell about", async () => {
+        const args = branchArgs(encrypted({ originalTitle: "My Conversation" }));
+        await stateStore.recordMetadataUpdate({ conversationId: "124", blockNumber: 21, logIndex: 0 });
+        await queueAndServe("unclear-branch-retry", "BranchRequested", args);
+        provider.getBlockNumber.resolves(10_000_000);
+
+        await aiAgentOracle.retryFailedJobs();
+
+        sinon.assert.notCalled(contract.submitBranch);
+        expect(await stateStore.countFailedJobs()).to.deep.equal({ pending: 0, exhausted: 1 });
+        expect(droppedAlerts()).to.have.lengthOf(1);
+        expect(droppedAlerts()[0][1]).to.include("Reason: branch-unclear");
+      });
+
+      it("takes the operator's word for a branch it cannot tell about, and asks the chain nothing", async () => {
+        const args = branchArgs(encrypted({ originalTitle: "My Conversation" }));
+        await stateStore.recordMetadataUpdate({ conversationId: "124", blockNumber: 21, logIndex: 0 });
+        const event = await queueAndServe("asserted-branch", "BranchRequested", args);
+        const [queued] = await stateStore.claimDueJobs({ limit: 1, leaseMs: 0 });
+        await stateStore.completeJob(queued.id);
+        await stateStore.requeueForRerun({
+          transactionHash: event.transactionHash,
+          logIndex: event.index,
+          eventName: "BranchRequested",
+          blockNumber: event.blockNumber,
+          branchNotSubmitted: true,
+        });
+        provider.getBlockNumber.resolves(10_000_000);
+
+        await aiAgentOracle.retryFailedJobs();
+
+        sinon.assert.calledOnce(contract.submitBranch);
+        sinon.assert.notCalled(contract.queryFilter);
+        const resolved = alerts().filter(([t]) => String(t).startsWith("RESOLVED:"));
+        expect(resolved).to.have.lengthOf(1);
+        expect(resolved[0][1]).to.include("Outcome: done");
+      });
+
+      // The script can mark a row while a retry of it is under way: the notice follows the row
+      // as it is removed, not as it was claimed.
+      it("tells a re-run marked while its retry was under way", async () => {
+        const event = await queueAndServe(
+          "marked-in-flight",
+          "MetadataUpdateRequested",
+          metadataArgs(encrypted({ title: "Renamed", isDeleted: false })),
+        );
+        const claim = stateStore.claimDueJobs.bind(stateStore);
+        sinon.stub(stateStore, "claimDueJobs").callsFake(async (options) => {
+          const jobs = await claim(options);
+          if (jobs.length > 0) await rerunOf(event, "MetadataUpdateRequested");
+          return jobs;
+        });
+
+        await aiAgentOracle.retryFailedJobs();
+
+        const resolved = alerts().filter(([t]) => String(t).startsWith("RESOLVED:"));
+        expect(resolved).to.have.lengthOf(1);
+        expect(resolved[0][1]).to.include("Outcome: done");
+      });
+
+      it("tells nothing for a prompt retried successfully", async () => {
+        await queueAndServe("retried-prompt", "PromptSubmitted", [
+          USER,
+          1,
+          2,
+          3,
+          encrypted({ promptText: "hello", isNewConversation: true }),
+          "0x6b6579",
+        ]);
+
+        await aiAgentOracle.retryFailedJobs();
+
+        const resolved = alerts().filter(([title]) => String(title).startsWith("RESOLVED:"));
+        expect(resolved).to.deep.equal([]);
+      });
+    });
+
+    describe("a log that cannot be decoded", () => {
+      const conversationTopic = (id) => ethers.zeroPadValue(ethers.toBeHex(id), 32);
+      const undecodableLog = (eventName, conversationId) => ({
+        topics: [
+          `topic:${eventName}`,
+          ethers.zeroPadValue("0x01", 32),
+          conversationTopic(conversationId),
+        ],
+        blockNumber: 30,
+        transactionHash: txHash(`undecodable-${eventName}`),
+        index: 5,
+      });
+
+      it("raises one dropped alert for a branch, with its conversation from the topics", async () => {
+        const log = undecodableLog("BranchRequested", 321);
+        contract.queryFilter.resolves([log]);
+
+        await aiAgentOracle.processPastEvents(30, 30);
+        await settle();
+
+        expect(droppedAlerts()).to.have.lengthOf(1);
+        const [title, message] = droppedAlerts()[0];
+        expect(title).to.include("branch");
+        expect(message).to.include(`Transaction: ${log.transactionHash}`);
+        expect(message).to.include("Log index: 5");
+        expect(message).to.include("Conversation: 321");
+        expect(message).to.include("Reason: undecodable");
+        expect(alerts().some(([, m]) => String(m).includes("one-hour timeout"))).to.equal(false);
+      });
+
+      it("raises one dropped alert for a rename or delete, with its conversation from the topics", async () => {
+        const log = undecodableLog("MetadataUpdateRequested", 654);
+        contract.queryFilter.resolves([log]);
+        const logged = sinon.stub(console, "error");
+
+        await aiAgentOracle.processPastEvents(30, 30);
+        await settle();
+
+        expect(droppedAlerts()).to.have.lengthOf(1);
+        expect(droppedAlerts()[0][0]).to.include("rename or delete");
+        expect(droppedAlerts()[0][1]).to.include("Conversation: 654");
+        expect(droppedLines(logged)).to.deep.equal([
+          `[Dropped] rename or delete: tx ${log.transactionHash} log 5 conversation 654 reason undecodable`,
+        ]);
+      });
+
+      it("keeps the refund-timeout alert for a prompt", async () => {
+        contract.queryFilter.resolves([undecodableLog("PromptSubmitted", 5)]);
+
+        await aiAgentOracle.processPastEvents(30, 30);
+        await settle();
+
+        expect(droppedAlerts()).to.have.lengthOf(0);
+        expect(alerts().some(([, m]) => String(m).includes("one-hour timeout"))).to.equal(true);
+      });
     });
   });
 
@@ -2932,14 +4052,15 @@ describe("aiAgentOracle", function () {
       );
       provider.getBlock.resolves({ timestamp: Math.floor(Date.now() / 1000) });
       uploaded = new Map();
-      uploads = { inFlight: 0, most: 0, delays: [] };
+      // `delays` are taken in the order uploads start; `delayFor` holds one title's upload.
+      uploads = { inFlight: 0, most: 0, delays: [], delayFor: {} };
       stubs["./storage/storage"].uploadData.callsFake(async (buffer) => {
         const file = decryptSymmetrically(buffer.toString(), FAKE_SESSION_KEY);
         const cid = `fake_cid_${uploaded.size}_${file.title}_${file.isDeleted}`;
         uploaded.set(cid, file);
         uploads.inFlight += 1;
         uploads.most = Math.max(uploads.most, uploads.inFlight);
-        const delay = uploads.delays.shift() ?? 0;
+        const delay = uploads.delayFor[file.title] ?? uploads.delays.shift() ?? 0;
         try {
           if (typeof delay === "number") await new Promise((r) => setTimeout(r, delay));
           else await delay;
@@ -2979,7 +4100,8 @@ describe("aiAgentOracle", function () {
 
     it("does not hold up another conversation's update", async () => {
       const slow = deferred();
-      uploads.delays.push(slow.promise, 0);
+      // By title: the two run side by side, so which upload starts first is not fixed.
+      uploads.delayFor.Slow = slow.promise;
       contract.queryFilter.resolves([
         metadataEvent({ conversationId: 1, title: "Slow", block: 10 }),
         metadataEvent({ conversationId: 2, title: "Quick", block: 11 }),
@@ -3016,7 +4138,8 @@ describe("aiAgentOracle", function () {
         uploadsBefore,
       );
       expect(await stateStore.countFailedJobs()).to.deep.equal({ pending: 0, exhausted: 0 });
-      expect(stubs["./alerting"].sendAlert.called, "no alert").to.equal(false);
+      // No alarm, and no notice: an ordinary retry was never told to the operator.
+      expect(stubs["./alerting"].sendAlert.callCount, "nothing sent").to.equal(0);
     });
 
     it("skips an older update retried after a restart, once a newer one landed before it", async () => {
@@ -3884,11 +5007,19 @@ describe("aiAgentOracle", function () {
         await mod.handleAndRecord(eventName, mod[handler], ...args, fakeEvent);
       }
 
-      async function expectDroppedAsBadInput(recordAnswerActivity) {
+      // A branch, rename or delete has no refund to fall back on, so it gets its one dropped
+      // alert; a prompt or regeneration gets none.
+      const DROPPED_ALERT = {
+        BranchRequested: ["CRITICAL: Paid branch dropped"],
+        MetadataUpdateRequested: ["CRITICAL: Paid rename or delete dropped"],
+      };
+
+      async function expectDroppedAsBadInput(recordAnswerActivity, eventName) {
         const titles = stubs["./alerting"].sendAlert.getCalls().map((c) => String(c.args[0]));
-        expect(titles.filter((t) => t.startsWith("CRITICAL")), "no critical alert").to.deep.equal(
-          [],
-        );
+        expect(
+          titles.filter((t) => t.startsWith("CRITICAL")),
+          "only the dropped alert of a direct-fee request",
+        ).to.deep.equal(DROPPED_ALERT[eventName] ?? []);
         expect(stubs["@sentry/node"].captureException.called, "no Sentry event").to.be.false;
         expect(
           recordAnswerActivity.getCalls().filter((c) => c.args[0]?.kind === "answer_failed"),
@@ -3908,7 +5039,7 @@ describe("aiAgentOracle", function () {
 
           await handle(mod, eventName, ethers.hexlify(blob), "unopened");
 
-          await expectDroppedAsBadInput(recordAnswerActivity);
+          await expectDroppedAsBadInput(recordAnswerActivity, eventName);
         });
 
         it(`${eventName}: drops an event with no wrapped key and no stored key file as bad input`, async () => {
@@ -3917,7 +5048,7 @@ describe("aiAgentOracle", function () {
 
           await handle(mod, eventName, "0x", "no-key");
 
-          await expectDroppedAsBadInput(recordAnswerActivity);
+          await expectDroppedAsBadInput(recordAnswerActivity, eventName);
           expect(stubs["./storage/storage"].queryTransactionByTags.called, "the lookup ran").to.be
             .true;
         });

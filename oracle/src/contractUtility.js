@@ -17,18 +17,29 @@ dotenv.config({ path: path.resolve(__dirname, "../.env.oracle") });
 // printed or reported from here on.
 refreshRequestSecrets();
 
-// A Set for easy and efficient checking of Sapphire network names.
+// A Set for easy and efficient checking of Sapphire network names. Private to this module; other
+// modules ask isSapphireNetwork, so none can change it.
 const SAPPHIRE_NETWORKS = new Set(["sapphire", "sapphire-testnet", "sapphire-localnet"]);
 
+/** Is this network name one of the Sapphire networks? */
+function isSapphireNetwork(networkName) {
+  return SAPPHIRE_NETWORKS.has(networkName);
+}
+
+// The setting that holds each supported network's RPC URL.
+const RPC_SETTING_NAMES = Object.freeze({
+  sapphire: "SAPPHIRE_MAINNET_RPC",
+  "sapphire-testnet": "SAPPHIRE_TESTNET_RPC",
+  "sapphire-localnet": "SAPPHIRE_LOCALNET_RPC",
+  base: "BASE_MAINNET_RPC",
+  baseSepolia: "BASE_SEPOLIA_TESTNET_RPC",
+  "base-localnet": "BASE_LOCALNET_RPC",
+});
+
 // A map of all supported networks to their corresponding RPC URL from the .env file.
-const RPC_URL_MAP = {
-  sapphire: process.env.SAPPHIRE_MAINNET_RPC,
-  "sapphire-testnet": process.env.SAPPHIRE_TESTNET_RPC,
-  "sapphire-localnet": process.env.SAPPHIRE_LOCALNET_RPC,
-  base: process.env.BASE_MAINNET_RPC,
-  baseSepolia: process.env.BASE_SEPOLIA_TESTNET_RPC,
-  "base-localnet": process.env.BASE_LOCALNET_RPC,
-};
+const RPC_URL_MAP = Object.fromEntries(
+  Object.entries(RPC_SETTING_NAMES).map(([network, setting]) => [network, process.env[setting]]),
+);
 
 /**
  * An internal helper to load a contract's ABI from the artifacts directory.
@@ -113,6 +124,9 @@ module.exports = {
    * two drift apart.
    */
   SUPPORTED_NETWORKS: Object.keys(RPC_URL_MAP),
+  // Which setting holds each network's RPC URL, for tools that read it themselves.
+  RPC_SETTING_NAMES,
+  isSapphireNetwork,
   // Export internal functions for testing purposes
   loadContractArtifact,
 };
