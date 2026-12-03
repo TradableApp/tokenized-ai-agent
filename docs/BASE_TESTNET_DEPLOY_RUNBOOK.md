@@ -1131,12 +1131,12 @@ its storage client (both start before the lock); it serves no answers and stores
 - It needs a connection that keeps one server session for its whole life. A pooler in transaction
   mode (PgBouncer, or a managed pooler) in front of Postgres would defeat a session lock. None is
   used today: the oracle connects straight to the instance.
-- A process stops taking new work and sending once it knows the lock is gone, which for an ordinary
-  loss of the network is before the database frees the lock (below). A session lock is not a
-  fencing token: a process whose event loop is stopped for longer than the bound (a suspended
-  machine) can send what it was about to send before it reads that its session ended. The contract
-  then refuses a second answer to one prompt (`JobAlreadyFinalized`) and a second branch to one id;
-  the cost is the model run.
+- A process stops taking new work and sending once it knows the lock is gone, and it counts the
+  lock as gone before the database can free it (below), also after its event loop was stopped (a
+  suspended machine): work that was waiting is refused when it resumes. A session lock is not a
+  fencing token: a send already handed to the network is not recalled. The contract refuses a
+  second answer to one prompt (`JobAlreadyFinalized`) and a second branch to one id; the cost is
+  the model run.
 
 **What the lock is.** `pg_try_advisory_lock(1397050963, <key>)`: the first number is the fixed
 class `"SENS"`, the second the first four bytes of sha256 of `senseai-oracle-process`, the chain
@@ -1190,21 +1190,27 @@ the lock is held all the same: one process still answers, but a vanished holder 
 lock for as long as the database takes to notice by itself (with the operating system's default
 keep-alive, two hours or more), and the way out is `pg_terminate_backend` above.
 
-**When the holder loses the lock.** The holder checks every 10 s, on the lock's connection, that its
-session still holds it, each check bounded at 5 s, and listens for the connection ending.
+**When the holder loses the lock.** The holder sends a check every 10 s (counted from the sending
+of the one before), on the lock's connection, that its session still holds it, each check bounded at
+5 s, and listens for the connection ending.
 - The connection ends or errors, or a check finds the lock not held: the lock is lost at once.
 - A check does not answer within 5 s: it checks once more at once, and the lock is lost if that one
-  does not answer either. The last good check ends at T; the next is given up at T + 15 s and the
-  second at T + 20 s, about 5 s before the database can free the lock (25 s after the last packet it
-  had from the holder, at T or later).
+  does not answer either. The last answered statement is sent at T; the next check is given up at
+  T + 15 s and the second at T + 20 s.
+- The lease: the lock counts as held only until T + 20 s (10 + 5 + 5), on a monotonic clock, whether
+  or not the checks ran. A process whose event loop stopped (a suspended machine) finds the lease
+  lapsed when it resumes and stops, sending nothing that was waiting. The database can free the
+  lock no sooner than T + 25 s (25 s after the last packet it had from the holder).
 
 From the moment it knows, the process takes no new work and sends nothing: an event's handling and
 a retry stop with no alert and nothing queued or counted, and the chain cursor is not saved (by the
 poll loop, the catch-up or anything else), so the next holder resumes before the work this process
-could not finish. It raises `CRITICAL: Oracle lost its process lock` (with the kind of failure only)
-and gives that alert up to 5 s; then it gives a transaction already being sent up to 5 s to finish
-and record its outcome, and exits with status 1 (also when anything in between fails). A transaction
-still being sent after those 5 s is cut off by the exit; if it is mined, the next holder finds the
+could not finish. It raises `CRITICAL: Oracle lost its process lock` (with the kind of failure only,
+`lease-expired` among them) and, beside it, lets a transaction already being sent finish and record
+its outcome and flushes its error reports; all of that shares one 5 s bound, and then it exits with
+status 1 (also when anything in between fails). So the process is gone by T + 25 s, no later than
+the database can free the lock, and a next holder still has to ask, connect and start its agent
+before it sends anything. A transaction still being sent after those 5 s is cut off by the exit; if it is mined, the next holder finds the
 answer's job finalized, finds a branch on the chain within its lookup bound, or sends a rename or
 delete again (the same update, a second network fee). A retry job it had claimed waits out its
 15-minute lease before the next holder takes it. Every compose file restarts the container on

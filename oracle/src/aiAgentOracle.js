@@ -150,6 +150,7 @@ const {
 } = require("./oracleState/store");
 const { createStateStore, resolveResumeCursor } = require("./oracleState/runtime");
 const {
+  TIMINGS: LOCK_TIMINGS,
   ProcessLockLostError,
   createProcessLock,
   guardMutex,
@@ -4556,34 +4557,25 @@ async function holdProcessLock(chainId) {
         level: kind === "setting-refused" ? "warning" : "error",
         tags: { site: "process_lock", kind },
       }),
-    onLost: async () => {
-      try {
-        // A transaction already inside the lock is given the time to finish and write its record
-        // (a branch's, a rename's or a delete's), at most LOST_LOCK_SEND_WAIT_MS. One that has
-        // not finished by then is cut off by the exit: if it is mined, the next holder finds it
-        // done (the answer's job is finalized; a branch is found on the chain within its lookup
-        // bound) or, for a rename or delete, sends the same update again.
-        const finished = txMutex.waitForUnlock().then(() => true);
-        const inTime = await Promise.race([
-          finished,
-          sleepMs(LOST_LOCK_SEND_WAIT_MS).then(() => false),
-        ]);
-        if (!inTime) {
-          console.warn("[ProcessLock] A transaction still being sent is cut off by the exit.");
-        }
-        await Promise.resolve(Sentry.flush?.(2000)).catch(() => {});
-      } finally {
-        process.exit(1);
+    // Run beside the loss alert, under the lock's own bound (TIMINGS.lostWaitMs). A transaction
+    // already inside the lock is given the time to finish and write its record (a branch's, a
+    // rename's or a delete's). One that has not finished by then is cut off by the exit: if it is
+    // mined, the next holder finds it done (the answer's job is finalized; a branch is found on
+    // the chain within its lookup bound) or, for a rename or delete, sends the same update again.
+    drain: () =>
+      Promise.all([
+        txMutex.waitForUnlock(),
+        Promise.resolve(Sentry.flush?.(LOCK_TIMINGS.lostWaitMs)).catch(() => {}),
+      ]),
+    onLost: () => {
+      if (txMutex.isLocked()) {
+        console.warn("[ProcessLock] A transaction still being sent is cut off by the exit.");
       }
+      process.exit(1);
     },
   });
   await processLock.acquire();
 }
-
-// How long the exit after a lost lock waits for a transaction already inside the transaction lock.
-// Nothing new is sent meanwhile (the lock refuses it), so this only lets a send that was under way
-// record its outcome.
-const LOST_LOCK_SEND_WAIT_MS = 5 * 1000;
 
 /**
  * The entry point for the oracle service.

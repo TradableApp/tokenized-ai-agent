@@ -21,11 +21,15 @@
  * - The holder checks every TIMINGS.probeMs that its session still holds it. When the connection
  *   ends, or a check (and the one more check after a check that did not answer) fails, the
  *   process is told (`onLost`) once; the oracle then exits.
+ * - The holder counts the lock as held only for TIMINGS.leaseMs from the sending of the last
+ *   statement its session answered. Past that, `isHeld()` is false and the loss is told, even
+ *   when no check has run, as when the event loop was stopped: work that was waiting when the
+ *   loop stopped is refused when it resumes.
  *
  * What it guarantees: a process stops taking new work and sending once it knows the lock is gone,
- * which for an ordinary loss of the network is before the database frees the lock. A session lock
- * is not a fencing token: a process whose event loop is stopped for longer than the bound (a
- * suspended machine) can send what it was about to send before it reads that its session ended.
+ * and it counts the lock as gone before the database can free it for anyone else (TIMINGS). A
+ * session lock is not a fencing token: a send already handed to the network, or one made by a
+ * process whose clock does not advance while it is stopped, is not recalled.
  *
  * The file state backend (no database) takes no lock.
  */
@@ -69,16 +73,18 @@ const SESSION_SETTINGS = Object.freeze([
 const TIMINGS = Object.freeze({
   // A waiter asks again this often.
   retryMs: 10 * 1000,
-  // The holder checks its lock this often. A check that has not answered in probeTimeoutMs is
-  // checked once more at once, for probeTimeoutMs again.
-  //
-  // The arithmetic that has to hold: the last good check ends at T. The next is sent at T + 10 s
-  // and given up at T + 15 s; the one more check, sent at once, is given up at T + 20 s, and the
-  // process is then not holding (it takes no work and sends nothing). The database frees the lock
-  // no sooner than about 25 s after the last packet it received from this process, which is at T
-  // or later. So the holder stops about 5 s before anyone else can take the lock.
+  // The holder sends a check this often, counted from the sending of the one before. A check that
+  // has not answered in probeTimeoutMs is checked once more at once, for probeTimeoutMs again.
   probeMs: 10 * 1000,
   probeTimeoutMs: 5 * 1000,
+  // How long the lock counts as held after the sending of the last statement its session
+  // answered. The arithmetic that has to hold: that statement is sent at T. The next check is
+  // sent at T + 10 s and given up at T + 15 s; the one more check, sent at once, is given up at
+  // T + 20 s. So 10 + 5 + 5 = 20 s, and a holder whose checks run on time decides a loss no
+  // later than its lease ends. The database frees the lock no sooner than about 25 s after the
+  // last packet it received from this process (tcp_user_timeout), which is at T or later, and
+  // ends an idle session only after 60 s (idle_session_timeout): both later than T + 20 s.
+  leaseMs: 20 * 1000,
   connectTimeoutMs: 10 * 1000,
   // Longer than the server takes to drop a vanished holder (25 s, or 60 s through anything that
   // keeps its socket open) plus one ask, so a restart that finds the old session still there
@@ -86,8 +92,15 @@ const TIMINGS = Object.freeze({
   alertAfterMs: 90 * 1000,
   // While it still waits, the alert is sent again this often.
   alertRepeatMs: 60 * 60 * 1000,
-  // How long a lost lock waits for its alert before the process is told.
-  lostAlertWaitMs: 5 * 1000,
+  // From a loss to onLost (the oracle exits there): the alert and the drain (the send already
+  // under way, and the error report's flush) run side by side under this one bound. A loss is
+  // decided by T + 20 s (leaseMs), so the process is gone by T + 25 s: no later than the
+  // database can free the lock, and a next holder then still has to ask (every 10 s), connect,
+  // and start its agent before it sends anything. Nothing new is taken or sent once the lock is
+  // not held, so these seconds only let a send already under way record its outcome.
+  lostWaitMs: 5 * 1000,
+  // close() waits this long for its connection to end.
+  closeWaitMs: 5 * 1000,
   // A waiter's log line, once at the start and then at most this often.
   waitLogEveryMs: 60 * 1000,
 });
@@ -208,7 +221,7 @@ function processLockKey(chainId, agentAddress) {
 /**
  * Wraps a mutex so its work runs only while `isHeld()` says the process lock is held: asked when
  * the work's turn comes, so work that was waiting when the lock went is refused too. Work already
- * inside runs to its end; `waitForUnlock` says when it has.
+ * inside runs to its end; `waitForUnlock` says when it has, and `isLocked` whether it is still running.
  */
 function guardMutex(mutex, isHeld) {
   return {
@@ -220,6 +233,9 @@ function guardMutex(mutex, isHeld) {
     },
     waitForUnlock() {
       return mutex.waitForUnlock();
+    },
+    isLocked() {
+      return mutex.isLocked();
     },
   };
 }
@@ -250,9 +266,9 @@ function connectWith(connectionString) {
   };
 }
 
-// The waiter's sleep holds the event loop open: while it waits, nothing else may (the stream
-// server is optional), and a process that ends with status 0 is not restarted by a supervisor
-// that restarts only on failure.
+// The waiter's sleep, and the wait from a loss to onLost, hold the event loop open: nothing else
+// may (the stream server is optional; a lost connection is closed), and a process that ends with
+// status 0 is not restarted by a supervisor that restarts only on failure.
 function waitSleep(ms) {
   return new Promise((resolve) => {
     setTimeout(resolve, ms);
@@ -272,7 +288,7 @@ function holderSleep(ms) {
  *   connectionString?: string, connect?: () => Promise<object>,
  *   chainId: number|bigint|string, agentAddress: string,
  *   alert: (title: string, message: string) => any, report?: (kind: string) => void,
- *   onLost: (kind: string) => any, onLostFailed?: (error: Error) => any,
+ *   drain?: () => any, onLost: (kind: string) => any, onLostFailed?: (error: Error) => any,
  *   sleep?: (ms: number) => Promise<void>, now?: () => number, log?: (line: string) => void,
  * }} options
  */
@@ -283,11 +299,14 @@ function createProcessLock({
   agentAddress,
   alert,
   report = () => {},
+  // Run on a loss beside the alert, under TIMINGS.lostWaitMs: what has to finish before onLost.
+  drain = () => {},
   onLost,
   // When onLost itself fails, the process must still end: it no longer holds the lock.
   onLostFailed = () => process.exit(1),
   sleep,
-  now = Date.now,
+  // A monotonic clock: the lease must not move when the wall clock is set.
+  now = () => performance.now(),
   log = (line) => console.log(line),
 }) {
   const key = processLockKey(chainId, agentAddress);
@@ -295,12 +314,15 @@ function createProcessLock({
   const subject = `chain ${chainId} and agent ${agentAddress}`;
   const sleepWaiting = sleep ?? waitSleep;
   const sleepHolding = sleep ?? holderSleep;
+  const sleepLost = sleep ?? waitSleep;
 
   let held = false;
   let closed = false;
   let asked = false;
   let lostTold = false;
   let heldClient = null;
+  // When the last statement the held session answered was sent (the lease runs from there).
+  let answeredSentAt = 0;
 
   function sendAlert(title, message) {
     try {
@@ -331,6 +353,33 @@ function createProcessLock({
     ]);
   }
 
+  /** A statement on the held session; an answer renews the lease from the time it was sent. */
+  async function ask(client, text, values, { bound = false } = {}) {
+    const sentAt = now();
+    const query = client.query(text, values);
+    const result = await (bound ? bounded(query) : query);
+    if (client === heldClient) answeredSentAt = Math.max(answeredSentAt, sentAt);
+    return result;
+  }
+
+  function isHeld() {
+    if (!held) return false;
+    if (now() - answeredSentAt < TIMINGS.leaseMs) return true;
+    void lose("lease-expired");
+    return false;
+  }
+
+  function runDrain() {
+    try {
+      return Promise.resolve(drain()).catch((error) =>
+        console.error(`[ProcessLock] The drain after the lost lock failed (${errorKind(error)}).`),
+      );
+    } catch (error) {
+      console.error(`[ProcessLock] The drain after the lost lock failed (${errorKind(error)}).`);
+      return Promise.resolve();
+    }
+  }
+
   async function lose(kind) {
     if (!held || lostTold) return;
     held = false;
@@ -346,9 +395,9 @@ function createProcessLock({
       "CRITICAL: Oracle lost its process lock",
       `The connection that holds the lock for ${subject} was lost (${kind}). The process takes no more work, sends nothing more and is stopping; the supervisor restarts it and it answers again once it holds the lock. See ${RUNBOOK_SECTION}.`,
     );
-    // The alert is given its full bound before the process is told, so the exit that follows
-    // cannot cut it short.
-    await Promise.race([sent, sleepHolding(TIMINGS.lostAlertWaitMs)]);
+    // The alert and the drain share one bound, so the exit that follows cuts neither short before
+    // it and comes no later than TIMINGS.lostWaitMs after the loss.
+    await Promise.race([Promise.all([sent, runDrain()]), sleepLost(TIMINGS.lostWaitMs)]);
     try {
       await onLost(kind);
     } catch (error) {
@@ -360,8 +409,11 @@ function createProcessLock({
   /** One check: "held", "not-held", or the failure's kind when it did not answer. */
   async function checkOnce(client) {
     try {
+      const sentAt = now();
       const { rows } = await bounded(client.query(PROBE_SQL, [key.classId, key.objKey]));
-      return Number(rows?.[0]?.held) === 1 ? "held" : "not-held";
+      if (Number(rows?.[0]?.held) !== 1) return "not-held";
+      if (client === heldClient) answeredSentAt = Math.max(answeredSentAt, sentAt);
+      return "held";
     } catch (error) {
       return { failed: errorKind(error) };
     }
@@ -369,16 +421,22 @@ function createProcessLock({
 
   async function probeLoop(client) {
     const current = () => held && heldClient === client && !closed;
+    // Each check is sent TIMINGS.probeMs after the one before was sent, however long that took.
+    let lastSentAt = answeredSentAt;
     while (current()) {
-      await sleepHolding(TIMINGS.probeMs);
-      if (!current()) return;
+      await sleepHolding(Math.max(0, lastSentAt + TIMINGS.probeMs - now()));
+      // A check that wakes after the lease has lapsed (the event loop was stopped) is not sent:
+      // isHeld() tells the loss.
+      if (!current() || !isHeld()) return;
+      lastSentAt = now();
       let result = await checkOnce(client);
-      if (typeof result === "object" && current()) {
+      if (typeof result === "object" && current() && isHeld()) {
         // One check that did not answer is not yet a loss (a slow moment on the database): one
-        // more at once, still well inside the bound (TIMINGS).
+        // more at once, still inside the lease (TIMINGS).
         log(
           `[ProcessLock] A check of the lock did not answer (${result.failed}); checking once more.`,
         );
+        lastSentAt = now();
         result = await checkOnce(client);
       }
       if (!current()) return;
@@ -393,7 +451,7 @@ function createProcessLock({
     const refusedByServer = [];
     for (const [name, value] of SESSION_SETTINGS) {
       try {
-        await client.query(SET_SETTING_SQL, [name, value]);
+        await ask(client, SET_SETTING_SQL, [name, value]);
       } catch (error) {
         const kind = errorKind(error);
         if (SQLSTATE.test(String(readCode(error)))) refusedByServer.push(name);
@@ -404,7 +462,7 @@ function createProcessLock({
     // applied, and only what is in force bounds the takeover.
     let notInForce;
     try {
-      const { rows } = await client.query(READ_SETTINGS_SQL, [
+      const { rows } = await ask(client, READ_SETTINGS_SQL, [
         SESSION_SETTINGS.map(([name]) => name),
       ]);
       const inForce = new Map((rows ?? []).map((row) => [row.name, String(row.setting)]));
@@ -448,6 +506,7 @@ function createProcessLock({
       if (client === heldClient) lose("connection-ended");
     });
     let rows;
+    const sentAt = now();
     try {
       ({ rows } = await bounded(client.query(TRY_LOCK_SQL, [key.classId, key.objKey])));
     } catch (error) {
@@ -457,6 +516,7 @@ function createProcessLock({
     if (rows?.[0]?.taken === true && !closed) {
       held = true;
       heldClient = client;
+      answeredSentAt = sentAt;
       await applySettings(client);
       return { outcome: "taken" };
     }
@@ -540,10 +600,13 @@ function createProcessLock({
     held = false;
     const client = heldClient;
     heldClient = null;
-    if (client) await client.end().catch(() => {});
+    // A connection whose end never answers (a dead socket) is left behind after closeWaitMs.
+    if (client) {
+      await Promise.race([client.end().catch(() => {}), sleepHolding(TIMINGS.closeWaitMs)]);
+    }
   }
 
-  return { acquire, isHeld: () => held, close };
+  return { acquire, isHeld, close };
 }
 
 module.exports = {
