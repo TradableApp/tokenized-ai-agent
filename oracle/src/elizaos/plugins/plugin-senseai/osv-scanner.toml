@@ -42,6 +42,11 @@ effectiveUntil = 2027-02-28
 reason = "glob 13.0.7: required as ^13 by @elizaos/core; fixed only in glob 14. The plugin passes no cancellation signal to glob."
 
 [[IgnoredVulns]]
+id = "GHSA-qxr8-q827-836c"
+effectiveUntil = 2027-02-28
+reason = "glob 13.0.7: required as ^13 by @elizaos/core 1.7.2; fixed only in glob 14.0.6, and the 13.x line has no fix. Nothing in @elizaos/core's built files loads glob, and the plugin does not import it."
+
+[[IgnoredVulns]]
 id = "GHSA-33vc-wfww-vjfv"
 effectiveUntil = 2027-02-28
 reason = "jsondiffpatch 0.6.0: pinned to 0.6.0 by ai 4 under the @elizaos/cli dev dependency; fixed only in 0.7.2. Not in the bundled plugin dist."
@@ -55,6 +60,11 @@ reason = "jsondiffpatch 0.6.0: pinned to 0.6.0 by ai 4 under the @elizaos/cli de
 id = "GHSA-g3hv-75wg-m249"
 effectiveUntil = 2027-02-28
 reason = "minimatch 10.2.6: required as ^10 by glob 13 under @elizaos/core; fixed only in minimatch 11. Patterns come from package code, not from prompts."
+
+[[IgnoredVulns]]
+id = "GHSA-c859-jr93-m5j4"
+effectiveUntil = 2027-02-28
+reason = "minimatch 10.2.6: required as ^10.2.2 by glob 13 under @elizaos/core, which nothing in the plugin loads; fixed only in minimatch 11.0.8. The advisory concerns minimatch.escape()."
 
 [[IgnoredVulns]]
 id = "GHSA-hq66-cqwq-w95j"
@@ -75,6 +85,101 @@ reason = "simple-git 3.36.0: required as ^3.27.0 by the @elizaos/cli dev depende
 id = "GHSA-x6jw-m9v5-85vh"
 effectiveUntil = 2027-02-28
 reason = "simple-git 3.36.0: required as ^3.27.0 by the @elizaos/cli dev dependency; fixed only in 4.0.0. Not in the bundled plugin dist."
+
+[[IgnoredVulns]]
+id = "GHSA-25mm-r35j-6hgm"
+effectiveUntil = 2027-02-28
+reason = "tar 7.5.24: required as ^7.5.1 by the @elizaos/cli dev dependency; fixed only in tar 8.x, outside that range. The CLI's built files never load tar, and it is not in the bundled plugin dist (the image build removes the plugin's node_modules)."
+
+[[IgnoredVulns]]
+id = "GHSA-3wwj-8j6r-q339"
+effectiveUntil = 2027-02-28
+reason = "tar 7.5.24: required as ^7.5.1 by the @elizaos/cli dev dependency; fixed only in tar 8.x, outside that range. The CLI's built files never load tar, and it is not in the bundled plugin dist (the image build removes the plugin's node_modules)."
+
+[[IgnoredVulns]]
+id = "GHSA-4pf9-5fpx-xmr6"
+effectiveUntil = 2027-02-28
+reason = "tar 7.5.24: required as ^7.5.1 by the @elizaos/cli dev dependency; fixed only in tar 8.x, outside that range. The CLI's built files never load tar, and it is not in the bundled plugin dist (the image build removes the plugin's node_modules)."
+
+[[IgnoredVulns]]
+id = "GHSA-6wwr-g865-f46r"
+effectiveUntil = 2027-02-28
+reason = "tar 7.5.24: required as ^7.5.1 by the @elizaos/cli dev dependency; fixed only in tar 8.x, outside that range. The CLI's built files never load tar, and it is not in the bundled plugin dist (the image build removes the plugin's node_modules)."
+
+[[IgnoredVulns]]
+id = "GHSA-72fp-85cc-g945"
+effectiveUntil = 2027-02-28
+reason = "tar 7.5.24: required as ^7.5.1 by the @elizaos/cli dev dependency; fixed only in tar 8.x, outside that range. The CLI's built files never load tar, and it is not in the bundled plugin dist (the image build removes the plugin's node_modules)."
+
+[[IgnoredVulns]]
+id = "GHSA-7c32-79xj-j3jp"
+effectiveUntil = 2027-02-28
+reason = "tar 7.5.24: required as ^7.5.1 by the @elizaos/cli dev dependency; fixed only in tar 8.x, outside that range. The CLI's built files never load tar, and it is not in the bundled plugin dist (the image build removes the plugin's node_modules)."
+
+[[IgnoredVulns]]
+id = "GHSA-98v3-7xjr-fg83"
+effectiveUntil = 2027-02-28
+reason = "tar 7.5.24: required as ^7.5.1 by the @elizaos/cli dev dependency; fixed only in tar 8.x, outside that range. The CLI's built files never load tar, and it is not in the bundled plugin dist (the image build removes the plugin's node_modules)."
+
+[[IgnoredVulns]]
+id = "GHSA-9hmx-4f52-v64x"
+effectiveUntil = 2027-02-28
+reason = "tar 7.5.24: required as ^7.5.1 by the @elizaos/cli dev dependency; fixed only in tar 8.x, outside that range. The CLI's built files never load tar, and it is not in the bundled plugin dist (the image build removes the plugin's node_modules)."
+
+[[IgnoredVulns]]
+id = "GHSA-ffhw-4r4q-5cwv"
+effectiveUntil = 2027-02-28
+reason = "tar 7.5.24: required as ^7.5.1 by the @elizaos/cli dev dependency; fixed only in tar 8.x, outside that range. The CLI's built files never load tar, and it is not in the bundled plugin dist (the image build removes the plugin's node_modules)."
+
+[[IgnoredVulns]]
+id = "GHSA-gvrf-jx37-rjv5"
+effectiveUntil = 2027-02-28
+reason = "tar 7.5.24: required as ^7.5.1 by the @elizaos/cli dev dependency; fixed only in tar 8.x, outside that range. The CLI's built files never load tar, and it is not in the bundled plugin dist (the image build removes the plugin's node_modules)."
+
+[[IgnoredVulns]]
+id = "GHSA-hqgx-p3r3-2cfg"
+effectiveUntil = 2027-02-28
+reason = "tar 7.5.24: required as ^7.5.1 by the @elizaos/cli dev dependency; fixed only in tar 8.x, outside that range. The CLI's built files never load tar, and it is not in the bundled plugin dist (the image build removes the plugin's node_modules)."
+
+[[IgnoredVulns]]
+id = "GHSA-jmj2-9c5q-vw73"
+effectiveUntil = 2027-02-28
+reason = "tar 7.5.24: required as ^7.5.1 by the @elizaos/cli dev dependency; fixed only in tar 8.x, outside that range. The CLI's built files never load tar, and it is not in the bundled plugin dist (the image build removes the plugin's node_modules)."
+
+[[IgnoredVulns]]
+id = "GHSA-mhqm-9wj8-w7r4"
+effectiveUntil = 2027-02-28
+reason = "tar 7.5.24: required as ^7.5.1 by the @elizaos/cli dev dependency; fixed only in tar 8.x, outside that range. The CLI's built files never load tar, and it is not in the bundled plugin dist (the image build removes the plugin's node_modules)."
+
+[[IgnoredVulns]]
+id = "GHSA-mpg7-vg3p-wc3m"
+effectiveUntil = 2027-02-28
+reason = "tar 7.5.24: required as ^7.5.1 by the @elizaos/cli dev dependency; fixed only in tar 8.x, outside that range. The CLI's built files never load tar, and it is not in the bundled plugin dist (the image build removes the plugin's node_modules)."
+
+[[IgnoredVulns]]
+id = "GHSA-p96f-8xj2-g85p"
+effectiveUntil = 2027-02-28
+reason = "tar 7.5.24: required as ^7.5.1 by the @elizaos/cli dev dependency; fixed only in tar 8.x, outside that range. The CLI's built files never load tar, and it is not in the bundled plugin dist (the image build removes the plugin's node_modules)."
+
+[[IgnoredVulns]]
+id = "GHSA-qv2w-fc3h-pm27"
+effectiveUntil = 2027-02-28
+reason = "tar 7.5.24: required as ^7.5.1 by the @elizaos/cli dev dependency; fixed only in tar 8.x, outside that range. The CLI's built files never load tar, and it is not in the bundled plugin dist (the image build removes the plugin's node_modules)."
+
+[[IgnoredVulns]]
+id = "GHSA-rgjp-p5j7-w36x"
+effectiveUntil = 2027-02-28
+reason = "tar 7.5.24: required as ^7.5.1 by the @elizaos/cli dev dependency; fixed only in tar 8.x, outside that range. The CLI's built files never load tar, and it is not in the bundled plugin dist (the image build removes the plugin's node_modules)."
+
+[[IgnoredVulns]]
+id = "GHSA-wpwg-r92p-fjjh"
+effectiveUntil = 2027-02-28
+reason = "tar 7.5.24: required as ^7.5.1 by the @elizaos/cli dev dependency; fixed only in tar 8.x, outside that range. The CLI's built files never load tar, and it is not in the bundled plugin dist (the image build removes the plugin's node_modules)."
+
+[[IgnoredVulns]]
+id = "GHSA-xm6h-2993-3ch9"
+effectiveUntil = 2027-02-28
+reason = "tar 7.5.24: required as ^7.5.1 by the @elizaos/cli dev dependency; fixed only in tar 8.x, outside that range. The CLI's built files never load tar, and it is not in the bundled plugin dist (the image build removes the plugin's node_modules)."
 
 [[IgnoredVulns]]
 id = "GHSA-2m5v-pch6-74hx"

@@ -27,9 +27,19 @@ effectiveUntil = 2027-02-28
 reason = "glob 10.5.0, glob 13.0.7: fixed only in glob 14; the 10.x and 13.x lines required by @elizaos/core, mocha and nyc have no fix. The oracle passes no cancellation signal to glob."
 
 [[IgnoredVulns]]
+id = "GHSA-qxr8-q827-836c"
+effectiveUntil = 2027-02-28
+reason = "glob 13.0.7: required as ^13 by @elizaos/core 1.7.2; fixed only in glob 14.0.6, and the 13.x line has no fix. Nothing in @elizaos/core's built files loads glob, and the oracle's own code does not import it."
+
+[[IgnoredVulns]]
 id = "GHSA-g3hv-75wg-m249"
 effectiveUntil = 2027-02-28
 reason = "minimatch 10.2.6, minimatch 9.0.9: fixed only in minimatch 11; required as ^9 and ^10 by glob, mocha and nodemon. Patterns come from package code, not from prompts."
+
+[[IgnoredVulns]]
+id = "GHSA-c859-jr93-m5j4"
+effectiveUntil = 2027-02-28
+reason = "minimatch 10.2.6, minimatch 9.0.9: fixed only in minimatch 11.0.8. The 9.x copy is required by glob 10 and mocha and the 10.x copy by nodemon, none of which the image installs (it installs without dev dependencies); in the image the 10.x copy is only glob 13's under @elizaos/core, which nothing loads. The advisory concerns minimatch.escape()."
 
 [[IgnoredVulns]]
 id = "GHSA-hq66-cqwq-w95j"
