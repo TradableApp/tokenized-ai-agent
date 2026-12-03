@@ -831,8 +831,15 @@ describe("aiAgentOracle", function () {
   });
 
   describe("start", () => {
+    let depthBefore;
+
     beforeEach(() => {
       process.env.EVENT_BATCH_SIZE = "10000";
+      // These cases pin where the scan starts, not where it stops: no confirmation depth, so the
+      // scan reaches the head (this suite's network would otherwise hold back its default). Set
+      // here, so neither the network nor a developer's own settings file decides it.
+      depthBefore = process.env.EVENT_CONFIRMATION_BLOCKS;
+      process.env.EVENT_CONFIRMATION_BLOCKS = "0";
       // The start function calls ensureOracleAuthorized and processPastEvents, which need these stubs.
       stubs["./contractUtility"].initializeOracle().contract.isOracle.resolves(true);
       stubs["./contractUtility"].initializeOracle().contract.queryFilter.resolves([]);
@@ -840,6 +847,8 @@ describe("aiAgentOracle", function () {
 
     afterEach(() => {
       delete process.env.EVENT_BATCH_SIZE;
+      if (depthBefore === undefined) delete process.env.EVENT_CONFIRMATION_BLOCKS;
+      else process.env.EVENT_CONFIRMATION_BLOCKS = depthBefore;
     });
 
     it("should start from a recent block if no cursor is stored", async () => {
@@ -986,6 +995,156 @@ describe("aiAgentOracle", function () {
 
         // 3,600,000 ms / 200 ms = 18,000 blocks: 30,000 - 18,000 = 12,000.
         expect(queryFilter.firstCall.args[1]).to.equal(12000);
+      });
+    });
+
+    describe("with a confirmation depth: the start-up scan stops at the settled head", () => {
+      let provider;
+      let queryFilter;
+      let warnings;
+      let logLines;
+      // The poll loop's waits, held until the test releases them, so each poll pass runs only
+      // when the test says. A pass is over once the loop asks for its next wait.
+      let pollWaits;
+      let waitArrived;
+
+      const untilPollWaits = (count) =>
+        new Promise((resolve) => {
+          const check = () => {
+            if (pollWaits.length >= count) resolve();
+            else waitArrived = check;
+          };
+          check();
+        });
+
+      beforeEach(() => {
+        process.env.EVENT_CONFIRMATION_BLOCKS = "20";
+        ({ provider, contract: { queryFilter } } = stubs["./contractUtility"].initializeOracle());
+        pollWaits = [];
+        waitArrived = () => {};
+        aiAgentOracle.initForTest({
+          ...stubs["./contractUtility"].initializeOracle(),
+          stateStore,
+          pollSleep: () =>
+            new Promise((release) => {
+              pollWaits.push(release);
+              waitArrived();
+            }),
+        });
+        // Head 10,000; settled head 10,000 - 20 = 9,980. Block n made at second n: 1-second
+        // blocks, so the one-hour look-back starts at 10,000 - 3,600 = 6,400.
+        provider.getBlockNumber.resolves(10000);
+        provider.getBlock.callsFake(async (n) => ({ timestamp: n }));
+        warnings = [];
+        const realWarn = console.warn;
+        sinon.stub(console, "warn").callsFake((...args) => {
+          warnings.push(args.join(" "));
+          return realWarn.apply(console, args);
+        });
+        logLines = [];
+        const realLog = console.log;
+        sinon.stub(console, "log").callsFake((...args) => {
+          logLines.push(args.join(" "));
+          return realLog.apply(console, args);
+        });
+      });
+
+      /** Lets one more poll pass run with the head at `head`, and waits for it to end. */
+      async function pollOnceAt(head) {
+        const passes = pollWaits.length;
+        provider.getBlockNumber.resolves(head);
+        queryFilter.resetHistory();
+        pollWaits[passes - 1]();
+        await untilPollWaits(passes + 1);
+      }
+
+      it("scans the look-back only up to the settled head and stores the cursor there", async () => {
+        await aiAgentOracle.start();
+        // The poll loop's first pass, at head 10,000, has ended: nothing past 9,980 to read.
+        await untilPollWaits(1);
+
+        // One query (batch 10,000 covers 6,400..9,980), ending at the settled head, not 10,000.
+        expect(queryFilter.firstCall.args[1]).to.equal(6400);
+        expect(queryFilter.firstCall.args[2]).to.equal(9980);
+        expect(queryFilter.callCount).to.equal(1);
+        expect(await stateStore.loadCursor()).to.equal(9980);
+        expect(aiAgentOracle.getLastProcessedBlock()).to.equal(9980);
+      });
+
+      it("starts the poll loop where the scan stopped, and the loop keeps the depth", async () => {
+        await aiAgentOracle.start();
+        await untilPollWaits(1);
+
+        // Head 10,030: settled 10,030 - 20 = 10,010. The loop starts after the scan's 9,980, so
+        // its first range is 9,981..10,010; a loop started at the raw head would ask 10,001..,
+        // and one with no depth would end at 10,030.
+        await pollOnceAt(10030);
+
+        expect(queryFilter.callCount).to.equal(1);
+        expect(queryFilter.firstCall.args[1]).to.equal(9981);
+        expect(queryFilter.firstCall.args[2]).to.equal(10010);
+        expect(await stateStore.loadCursor()).to.equal(10010);
+        expect(aiAgentOracle.getLastProcessedBlock()).to.equal(10010);
+      });
+
+      it("says once at start which depth is in force and why", async () => {
+        await aiAgentOracle.start();
+        await untilPollWaits(1);
+
+        expect(logLines.filter((line) => line.includes("Confirmation depth"))).to.deep.equal([
+          "[Poll] Confirmation depth: 20 blocks (EVENT_CONFIRMATION_BLOCKS)",
+        ]);
+      });
+
+      it("rewinds a cursor past the head to the settled head", async () => {
+        // 12,000 is not a block yet: rewound to 9,980, so blocks 9,981..10,000 are read once
+        // they are settled.
+        await stateStore.advanceCursor(12000);
+
+        await aiAgentOracle.start();
+        await untilPollWaits(1);
+
+        expect(await stateStore.loadCursor()).to.equal(9980);
+        expect(aiAgentOracle.getLastProcessedBlock()).to.equal(9980);
+        // From 9,981 to the settled head 9,980 is an empty scan, and the first poll pass at head
+        // 10,000 has nothing past 9,980 either.
+        expect(queryFilter.called).to.equal(false);
+        expect(warnings.filter((line) => line.includes("ahead of chain head"))).to.have.lengthOf(1);
+
+        // Head 10,030: the loop reads 9,981..10,010 (settled 10,030 - 20).
+        await pollOnceAt(10030);
+        expect(queryFilter.firstCall.args.slice(1, 3)).to.deep.equal([9981, 10010]);
+      });
+
+      it("keeps a stored cursor inside the depth as it is: no rewind, no warning, nothing read", async () => {
+        // 9,990 lies between the settled head 9,980 and the head 10,000, as a cursor saved by a
+        // version with no depth can. It is kept, and nothing is read until the settled head
+        // passes it.
+        await stateStore.advanceCursor(9990);
+
+        await aiAgentOracle.start();
+        await untilPollWaits(1);
+
+        expect(await stateStore.loadCursor()).to.equal(9990);
+        expect(aiAgentOracle.getLastProcessedBlock()).to.equal(9990);
+        expect(queryFilter.called).to.equal(false);
+        expect(warnings.filter((line) => line.includes("ahead of chain head"))).to.deep.equal([]);
+      });
+
+      it("starts the poll loop at a stored cursor inside the depth, never below it", async () => {
+        await stateStore.advanceCursor(9990);
+
+        await aiAgentOracle.start();
+        await untilPollWaits(1);
+
+        // Head 10,030, settled 10,010: the loop reads from the kept 9,990, so 9,991..10,010; a
+        // loop started at the settled boot head 9,980 would read 9,981..10,010 again.
+        await pollOnceAt(10030);
+
+        expect(queryFilter.callCount).to.equal(1);
+        expect(queryFilter.firstCall.args[1]).to.equal(9991);
+        expect(queryFilter.firstCall.args[2]).to.equal(10010);
+        expect(await stateStore.loadCursor()).to.equal(10010);
       });
     });
 
@@ -1995,19 +2154,29 @@ describe("aiAgentOracle", function () {
         return false;
       });
       mockedContract.isOracle.resolves(true);
+      // The depth is set here, so neither the network's default nor a developer's own settings
+      // file decides the numbers below.
+      const depthBefore = process.env.EVENT_CONFIRMATION_BLOCKS;
+      process.env.EVENT_CONFIRMATION_BLOCKS = "1";
 
-      await aiAgentOracle.start();
-      delete process.env.EVENT_BATCH_SIZE;
+      try {
+        await aiAgentOracle.start();
+      } finally {
+        delete process.env.EVENT_BATCH_SIZE;
+        if (depthBefore === undefined) delete process.env.EVENT_CONFIRMATION_BLOCKS;
+        else process.env.EVENT_CONFIRMATION_BLOCKS = depthBefore;
+      }
 
       // Look-back of 1,800 blocks from the boot head: 10,000 - 1,800 = 8,200 is the first block
       // scanned, so 8,199 is the last block treated as done.
       expect(cursorDuringWait).to.equal(8199);
       // Prompts submitted during the wait (blocks 10,001 to 20,000) are scanned, from the block
-      // fixed at boot up to the head as it is once the role is held.
+      // fixed at boot up to the settled head once the role is held: 20,000 less the depth of 1
+      // set above = 19,999.
       const [, firstFrom, firstTo] = mockedContract.queryFilter.firstCall.args;
       expect(firstFrom).to.equal(8200);
-      expect(firstTo).to.equal(20000);
-      expect(await stateStore.loadCursor()).to.equal(20000);
+      expect(firstTo).to.equal(19999);
+      expect(await stateStore.loadCursor()).to.equal(19999);
     });
 
     it("start() does not write a starting block over a cursor it could not read", async () => {

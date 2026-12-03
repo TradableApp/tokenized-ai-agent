@@ -1,15 +1,19 @@
 "use strict";
 
 const { reconcileCursor } = require("./blockCursor");
+const { settledHead } = require("./confirmationDepth");
 const { describeError } = require("./errorDescription");
 const { retryAfterMs } = require("./pollBackoff");
 
 /**
  * One pass of the poll loop, as a function the caller runs and then sleeps after.
  *
- * A pass reads the chain head and, when it is ahead of the cursor, scans the next range of
- * blocks with one log query, hands every event to its handler, waits for all of them, and only
- * then moves and saves the cursor. Anything that fails before that point leaves the cursor
+ * A pass reads the chain head and, when the settled head (the head less `confirmationBlocks`,
+ * see confirmationDepth.js) is ahead of the cursor, scans the next range of blocks up to it with
+ * one log query, hands every event to its handler, waits for all of them, and only then moves
+ * and saves the cursor. Nothing past the settled head is read or saved: the head and the logs
+ * can come from different backends, and one that has not seen a block answers an empty list
+ * for it. Anything that fails before that point leaves the cursor
  * where it was, so the same range is scanned again on the next pass: a refused request can
  * delay an event but cannot skip it. A repeat costs at most a read for the handlers that check
  * first: a prompt or regeneration whose answer is finalized on the agent (`isJobFinalized`), and
@@ -25,6 +29,8 @@ const { retryAfterMs } = require("./pollBackoff");
  * @param {{
  *   startBlock: number,
  *   batchSize: number,
+ *   confirmationBlocks?: number,
+ *   warnWhenHeld?: boolean,
  *   getHead: () => Promise<number>,
  *   roleReady: () => Promise<void>,
  *   queryEvents: (fromBlock: number, toBlock: number) => Promise<any[]>,
@@ -42,6 +48,10 @@ const { retryAfterMs } = require("./pollBackoff");
 function createRangePoller({
   startBlock,
   batchSize,
+  confirmationBlocks = 0,
+  // For a network that makes a block only when a transaction arrives: say once when the depth is
+  // all that holds a new block back, since there it waits for the next transaction.
+  warnWhenHeld = false,
   getHead,
   roleReady,
   queryEvents,
@@ -58,12 +68,26 @@ function createRangePoller({
   if (!Number.isInteger(batchSize) || batchSize <= 0) {
     throw new Error(`eventPoller: batchSize must be a positive whole number, got ${batchSize}`);
   }
+  if (!Number.isInteger(confirmationBlocks) || confirmationBlocks < 0) {
+    throw new Error(
+      `eventPoller: confirmationBlocks must be a whole number of 0 or more, got ${confirmationBlocks}`,
+    );
+  }
 
   let cursor = startBlock;
+  let saidHeld = false;
   const settleTasks = settle ?? ((tasks) => settleAll(tasks, log));
 
+  function sayHeldOnce(head) {
+    if (!warnWhenHeld || saidHeld || head <= cursor) return;
+    saidHeld = true;
+    log.warn(
+      `  ⏸ Head ${head} is past cursor ${cursor} but within the confirmation depth of ${confirmationBlocks}: waiting for those blocks to settle. This network makes a block only when a transaction arrives, so they are read after the next one; EVENT_CONFIRMATION_BLOCKS=0 reads them at once.`,
+    );
+  }
+
   async function reconcileWithHead(head) {
-    const rewoundTo = reconcileCursor(cursor, head);
+    const rewoundTo = reconcileCursor(cursor, head, confirmationBlocks);
     if (rewoundTo === cursor) return;
 
     log.warn(
@@ -86,15 +110,20 @@ function createRangePoller({
 
     const head = await getHead();
     await reconcileWithHead(head);
-    if (head <= cursor) return { reachedHead: true };
+    const settled = settledHead(head, confirmationBlocks);
+    if (settled <= cursor) {
+      sayHeldOnce(head);
+      return { reachedHead: true };
+    }
 
     const fromBlock = cursor + 1;
-    const toBlock = Math.min(cursor + batchSize, head);
+    const toBlock = Math.min(cursor + batchSize, settled);
 
     const events = await queryEvents(fromBlock, toBlock);
     await settleTasks(events.map((event) => handleEvent(event)));
 
-    // Saved even when the range held no events, so an idle chain still moves the cursor.
+    // Saved even when the range held no events, so an idle chain still moves the cursor (up to
+    // the settled head, never past it).
     cursor = toBlock;
     await persistCursor(cursor);
     outage.success();
@@ -105,7 +134,7 @@ function createRangePoller({
         : `  ✓ Polled ${fromBlock} to ${toBlock}`,
     );
 
-    return { reachedHead: toBlock >= head };
+    return { reachedHead: toBlock >= settled };
   }
 
   return {

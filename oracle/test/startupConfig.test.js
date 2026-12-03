@@ -258,6 +258,21 @@ describe("startup config validation", () => {
       // The default cap is 60000.
       expect(problemsOf({ POLL_INTERVAL_MS: "120000" })).to.include("POLL_BACKOFF_CAP_MS");
     });
+
+    it("accepts EVENT_CONFIRMATION_BLOCKS unset, blank, 0 and up to its cap of 300", () => {
+      for (const value of [undefined, "", "0", "10", "300"]) {
+        expect(problemsOf({ EVENT_CONFIRMATION_BLOCKS: value }), String(value)).to.equal("");
+      }
+    });
+
+    for (const value of ["-1", "1.5", "3s", "301"]) {
+      it(`refuses EVENT_CONFIRMATION_BLOCKS=${value}, naming the setting and not the value`, () => {
+        const message = problemsOf({ EVENT_CONFIRMATION_BLOCKS: value });
+
+        expect(message).to.include("EVENT_CONFIRMATION_BLOCKS");
+        expect(message).not.to.include(value);
+      });
+    }
   });
 
   it("rejects the placeholder contract address", () => {

@@ -128,6 +128,12 @@ const {
 } = require("./pollBackoff");
 const { describeError, describedError, errorKind } = require("./errorDescription");
 const { refundWindowBlocks, resumeFrom } = require("./catchUpWindow");
+const {
+  confirmationDepthLine,
+  isMinedOnDemand,
+  resolveConfirmationDepth,
+  settledHead,
+} = require("./confirmationDepth");
 
 // The plugin logs to the same place as the oracle: it describes its errors with the oracle's own
 // describer, which knows the secret parts of every configured address. Handed over here, when the
@@ -565,6 +571,7 @@ function initForTest(testComponents) {
   if (testComponents.monotonicNow) buildAlertThrottles(testComponents.monotonicNow);
   catchUpSleep = testComponents.catchUpSleep ?? sleepMs;
   lookupSleep = testComponents.lookupSleep ?? sleepMs;
+  pollSleep = testComponents.pollSleep ?? sleepMs;
   metadataInProcessLimit = testComponents.metadataInProcessLimit ?? METADATA_IN_PROCESS_LIMIT;
   if (testComponents.stateStore) {
     stateStore = testComponents.stateStore;
@@ -4340,6 +4347,8 @@ function sleepMs(ms) {
 let catchUpSleep = sleepMs;
 // The pause the branch lookup takes between its queries and before a retry (branchMinedSince).
 let lookupSleep = sleepMs;
+// The poll loop's wait between passes. A test hands in its own to run each pass when it says.
+let pollSleep = sleepMs;
 
 /**
  * A positive whole number from the environment, or the default when unset. Start-up validation
@@ -4472,14 +4481,19 @@ async function dispatchEvent(event) {
  * The pass itself is in eventPoller.js; this is the loop around it. A pass never throws: a
  * failure comes back as a longer wait.
  * @param {number} startBlock - The block to start polling from.
+ * @param {number} confirmationBlocks - How far below the head it reads (confirmationDepth.js).
  */
-async function pollEvents(startBlock) {
+async function pollEvents(startBlock, confirmationBlocks) {
   console.log(`✅ Oracle is running and listening for new events from block ${startBlock}.`);
 
   const poller = createRangePoller({
     startBlock,
     // The same range limit as the catch-up, to respect the provider's eth_getLogs block range.
     batchSize: positiveIntFromEnv("EVENT_BATCH_SIZE", DEFAULT_EVENT_BATCH_SIZE),
+    // The same depth as the catch-up: nothing past the settled head is read or saved.
+    confirmationBlocks,
+    // Where a block is made only for a transaction, a depth above 0 waits for the next one.
+    warnWhenHeld: isMinedOnDemand(NETWORK_NAME) && confirmationBlocks > 0,
     getHead: () => provider.getBlockNumber(),
     roleReady: () => oracleRole.ready(),
     queryEvents: (fromBlock, toBlock) =>
@@ -4506,7 +4520,7 @@ async function pollEvents(startBlock) {
 
   while (true) {
     const waitMs = await poller.tick();
-    await new Promise((resolve) => setTimeout(resolve, waitMs));
+    await pollSleep(waitMs);
   }
 }
 
@@ -4645,6 +4659,17 @@ async function start() {
   }));
   console.log(`[OracleState] Cursor and failed jobs are kept in: ${stateStore.backend}.`);
 
+  // Nothing past the head less this depth is read or saved, in the catch-up or the poll loop
+  // (confirmationDepth.js). Resolved once, so both use the same depth, and said once, with where
+  // it came from: the heartbeat's blockLag is at least the depth while healthy. A set value that
+  // cannot be used throws here, also when start-up validation did not run.
+  const confirmationDepth = resolveConfirmationDepth({
+    value: process.env.EVENT_CONFIRMATION_BLOCKS,
+    networkName: NETWORK_NAME,
+  });
+  const confirmationBlocks = confirmationDepth.blocks;
+  console.log(confirmationDepthLine(confirmationDepth, NETWORK_NAME));
+
   // Liveness beat. Standalone and entirely off the prompt path — core reads the newest
   // `kind: "heartbeat"` row and checks its AGE, which is what distinguishes a silent oracle from
   // a healthy-but-idle one. Awaited only to resolve the Brain handles; the chain itself is
@@ -4661,6 +4686,7 @@ async function start() {
     walletAddress: signer.address,
     queue,
     getLastProcessedBlock,
+    confirmationBlocks,
     countFailedJobs,
     fetchAccountInfo: () => require("./storage/autonomys").fetchAccountInfo(),
     mirrorSnapshot: () => require("./storage/mirror").snapshot(),
@@ -4696,11 +4722,13 @@ async function start() {
   if (resumeCursor !== null && resumeCursor > bootBlock) {
     // The stored block does not exist (a reverted local chain, an RPC that lags). The store only
     // moves forward, so it would refuse every save until the head caught up while memory claimed
-    // the head — and a restart in between would skip the difference.
+    // the head — and a restart in between would skip the difference. Rewound to the settled head.
+    // A cursor at or below the head is kept, also one inside the depth (saved by a version with
+    // none): the poll loop reads on once the settled head passes it.
     console.warn(
-      `[OracleState] Stored cursor ${resumeCursor} is ahead of chain head ${bootBlock}; rewinding to the head.`,
+      `[OracleState] Stored cursor ${resumeCursor} is ahead of chain head ${bootBlock}; rewinding to the head less the confirmation depth.`,
     );
-    resumeCursor = bootBlock;
+    resumeCursor = settledHead(bootBlock, confirmationBlocks);
     await rewindCursor(resumeCursor);
   }
   // With no stored cursor, look back the escrow's one-hour refund window (catchUpWindow.js), as
@@ -4719,8 +4747,9 @@ async function start() {
     // Stored now, so a restart during a wait resumes from this same block instead of measuring
     // a new look-back from a later head. Not when the cursor could not be read: one may exist,
     // and a restart that can read it must find it as it was. Not at block 0 either (a chain
-    // younger than the look-back): there is no earlier block to store.
-    await persistCursor(fromBlock - 1);
+    // younger than the look-back): there is no earlier block to store. The window is an hour of
+    // blocks, far deeper than any depth, so the settled head bounds it only in principle.
+    await persistCursor(Math.min(fromBlock - 1, settledHead(bootBlock, confirmationBlocks)));
   }
 
   // Clients check the agent's key before a paid send, so it is published before anything is
@@ -4735,21 +4764,26 @@ async function start() {
   // added during a further wait inside the catch-up scan are picked up by the poll loop, which
   // reads the head again.
   const latestBlock = await provider.getBlockNumber();
+  // The scan stops at the settled head: a backend behind the one that answered the head would
+  // answer an empty list for the newest blocks, and the cursor would pass them.
+  const settledBlock = settledHead(latestBlock, confirmationBlocks);
 
   // 1. Catch Up Phase
   // Note: processPastEvents stores the cursor as it goes. It scans every block from the cursor to
-  // this head before the poll loop starts, EVENT_BATCH_SIZE blocks per log query and one query at
-  // a time, so after a long stop new prompts wait for the whole scan.
-  await processPastEvents(fromBlock, latestBlock);
+  // the settled head before the poll loop starts, EVENT_BATCH_SIZE blocks per log query and one
+  // query at a time, so after a long stop new prompts wait for the whole scan.
+  await processPastEvents(fromBlock, settledBlock);
 
-  // Ensure state is synced to latest before starting poll (redundant safety save)
-  await persistCursor(latestBlock);
+  // Where the scan left the cursor: the settled head, or a stored cursor already past it (inside
+  // the depth), which is kept as it is. Saved again as a redundant safety save; never lowered.
+  const caughtUpTo = Math.max(fromBlock - 1, settledBlock);
+  await persistCursor(caughtUpTo);
 
   // Start background retry mechanism
   setInterval(retryFailedJobs, RETRY_INTERVAL_MS);
 
   // 2. Listening Phase — fire-and-forget; the infinite poll loop never resolves
-  pollEvents(latestBlock).catch((err) => {
+  pollEvents(caughtUpTo, confirmationBlocks).catch((err) => {
     console.error("Fatal polling loop error:", describedError(err));
     process.exit(1);
   });

@@ -11,17 +11,21 @@
  * old value and silently skip every re-mined block in between, so events
  * (PromptSubmitted, etc.) re-mined after the reorg are never processed.
  *
- * On a detected drop we rewind to just below the new head (`head - 1`, clamped at
- * 0) so the very next poll re-scans from the new head onward. Returns the cursor
- * the caller should use for the next poll.
+ * On a detected drop we rewind to just below the new settled head
+ * (`head - confirmationBlocks - 1`, clamped at 0) so the very next poll re-scans
+ * from the settled head onward; with no depth that is `head - 1`. A head at or
+ * above the cursor is never a drop, even when its settled head is below the
+ * cursor: that is a backend a few blocks behind, and the poll simply waits.
+ * Returns the cursor the caller should use for the next poll.
  *
  * @param {number} currentBlock - The last block the oracle believes it processed.
  * @param {number} latestBlock - The current chain head.
+ * @param {number} [confirmationBlocks=0] - The confirmation depth (confirmationDepth.js).
  * @returns {number} The (possibly rewound) cursor for the next poll.
  */
-function reconcileCursor(currentBlock, latestBlock) {
+function reconcileCursor(currentBlock, latestBlock, confirmationBlocks = 0) {
   if (latestBlock < currentBlock) {
-    return Math.max(0, latestBlock - 1);
+    return Math.max(0, latestBlock - confirmationBlocks - 1);
   }
 
   return currentBlock;
