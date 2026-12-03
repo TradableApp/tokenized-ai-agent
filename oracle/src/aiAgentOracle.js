@@ -155,6 +155,12 @@ const {
   isUnattemptedRerun,
 } = require("./oracleState/store");
 const { createStateStore, resolveResumeCursor } = require("./oracleState/runtime");
+const {
+  TIMINGS: LOCK_TIMINGS,
+  ProcessLockLostError,
+  createProcessLock,
+  guardMutex,
+} = require("./oracleState/processLock");
 const { createOutageTracker } = require("./oracleState/outageTracker");
 const { createRoleGate } = require("./oracleRoleGate");
 const { createKeyPublisher } = require("./encryptionKeyPublisher");
@@ -326,9 +332,22 @@ function reportCursorWriteFailure(error, block) {
   Sentry.captureException(error, { tags: { site: "cursor_write_failed", blockNumber: block } });
 }
 
+/**
+ * Whether the cursor may be written: always without a process lock (the file backend), and with
+ * one only while it is held. Once the lock is gone the process is stopping, and the next holder
+ * must resume from where the last finished work left the cursor, not past work this process could
+ * not finish.
+ */
+async function mayWriteCursor(caller) {
+  if (await confirmLockHeld()) return true;
+  console.warn(`[ProcessLock] ${caller} skipped: this process no longer holds the lock.`);
+  return false;
+}
+
 /** Move the cursor FORWARD. A lower block than the current one is ignored (never an error). */
 async function persistCursor(blockNumber) {
   const n = toCursorBlock(blockNumber, "persistCursor");
+  if (!(await mayWriteCursor("persistCursor"))) return;
 
   // Handlers finish out of order, so one can report an older block after the loop has moved on.
   if (lastProcessedBlockInMemory !== null && n < lastProcessedBlockInMemory) return;
@@ -345,6 +364,7 @@ async function persistCursor(blockNumber) {
 /** Move the cursor BACK. Only the reorg path may: the blocks it had passed no longer exist. */
 async function rewindCursor(blockNumber) {
   const n = toCursorBlock(blockNumber, "rewindCursor");
+  if (!(await mayWriteCursor("rewindCursor"))) return;
   lastProcessedBlockInMemory = n;
 
   try {
@@ -566,9 +586,41 @@ function initForTest(testComponents) {
 
 // --- CONCURRENCY & MEMORY CONTROL ---
 
+// The lock that makes this the one process answering for this chain and agent (see
+// oracleState/processLock.js). Null where there is no database (the file state backend), and
+// before start() has taken it.
+let processLock = null;
+
+/** True without a process lock (the file backend), and with one while it is held. */
+function lockHeld() {
+  return processLock === null || processLock.isHeld();
+}
+
+/**
+ * The same, but asks the lock's session first when its last check is stale (processLock.js,
+ * TIMINGS.freshMs): what a send and a cursor save ask. Costs nothing while the checks run on time.
+ */
+function confirmLockHeld() {
+  return processLock === null || processLock.confirmHeld();
+}
+
+/**
+ * Asked right before a transaction is handed to the wallet. Work enters the transaction mutex on
+ * a check of the lock, then reads the chain or the state store before it sends; this is the check
+ * for those reads' duration, so work that began before the lock went sends nothing after it. A
+ * transaction already handed over is left to finish.
+ */
+async function requireLockBeforeSend() {
+  if (!(await confirmLockHeld())) throw new ProcessLockLostError();
+}
+
 // Transaction Mutex: Ensures we NEVER send 2 transactions simultaneously (prevents Nonce errors)
 // This implements the "Mutual Exclusion" pattern from the async-mutex docs.
-const txMutex = new Mutex();
+// Guarded: work starts under it only after a check of the lock no older than TIMINGS.freshMs, and
+// asks the lock again right before it hands a transaction to the wallet (requireLockBeforeSend).
+// Once this process knows the lock is gone no new work starts under it and no further transaction
+// is handed to the wallet; one already handed over is left to finish before the exit.
+const txMutex = guardMutex(new Mutex(), confirmLockHeld);
 
 // How long a transaction's receipt is waited for, inside the lock above, before the wait gives
 // up. Base makes a block every 2 s (Base Sepolia was measured at 200 ms), so a healthy network
@@ -767,11 +819,22 @@ function wireAgentDbForPluginSql() {
   return agentDbUrl;
 }
 
+// The agent DB url wireAgentDbForPluginSql gave, once it has run; undefined before. Wired once
+// per process, so POSTGRES_URL is stamped once; nothing else writes it afterwards.
+let agentDbWiring;
+
+/** wireAgentDbForPluginSql's url, wiring it on the first call only. */
+function wiredAgentDbUrl() {
+  if (agentDbWiring === undefined) agentDbWiring = wireAgentDbForPluginSql();
+  return agentDbWiring;
+}
+
 async function initializeEliza() {
   console.log("[ElizaOS] Initializing Orchestrator...");
 
-  // Isolate plugin-sql's agent DB BEFORE the runtime initializes it (see fn doc).
-  const agentDbUrl = wireAgentDbForPluginSql();
+  // Isolate plugin-sql's agent DB BEFORE the runtime initializes it (see fn doc). Wired once:
+  // start() has already done it to take the process lock on the same database.
+  const agentDbUrl = wiredAgentDbUrl();
 
   // Create the ElizaOS core schema (agents, memories, …) on the (possibly fresh)
   // Postgres DB BEFORE the runtime's first query. The programmatic boot path skips
@@ -2630,6 +2693,7 @@ async function handlePrompt(
         }
         console.log(`  Submitting transaction for prompt ${promptMessageId}...`);
 
+        await requireLockBeforeSend();
         const tx = await contract.submitAnswer(promptMessageId, answerMessageId, cidBundle);
         sentTxHash = tx.hash;
 
@@ -2683,6 +2747,12 @@ async function handlePrompt(
       );
     }
 
+    // The process lock is gone and the process is stopping: not this prompt's failure, and
+    // nothing is recorded for it. The next holder answers it.
+    if (error instanceof ProcessLockLostError) {
+      stream?.done("interrupted");
+      throw error;
+    }
 
     if (isContractError(error, "JobAlreadyFinalized")) {
       console.log(
@@ -2911,6 +2981,7 @@ async function handleRegeneration(
         }
         console.log(`  Submitting transaction for prompt ${promptMessageId}...`);
 
+        await requireLockBeforeSend();
         const tx = await contract.submitAnswer(promptMessageId, answerMessageId, cidBundle);
         sentTxHash = tx.hash;
 
@@ -2945,6 +3016,12 @@ async function handleRegeneration(
       stream.done("abandoned");
     }
   } catch (error) {
+    // The process lock is gone (see handlePrompt): nothing is recorded for it.
+    if (error instanceof ProcessLockLostError) {
+      stream?.done("interrupted");
+      throw error;
+    }
+
     if (isContractError(error, "JobAlreadyFinalized")) {
       console.log(
         `  ℹ️ Skipped: Transaction reverted with 'JobAlreadyFinalized'. The user likely cancelled this prompt.`,
@@ -3125,6 +3202,7 @@ async function handleBranch(
       // This run's own submitBranch transaction once sent (see handlePrompt).
       let sentTxHash = null;
       try {
+        await requireLockBeforeSend();
         const tx = await contract.submitBranch(
           user,
           originalConversationId,
@@ -3396,6 +3474,7 @@ async function handleMetadataUpdate(user, conversationId, payload, roflEncrypted
       // This run's own submitConversationMetadata transaction once sent (see handlePrompt).
       let sentTxHash = null;
       try {
+        await requireLockBeforeSend();
         const tx = await contract.submitConversationMetadata(conversationId, metadataCID);
         sentTxHash = tx.hash;
 
@@ -3452,29 +3531,41 @@ async function ensureOracleAuthorized() {
   try {
     const isLocalnet = NETWORK_NAME === "sapphire-localnet";
 
-    if (isLocalnet) {
-      // On localnet, we can send a direct transaction as we control the TEE simulation.
-      const tx = await contract.addOracle(signer.address, { gasLimit: 1000000 });
+    // Under the transaction mutex, as every other send, and with the lock asked right before.
+    await txMutex.runExclusive(async () => {
+      if (isLocalnet) {
+        // On localnet, we can send a direct transaction as we control the TEE simulation.
+        await requireLockBeforeSend();
+        const tx = await contract.addOracle(signer.address, { gasLimit: 1000000 });
 
-      await waitForReceipt(tx);
-    } else {
-      // On testnet/mainnet, the transaction must be signed by the ROFL TEE.
-      console.log("Populating addOracle transaction...");
-      const txUnsigned = await contract.addOracle.populateTransaction(signer.address);
+        await waitForReceipt(tx);
+      } else {
+        // On testnet/mainnet, the transaction must be signed by the ROFL TEE.
+        console.log("Populating addOracle transaction...");
+        const txUnsigned = await contract.addOracle.populateTransaction(signer.address);
 
-      const txParams = {
-        to: AI_AGENT_CONTRACT_ADDRESS,
-        gas: 2000000, // addOracle is a simple transaction, a fixed high limit is safe
-        value: 0,
-        data: txUnsigned.data,
-      };
+        const txParams = {
+          to: AI_AGENT_CONTRACT_ADDRESS,
+          gas: 2000000, // addOracle is a simple transaction, a fixed high limit is safe
+          value: 0,
+          data: txUnsigned.data,
+        };
 
-      const txHash = await submitTx(txParams);
-      console.log(`addOracle transaction submitted: ${txHash}`);
-    }
+        await requireLockBeforeSend();
+        const txHash = await submitTx(txParams);
+        console.log(`addOracle transaction submitted: ${txHash}`);
+      }
+    });
 
     console.log(`Successfully registered oracle address ${signer.address}`);
   } catch (err) {
+    // The process lock is gone: not a failed setup. The process is stopping (the loss handler
+    // ends it), so the start goes no further and alerts nothing.
+    if (err instanceof ProcessLockLostError) {
+      console.warn("[ProcessLock] Registration not sent: this process no longer holds the lock.");
+      await new Promise(() => {});
+    }
+
     const errorMessage = `FATAL: Failed to confirm oracle authorization for ${signer.address}. Error: ${describeError(err)}`;
 
     await sendAlert("CRITICAL: Oracle Setup Failed", errorMessage);
@@ -3569,6 +3660,10 @@ async function sendPromptReadNoticeIfDue() {
 async function handleAndRecord(eventName, handler, ...args) {
   const event = args[args.length - 1];
 
+  // Once the process lock is gone no new work starts: the process is stopping, and the next
+  // holder handles the event.
+  if (!lockHeld()) throw new ProcessLockLostError();
+
   // An event already in the queue when the role was lost waits here, before any model or
   // storage credit is spent on an answer that could not be submitted.
   await oracleRole.ready();
@@ -3595,6 +3690,11 @@ async function handleAndRecord(eventName, handler, ...args) {
     await handler(...args);
     await sendPromptReadNoticeIfDue();
   } catch (error) {
+    // 0. THE PROCESS LOCK IS GONE: passed on untouched. Not the event's failure, so no alert and
+    // nothing queued; the batch fails, so no scan saves the cursor past it, and the next holder
+    // handles the event.
+    if (error instanceof ProcessLockLostError) throw error;
+
     // 1. MALICIOUS / BAD INPUT ERRORS (Drop silently or log warning, DO NOT RETRY)
     // Membership is by TYPE now, not by message text: payloadValidator raises BadInputError on a
     // schema mismatch, and so do the two payload parses. Nothing else qualifies, which is the
@@ -3903,6 +4003,14 @@ async function retryClaimedJob(job) {
       handler(...event.args, event),
     );
   } catch (error) {
+    if (error instanceof ProcessLockLostError) {
+      // Not an attempt at the job: the process is stopping. The job keeps its lease, attempts and
+      // mark untouched, and is offered again to the next holder once the lease runs out.
+      console.warn(
+        `[Retry] ${job.eventName} (tx ${job.transactionHash}) stopped: this process no longer holds the lock; not counted as a failed attempt.`,
+      );
+      return;
+    }
     const role = await lostOracleRole(error);
     if (role.lost || role.refused) {
       // Not an attempt at the job: the oracle was refused for want of its role, which says
@@ -4083,6 +4191,8 @@ async function retryFailedJobs() {
     for (let handled = 0; handled < RETRY_BATCH_LIMIT; handled++) {
       // Nothing can be submitted without the role, so nothing is claimed until it is back.
       await oracleRole.ready();
+      // Nor once the process lock is gone: a claim would hold the job from the next holder.
+      if (!lockHeld()) return;
 
       let job;
       try {
@@ -4109,16 +4219,26 @@ async function retryFailedJobs() {
  *
  * Not Promise.all: that rejects on the first failure while the other events are still being
  * answered, and the caller would rescan the range and start each of them a second time.
+ *
+ * A lost process lock is what the caller gets when one is among the failures: the process is
+ * stopping, and the caller stops quietly on it. Further lost-lock failures are not failures of
+ * their events and are neither logged nor reported.
  */
 async function settleBatch(tasks) {
   const results = await Promise.allSettled(tasks);
   const failures = results.filter((result) => result.status === "rejected");
-  // The caller gets the first failure; the others must not vanish with it.
-  for (const { reason } of failures.slice(1)) {
-    console.error(`[Batch] Another event of the same batch also failed: ${describeError(reason)}`);
-    Sentry.captureException(reason, { tags: { site: "settle_batch_secondary" } });
+  if (failures.length === 0) return;
+  const thrown =
+    failures.find(({ reason }) => reason instanceof ProcessLockLostError) ?? failures[0];
+  // The others must not vanish with the one the caller gets.
+  for (const failure of failures) {
+    if (failure === thrown || failure.reason instanceof ProcessLockLostError) continue;
+    console.error(
+      `[Batch] Another event of the same batch also failed: ${describeError(failure.reason)}`,
+    );
+    Sentry.captureException(failure.reason, { tags: { site: "settle_batch_secondary" } });
   }
-  if (failures.length > 0) throw failures[0].reason;
+  throw thrown.reason;
 }
 
 /**
@@ -4177,6 +4297,13 @@ async function processPastEvents(fromBlock, toBlock) {
       // Move window forward
       currentStart = currentEnd + 1;
     } catch (error) {
+      // The process lock is gone: not a failed catch-up. The process is stopping (the loss
+      // handler ends it), so the scan goes no further and alerts nothing.
+      if (error instanceof ProcessLockLostError) {
+        console.warn("[ProcessLock] Catch-up stopped: this process no longer holds the lock.");
+        await new Promise(() => {});
+      }
+
       // Described, and the raw error not printed: a provider error carries the request address.
       const alertMessage = `Failed during historical event catch-up process between blocks ${currentStart}-${currentEnd}. The oracle may need intervention. Error: ${describeError(error)}`;
       console.error(alertMessage);
@@ -4389,7 +4516,8 @@ async function dispatchEvent(event) {
  * Saves the cursor after every pass so progress survives periods of inactivity.
  *
  * The pass itself is in eventPoller.js; this is the loop around it. A pass never throws: a
- * failure comes back as a longer wait.
+ * failure comes back as a longer wait. Once the process lock is gone the pass answers null and
+ * the loop ends: the loss handler ends the process.
  * @param {number} startBlock - The block to start polling from.
  * @param {number} confirmationBlocks - How far below the head it reads (confirmationDepth.js).
  */
@@ -4404,6 +4532,7 @@ async function pollEvents(startBlock, confirmationBlocks) {
     confirmationBlocks,
     // Where a block is made only for a transaction, a depth above 0 waits for the next one.
     warnWhenHeld: isMinedOnDemand(NETWORK_NAME) && confirmationBlocks > 0,
+    holdsLock: lockHeld,
     getHead: () => provider.getBlockNumber(),
     roleReady: () => oracleRole.ready(),
     queryEvents: (fromBlock, toBlock) =>
@@ -4430,6 +4559,7 @@ async function pollEvents(startBlock, confirmationBlocks) {
 
   while (true) {
     const waitMs = await poller.tick();
+    if (waitMs === null) return;
     await pollSleep(waitMs);
   }
 }
@@ -4468,6 +4598,49 @@ async function publishEncryptionKey(chainId) {
 }
 
 /**
+ * Takes the process lock for this chain and agent on the oracle's own database, waiting while
+ * another process holds it (oracleState/processLock.js). The database is the one the agent schema
+ * is migrated on and the state store uses. Where there is none (the file state backend) no lock
+ * is taken. Once held, losing it ends the process (exit 1, which the supervisor restarts), so it
+ * never answers without it.
+ */
+async function holdProcessLock(chainId) {
+  const postgresUrl = (wiredAgentDbUrl() ?? process.env.POSTGRES_URL) || null;
+  if (!postgresUrl) {
+    console.log("[ProcessLock] No database: no process lock is taken (file state backend).");
+    return;
+  }
+  processLock = createProcessLock({
+    connectionString: postgresUrl,
+    chainId,
+    agentAddress: contract.target,
+    alert: sendAlert,
+    report: (kind) =>
+      Sentry.captureMessage("Oracle process lock", {
+        level: kind === "setting-refused" ? "warning" : "error",
+        tags: { site: "process_lock", kind },
+      }),
+    // Run beside the loss alert, under the lock's own bound (TIMINGS.lostWaitMs). A transaction
+    // already inside the lock is given the time to finish and write its record (a branch's, a
+    // rename's or a delete's). One that has not finished by then is cut off by the exit: if it is
+    // mined, the next holder finds it done (the answer's job is finalized; a branch is found on
+    // the chain within its lookup bound) or, for a rename or delete, sends the same update again.
+    drain: () =>
+      Promise.all([
+        txMutex.waitForUnlock(),
+        Promise.resolve(Sentry.flush?.(LOCK_TIMINGS.lostWaitMs)).catch(() => {}),
+      ]),
+    onLost: () => {
+      if (txMutex.isLocked()) {
+        console.warn("[ProcessLock] A transaction still being sent is cut off by the exit.");
+      }
+      process.exit(1);
+    },
+  });
+  await processLock.acquire();
+}
+
+/**
  * The entry point for the oracle service.
  */
 async function start() {
@@ -4496,17 +4669,19 @@ async function start() {
   // Initialize the connection to the decentralised storage provider.
   await initializeStorage();
 
+  // The chain the RPC is on: a wrong one stops the start here, before anything is read or
+  // written for it. The process lock below is keyed on it.
+  const { chainId } = await provider.getNetwork();
+  assertChainOfKeys(chainId);
+  deploymentChainId = chainId;
+
+  // One process answers for this chain and agent. Before the agent is started (which rewrites
+  // its stored settings) and swept (which empties conversation rooms), and before anything is
+  // read, beaten or sent: a process that cannot take it waits here and does none of those.
+  await holdProcessLock(chainId);
+
   // Initialize the AI model interface.
   await initializeEliza();
-
-  // If the RPC can say which chain it is on right now, a wrong one stops the start here,
-  // before the role is read on it. If it cannot, start-up goes on as in any outage: the role
-  // read below only reads, and the check that must pass is made after it, where the chain id
-  // is needed and must be had.
-  if (expectedChainId !== undefined) {
-    const network = await provider.getNetwork().catch(() => null);
-    if (network) assertChainOfKeys(network.chainId);
-  }
 
   // Ensure the on-chain oracle address is correctly set to this wallet.
   await ensureOracleAuthorized();
@@ -4514,9 +4689,6 @@ async function start() {
   // From here on the cursor and the failed-job queue live in the oracle's own database when it
   // has one. initializeEliza() above has already run the migration that creates the tables,
   // against this same url.
-  const { chainId } = await provider.getNetwork();
-  assertChainOfKeys(chainId);
-  deploymentChainId = chainId;
   ({ store: stateStore } = createStateStore({
     postgresUrl: agentStateDbUrl,
     chainId,
@@ -4692,6 +4864,7 @@ module.exports = {
   flushDroppedRequestDigest,
   ensureOracleAuthorized,
   processPastEvents,
+  settleBatch,
   RECEIPT_WAIT_TIMEOUT_MS,
   retryFailedJobs,
   enqueueEventWork,

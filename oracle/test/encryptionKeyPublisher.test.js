@@ -92,6 +92,28 @@ describe("encryptionKeyPublisher", () => {
     };
   });
 
+  it("settles quietly when the transaction lock refuses for want of the process lock", async () => {
+    const errors = [];
+    const lockLost = Object.assign(new Error("no longer holds the process lock"), {
+      name: "ProcessLockLostError",
+    });
+    const p = publisher({
+      runExclusive: async () => {
+        throw lockLost;
+      },
+      log: { log() {}, warn() {}, error: (line) => errors.push(line) },
+    });
+
+    const outcome = await p.check();
+
+    expect(outcome).to.equal("lock-lost");
+    sinon.assert.notCalled(contract.setOracleEncryptionKey);
+    sinon.assert.notCalled(onRoleRefused);
+    sinon.assert.notCalled(alert);
+    sinon.assert.notCalled(report);
+    expect(errors).to.deep.equal([]);
+  });
+
   it("uses the names the agent's ABI declares", () => {
     expect(AGENT_INTERFACE.getFunction("setOracleEncryptionKey").format()).to.equal(
       "setOracleEncryptionKey(bytes,bytes)",

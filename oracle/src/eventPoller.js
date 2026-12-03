@@ -24,13 +24,17 @@ const { retryAfterMs } = require("./pollBackoff");
  * `tick()` resolves with the milliseconds to wait before the next pass and never rejects:
  *   - the base interval when the pass reached the head;
  *   - a short wait when more ranges are waiting, unless a failure is still being paid off;
- *   - a longer and longer wait while passes fail (see pollBackoff).
+ *   - a longer and longer wait while passes fail (see pollBackoff);
+ *   - null once the process no longer holds its process lock (`holdsLock`, or a pass that failed
+ *     with a ProcessLockLostError): no further pass may run. That is not a failed pass, so it
+ *     raises no outage failure and logs no error.
  *
  * @param {{
  *   startBlock: number,
  *   batchSize: number,
  *   confirmationBlocks?: number,
  *   warnWhenHeld?: boolean,
+ *   holdsLock?: () => boolean,
  *   getHead: () => Promise<number>,
  *   roleReady: () => Promise<void>,
  *   queryEvents: (fromBlock: number, toBlock: number) => Promise<any[]>,
@@ -52,6 +56,8 @@ function createRangePoller({
   // For a network that makes a block only when a transaction arrives: say once when the depth is
   // all that holds a new block back, since there it waits for the next transaction.
   warnWhenHeld = false,
+  // Whether this process still holds its process lock; without one, always true.
+  holdsLock = () => true,
   getHead,
   roleReady,
   queryEvents,
@@ -76,6 +82,7 @@ function createRangePoller({
 
   let cursor = startBlock;
   let saidHeld = false;
+  let saidStopped = false;
   const settleTasks = settle ?? ((tasks) => settleAll(tasks, log));
 
   function sayHeldOnce(head) {
@@ -84,6 +91,14 @@ function createRangePoller({
     log.warn(
       `  ⏸ Head ${head} is past cursor ${cursor} but within the confirmation depth of ${confirmationBlocks}: waiting for those blocks to settle. This network makes a block only when a transaction arrives, so they are read after the next one; EVENT_CONFIRMATION_BLOCKS=0 reads them at once.`,
     );
+  }
+
+  function stopForLostLock() {
+    if (!saidStopped) {
+      saidStopped = true;
+      log.warn("[ProcessLock] Poll loop stopped: this process no longer holds the lock.");
+    }
+    return null;
   }
 
   async function reconcileWithHead(head) {
@@ -139,8 +154,10 @@ function createRangePoller({
 
   return {
     async tick() {
+      if (!holdsLock()) return stopForLostLock();
       try {
         const { reachedHead } = await pass();
+        if (!holdsLock()) return stopForLostLock();
         const stillRaised = backoff.isRaised();
         const waitMs = backoff.success();
 
@@ -153,6 +170,8 @@ function createRangePoller({
           ? Math.min(waitMs, catchUpDelayMs * RECOVERING_CATCH_UP_FACTOR)
           : catchUpDelayMs;
       } catch (error) {
+        // The lock is gone and the process is stopping: not a failed pass.
+        if (isLockLost(error) || !holdsLock()) return stopForLostLock();
         // Described, not passed on as it is: a provider error's own message carries the
         // request's address. The same text is what the outage alert quotes.
         const described = new Error(describeError(error));
@@ -180,18 +199,30 @@ function createRangePoller({
   };
 }
 
+/** Whether a failure says this process no longer holds its process lock (processLock.js). */
+function isLockLost(error) {
+  return error?.name === "ProcessLockLostError";
+}
+
 /**
  * Wait for every task, then fail if any failed. Not Promise.all: that rejects on the first
  * failure while the other events are still being answered, and the rescan would start each of
- * them a second time. The first failure is thrown; the others are logged so they do not vanish.
+ * them a second time. A lost process lock is thrown when one is among the failures, and is
+ * otherwise the first failure; the other failures are logged so they do not vanish, except
+ * further lost-lock ones, which are not failures of their events.
  */
 async function settleAll(tasks, log) {
   const results = await Promise.allSettled(tasks);
   const failures = results.filter((result) => result.status === "rejected");
-  for (const { reason } of failures.slice(1)) {
-    log.error(`[Poll] Another event of the same pass also failed: ${describeError(reason)}`);
+  if (failures.length === 0) return;
+  const thrown = failures.find(({ reason }) => isLockLost(reason)) ?? failures[0];
+  for (const failure of failures) {
+    if (failure === thrown || isLockLost(failure.reason)) continue;
+    log.error(
+      `[Poll] Another event of the same pass also failed: ${describeError(failure.reason)}`,
+    );
   }
-  if (failures.length > 0) throw failures[0].reason;
+  throw thrown.reason;
 }
 
 // While recovering from a failure and behind the head, wait this many catch-up waits per pass.
