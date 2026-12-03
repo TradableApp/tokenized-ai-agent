@@ -253,9 +253,9 @@ describe("processLock", () => {
 
     it("is one key for the agent address in any letter case, and the chain id as a bigint or decimal text", () => {
       const key = processLockKey(CHAIN_ID, AGENT.toLowerCase());
-      expect(processLockKey(BigInt(CHAIN_ID), AGENT.toUpperCase().replace("0X", "0x"))).to.deep.equal(
-        key,
-      );
+      expect(
+        processLockKey(BigInt(CHAIN_ID), AGENT.toUpperCase().replace("0X", "0x")),
+      ).to.deep.equal(key);
       expect(processLockKey("84532", AGENT)).to.deep.equal(key);
     });
 
@@ -295,7 +295,9 @@ describe("processLock", () => {
         SET_SETTING_SQL,
         READ_SETTINGS_SQL,
       ]);
-      expect(lines.some((line) => line.includes("in force: tcp_keepalives_idle=10"))).to.equal(true);
+      expect(lines.some((line) => line.includes("in force: tcp_keepalives_idle=10"))).to.equal(
+        true,
+      );
       expect(alert.calls).to.have.lengthOf(0);
       await lock.close();
     });
@@ -384,9 +386,9 @@ describe("processLock", () => {
       await clock.advance(10 * SECOND);
 
       expect(second.lock.isHeld()).to.equal(true);
-      expect(
-        titles(second.alert).filter((title) => title.startsWith("WARNING")),
-      ).to.have.lengthOf(1);
+      expect(titles(second.alert).filter((title) => title.startsWith("WARNING"))).to.have.lengthOf(
+        1,
+      );
       await second.lock.close();
     });
   });
@@ -571,7 +573,10 @@ describe("processLock", () => {
       ["28000", codedError("no pg_hba.conf entry for host", "28000")],
       ["3D000", codedError('database "oracle_agent" does not exist', "3D000")],
       ["42501", codedError("permission denied for database", "42501")],
-      ["UNABLE_TO_VERIFY_LEAF_SIGNATURE", codedError("unable to verify", "UNABLE_TO_VERIFY_LEAF_SIGNATURE")],
+      [
+        "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+        codedError("unable to verify", "UNABLE_TO_VERIFY_LEAF_SIGNATURE"),
+      ],
       ["CERT_HAS_EXPIRED", codedError("certificate has expired", "CERT_HAS_EXPIRED")],
       ["ENOENT", codedError("ENOENT: no such file, open '/certs/client.key'", "ENOENT")],
       ["ERR_INVALID_URL", codedError("Invalid URL", "ERR_INVALID_URL")],

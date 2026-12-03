@@ -517,7 +517,7 @@ notes that used to sit on A.8/A.9 predate it. Read-only commands (`rofl trust-ro
 - [ ] Oracle event listener up, polling **Base Sepolia**; ElizaOS + senseai plugin load; MCP registers (if used); no default-agent fallback.
 - [ ] Log-reading note: `oasis rofl machine logs` wraps app stdout as `module":"runtime" level":"warn"`; the app's real level is the text prefix in `msg` — filter on that, not the JSON level.
 - [ ] `[Stream] Serving live reasoning on port 8787.` (absent only when `STREAM_ENABLED=false`; `[Stream] The live reasoning stream could not start (…)` means the oracle answers without it).
-- [ ] `[ProcessLock] Lock connection settings in force: tcp_keepalives_idle=10 tcp_keepalives_interval=5 tcp_keepalives_count=3 tcp_user_timeout=25000 idle_session_timeout=60000.` then `[ProcessLock] Holding the lock for chain 84532 and agent 0x… (key …).` before the ElizaOS lines. `[ProcessLock] Waiting for the lock …` means another process answers for this agent: see [§11](#11-one-oracle-per-agent).
+- [ ] `[ProcessLock] Lock connection settings in force: tcp_keepalives_idle=10 tcp_keepalives_interval=5 tcp_keepalives_count=3 tcp_user_timeout=25000 idle_session_timeout=60000.` then `[ProcessLock] Holding the lock for chain 84532 and agent 0x… (key …).` before the ElizaOS lines. `[ProcessLock] Waiting for the lock …` means another session holds the lock, usually another oracle process for this agent; `The oracle cannot take its process lock: the database refused the connection (…)` means a database setting is wrong and the process exits: see [§11](#11-one-oracle-per-agent).
 
 ### 5.1 The live reasoning stream port (8787)
 
@@ -1120,31 +1120,55 @@ start-up would empty the conversation rooms of answers the first has in flight. 
 holds a PostgreSQL session-level advisory lock for its chain and agent
 (`oracle/src/oracleState/processLock.js`) on the `oracle_agent` database while it runs. It takes it
 right after reading the chain id, before it starts the agent, sweeps the agent database, reads its
-role, beats or reads the chain cursor. Where the oracle has no database (the file state backend)
-no lock is taken.
+role, beats, publishes its key or reads the chain cursor. Where the oracle has no database (the
+file state backend) no lock is taken. A waiting process has already started its stream server and
+its storage client (both start before the lock); it serves no answers and stores nothing.
+
+**What the lock covers, and what it does not.**
+- Every process for an agent must use the same database (`POSTGRES_AGENT_DATABASE`, the same
+  instance): the lock means nothing across databases, and two processes pointed at two databases
+  would both answer.
+- It needs a connection that keeps one server session for its whole life. A pooler in transaction
+  mode (PgBouncer, or a managed pooler) in front of Postgres would defeat a session lock. None is
+  used today: the oracle connects straight to the instance.
+- A process stops taking new work and sending once it knows the lock is gone, which for an ordinary
+  loss of the network is before the database frees the lock (below). A session lock is not a
+  fencing token: a process whose event loop is stopped for longer than the bound (a suspended
+  machine) can send what it was about to send before it reads that its session ended. The contract
+  then refuses a second answer to one prompt (`JobAlreadyFinalized`) and a second branch to one id;
+  the cost is the model run.
 
 **What the lock is.** `pg_try_advisory_lock(1397050963, <key>)`: the first number is the fixed
 class `"SENS"`, the second the first four bytes of sha256 of `senseai-oracle-process`, the chain
-id and the agent address in lower case, one per line. The log prints both (`key 1397050963,…`).
-It sits on its own connection (application name `senseai-oracle-lock`), never one from a pool.
+id and the agent address in lower case, one per line, read as a signed integer. The log prints both
+(`key 1397050963,…`). It sits on its own connection (application name `senseai-oracle-lock`),
+never one from a pool.
 
 **What an operator sees when a second machine starts for the same agent.** The new process logs
-`[ProcessLock] Waiting for the lock for chain … and agent …: another process holds it. This process
-answers nothing, submits nothing and changes nothing in the database; it asks again every 10 s.`,
-then the same line at most once a minute, and asks every 10 s. If it is still refused 90 s after
-the first refusal it raises one alert, `CRITICAL: Another oracle is answering for this agent`. Its
-stream server is up (it starts before the oracle), but it serves no answers and sends no
-heartbeat. When the first process stops, the waiting one takes the lock at its next ask, logs
-`[ProcessLock] Holding the lock … after waiting N s` and, if it had alerted, sends
-`RESOLVED: This oracle now answers for this agent`. If no second machine should be running, stop
-the one that should not (`oasis rofl machine stop` for that deployment, never `release` on the core
-mainnet machine).
+`[ProcessLock] Waiting for the lock for chain … and agent … (key …): another session holds it. This
+process answers nothing, submits nothing and changes nothing in the database; it asks again every
+10 s.`, then the same line at most once a minute, and asks every 10 s. If it is still refused 90 s
+after the first refusal it raises `CRITICAL: Another session holds this oracle's process lock`, and
+again every hour while it waits. It sends no heartbeat. When the session that holds the lock ends,
+the waiting process takes the lock at its next ask, logs `[ProcessLock] Holding the lock … after
+waiting N s` and, if it had alerted, sends `RESOLVED: This oracle now answers for this agent`. If no
+second machine should be running, stop the one that should not (`oasis rofl machine stop` for that
+deployment, never `release` on the core mainnet machine).
 
-To see the holder: `SELECT l.pid, a.application_name, a.backend_start, a.client_addr FROM pg_locks l
-JOIN pg_stat_activity a USING (pid) WHERE l.locktype = 'advisory' AND l.classid::int = 1397050963
-AND l.objsubid = 2;`. To end a holder whose machine is known to be gone:
-`SELECT pg_terminate_backend(<pid>);`, run as the oracle's database user or an admin. The waiting
-process takes over at its next ask.
+To see who holds it:
+
+```sql
+SELECT l.pid, a.usename, a.application_name, a.client_addr, a.backend_start, a.state_change
+FROM pg_locks l JOIN pg_stat_activity a USING (pid)
+WHERE l.locktype = 'advisory' AND l.classid::int = 1397050963 AND l.objsubid = 2;
+```
+
+The holder is usually another oracle process (application name `senseai-oracle-lock`), but any
+session that can log in to the database can take the lock, and the application name is whatever the
+client chose; the user name and the client address say more. To end a holder whose machine is known
+to be gone: `SELECT pg_terminate_backend(<pid>);`, run as the oracle's database user or an admin.
+Check the pid first: ending a live holder makes that oracle exit, and every prompt it had in flight
+is run again. The waiting process takes over at its next ask.
 
 **Takeover time after the holder stops.**
 
@@ -1157,28 +1181,45 @@ process takes over at its next ask.
 After `oasis rofl machine restart` the new oracle process starts about 74 s after the restart
 transaction (Base Sepolia warm run, sense-ai-e2e `BASE_SEPOLIA_VERIFICATION.md`), so the lock is
 normally free when it first asks and the restart costs no more time than before. The times above
-rest on the five settings the lock's session sets on itself (`tcp_keepalives_idle=10`,
-`tcp_keepalives_interval=5`, `tcp_keepalives_count=3`, `tcp_user_timeout=25000`,
-`idle_session_timeout=60000`; any role may set them for its own session). The oracle reads them
-back and logs them (§5). A setting the database refuses is logged by name, raises one
-`WARNING: Oracle lock takeover may take longer than documented`, and the lock is taken all the
-same: one process still answers, but a vanished holder can then keep the lock for as long as the
-database takes to notice by itself (with the operating system's default keep-alive, two hours or
-more), and the way out is `pg_terminate_backend` above.
+rest on the five settings the holder sets on its own session once it has the lock
+(`tcp_keepalives_idle=10`, `tcp_keepalives_interval=5`, `tcp_keepalives_count=3`,
+`tcp_user_timeout=25000`, `idle_session_timeout=60000`; any role may set them for its own
+session). The oracle reads them back and logs what is in force (§5). A setting that is not in force
+is logged by name, raises one `WARNING: Oracle lock takeover may take longer than documented`, and
+the lock is held all the same: one process still answers, but a vanished holder can then keep the
+lock for as long as the database takes to notice by itself (with the operating system's default
+keep-alive, two hours or more), and the way out is `pg_terminate_backend` above.
 
 **When the holder loses the lock.** The holder checks every 10 s, on the lock's connection, that its
-session still holds it (each check bounded at 5 s), and listens for the connection ending. When the
-connection ends or a check fails, it stops answering at once, raises
-`CRITICAL: Oracle lost its process lock` (with the kind of failure only), waits at most 5 s for the
-alert, and exits with status 1. Every compose file restarts the container on failure, and the new
-process waits for the lock like any other. A lost holder learns of it within 15 s of its last good
-check; the database frees the lock no sooner than about 25 s after it, so the holder has stopped
-before another can take over. The answers it had in flight are picked up as after any restart (the
-chain cursor and the failed jobs are in the database; §6, Restart check).
+session still holds it, each check bounded at 5 s, and listens for the connection ending.
+- The connection ends or errors, or a check finds the lock not held: the lock is lost at once.
+- A check does not answer within 5 s: it checks once more at once, and the lock is lost if that one
+  does not answer either. The last good check ends at T; the next is given up at T + 15 s and the
+  second at T + 20 s, about 5 s before the database can free the lock (25 s after the last packet it
+  had from the holder, at T or later).
 
-**When the database cannot be reached at start.** The process waits as above and asks every 10 s;
-after 90 s it raises `CRITICAL: Oracle cannot reach its database to take its lock`. It never
-answers without the lock.
+From the moment it knows, the process takes no new work and sends nothing: an event's handling and
+a retry stop with no alert and nothing queued or counted, and the chain cursor is not saved (by the
+poll loop, the catch-up or anything else), so the next holder resumes before the work this process
+could not finish. It raises `CRITICAL: Oracle lost its process lock` (with the kind of failure only)
+and gives that alert up to 5 s; then it gives a transaction already being sent up to 5 s to finish
+and record its outcome, and exits with status 1 (also when anything in between fails). A transaction
+still being sent after those 5 s is cut off by the exit; if it is mined, the next holder finds the
+answer's job finalized, finds a branch on the chain within its lookup bound, or sends a rename or
+delete again (the same update, a second network fee). A retry job it had claimed waits out its
+15-minute lease before the next holder takes it. Every compose file restarts the container on
+failure, and the new process waits for the lock like any other. Each loss is a restart: every prompt
+in flight is run again, and a connection that keeps failing makes the oracle restart each time.
+
+**When the database cannot be used at start.**
+- It cannot be reached (refused, timed out, unreachable, a name that does not resolve, a server
+  starting up or shutting down, too many connections): the process waits as above, asks every 10 s,
+  raises `CRITICAL: Oracle cannot reach its database to take its lock` after 90 s and then hourly,
+  and never answers without the lock.
+- It refuses the connection's settings (a wrong password or user, an unknown database, a missing
+  privilege, a certificate it or the TLS layer refuses, a certificate file that cannot be read, a
+  connection string that does not parse): the start fails with the failure's kind only and the
+  process exits with status 1, as a bad setting did before the lock was taken first.
 
 **Localnet e2e.** The sense-ai-e2e localnet runs the oracle on its own Postgres, so the lock is
 taken there too. `start-oracle.sh` stops the old oracle before starting the new one, which frees

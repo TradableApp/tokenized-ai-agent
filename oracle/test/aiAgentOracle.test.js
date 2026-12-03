@@ -649,6 +649,8 @@ describe("aiAgentOracle", function () {
     it("leaves no trace of an answer refused because the lock went while it was being made", async () => {
       const oracle = loadOracle({ postgresUrl: LOCK_DB_URL, mockAi: true });
       await oracle.start();
+      // What the start itself alerted (the key publish on these stubs) is not under test here.
+      stubs["./alerting"].sendAlert.resetHistory();
       const cursorBefore = await stateStore.loadCursor();
       loseLockWhileStoring();
       const { contract } = stubs["./contractUtility"].initializeOracle();
@@ -681,6 +683,8 @@ describe("aiAgentOracle", function () {
     it("refuses new work at once once the lock is gone, before any model runs", async () => {
       const oracle = loadOracle({ postgresUrl: LOCK_DB_URL, mockAi: true });
       await oracle.start();
+      // What the start itself alerted (the key publish on these stubs) is not under test here.
+      stubs["./alerting"].sendAlert.resetHistory();
       lockHeld = false;
       const upload = stubs["./storage/storage"].uploadData;
       upload.resetHistory();
@@ -700,6 +704,8 @@ describe("aiAgentOracle", function () {
     it("leaves a re-run job as it was when the lock goes during its attempt", async () => {
       const oracle = loadOracle({ postgresUrl: LOCK_DB_URL, mockAi: true });
       await oracle.start();
+      // What the start itself alerted (the key publish on these stubs) is not under test here.
+      stubs["./alerting"].sendAlert.resetHistory();
       const tx = txHash("rerun-lock-lost");
       await stateStore.requeueForRerun({
         transactionHash: tx,
@@ -751,6 +757,8 @@ describe("aiAgentOracle", function () {
     it("saves no cursor once the lock is gone, from the scan or anywhere else", async () => {
       const oracle = loadOracle({ postgresUrl: LOCK_DB_URL });
       await oracle.start();
+      // What the start itself alerted (the key publish on these stubs) is not under test here.
+      stubs["./alerting"].sendAlert.resetHistory();
       // The start's catch-up ends at the head the provider stub gives: 10,000.
       expect(await stateStore.loadCursor()).to.equal(10000);
       lockHeld = false;
