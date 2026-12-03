@@ -387,6 +387,134 @@ describe("aiAgentOracle", function () {
     });
   });
 
+  describe("the process lock at start", () => {
+    // A url that is never dialled: the migration, the agent start and the state store are all
+    // stood in for below, and the lock module is too.
+    const LOCK_DB_URL = "postgresql://oracle:secret@127.0.0.1:1/oracle_agent";
+    let order;
+    let lockOptions;
+    let acquire;
+    let savedPostgresUrl;
+
+    function loadOracle({ postgresUrl }) {
+      if (postgresUrl) process.env.POSTGRES_URL = postgresUrl;
+      else delete process.env.POSTGRES_URL;
+      const { contract, provider } = stubs["./contractUtility"].initializeOracle();
+      contract.isOracle.callsFake(async () => {
+        order.push("role");
+        return true;
+      });
+      contract.queryFilter.callsFake(async () => {
+        order.push("scan");
+        return [];
+      });
+      // Block n made at second 2n, so the look-back can be measured.
+      provider.getBlock.callsFake(async (n) => ({ timestamp: n * 2 }));
+      stubs["./oracleHeartbeat"].startOracleHeartbeat.callsFake(async () => {
+        order.push("heartbeat");
+        return { stop: () => {} };
+      });
+      const realProcessLock = require("../src/oracleState/processLock");
+      const realAgentMemory = require("../src/elizaos/agentMemory");
+      const oracle = proxyquire("../src/aiAgentOracle", {
+        ...stubs,
+        "./oracleState/processLock": {
+          ...realProcessLock,
+          createProcessLock: (options) => {
+            lockOptions = options;
+            return { acquire, isHeld: () => true, close: async () => {} };
+          },
+        },
+        "./agentSchemaMigrator": {
+          runServerLevelMigrations: async () => {
+            order.push("migrate");
+          },
+        },
+        "./elizaos/agentSettings": {
+          startAgentWithCleanSettings: async () => {
+            order.push("agent-start");
+          },
+        },
+        "./elizaos/agentMemory": {
+          ...realAgentMemory,
+          createAgentMemoryGate: () => async () => {
+            order.push("sweep");
+          },
+        },
+        "./oracleState/runtime": {
+          ...stubs["./oracleState/runtime"],
+          createStateStore: () => ({ store: stateStore }),
+        },
+      });
+      oracle.initForTest({ ...stubs["./contractUtility"].initializeOracle(), stateStore });
+      return withTestKeys(oracle, stubs["./ecies"]);
+    }
+
+    beforeEach(() => {
+      order = [];
+      lockOptions = undefined;
+      acquire = async () => {
+        order.push("lock");
+      };
+      savedPostgresUrl = process.env.POSTGRES_URL;
+      process.env.EVENT_BATCH_SIZE = "10000";
+    });
+
+    afterEach(() => {
+      if (savedPostgresUrl === undefined) delete process.env.POSTGRES_URL;
+      else process.env.POSTGRES_URL = savedPostgresUrl;
+      delete process.env.EVENT_BATCH_SIZE;
+    });
+
+    it("takes the lock before the agent is started or swept, and before any read, beat or scan", async () => {
+      const oracle = loadOracle({ postgresUrl: LOCK_DB_URL });
+
+      await oracle.start();
+
+      expect(order[0]).to.equal("lock");
+      expect(order).to.include.members([
+        "migrate",
+        "agent-start",
+        "sweep",
+        "role",
+        "heartbeat",
+        "scan",
+      ]);
+      expect(order.filter((step) => step === "lock")).to.have.lengthOf(1);
+      // For the chain the RPC is on (the provider stub answers chain 1) and this agent, on the
+      // database the migration and the state store use.
+      expect(Number(lockOptions.chainId)).to.equal(1);
+      expect(lockOptions.agentAddress).to.equal(
+        stubs["./contractUtility"].initializeOracle().contract.target,
+      );
+      expect(lockOptions.connectionString).to.equal(LOCK_DB_URL);
+    });
+
+    it("does nothing else while another process holds the lock", async () => {
+      acquire = () => {
+        order.push("lock");
+        return new Promise(() => {});
+      };
+      const oracle = loadOracle({ postgresUrl: LOCK_DB_URL });
+
+      void oracle.start();
+      for (let i = 0; i < 50; i += 1) await new Promise((resolve) => setImmediate(resolve));
+
+      expect(order).to.deep.equal(["lock"]);
+      sinon.assert.notCalled(stubs["./oracleHeartbeat"].startOracleHeartbeat);
+    });
+
+    it("takes no lock where there is no database (the file state backend)", async () => {
+      const oracle = loadOracle({ postgresUrl: null });
+
+      await oracle.start();
+
+      expect(lockOptions).to.equal(undefined);
+      expect(order).to.not.include("lock");
+      expect(order).to.include.members(["agent-start", "role", "heartbeat", "scan"]);
+    });
+  });
+
   describe("start", () => {
     beforeEach(() => {
       process.env.EVENT_BATCH_SIZE = "10000";
