@@ -149,6 +149,7 @@ const {
   isUnattemptedRerun,
 } = require("./oracleState/store");
 const { createStateStore, resolveResumeCursor } = require("./oracleState/runtime");
+const { createProcessLock, guardMutex } = require("./oracleState/processLock");
 const { createOutageTracker } = require("./oracleState/outageTracker");
 const { createRoleGate } = require("./oracleRoleGate");
 const { createKeyPublisher } = require("./encryptionKeyPublisher");
@@ -559,9 +560,16 @@ function initForTest(testComponents) {
 
 // --- CONCURRENCY & MEMORY CONTROL ---
 
+// The lock that makes this the one process answering for this chain and agent (see
+// oracleState/processLock.js). Null where there is no database (the file state backend), and
+// before start() has taken it.
+let processLock = null;
+
 // Transaction Mutex: Ensures we NEVER send 2 transactions simultaneously (prevents Nonce errors)
 // This implements the "Mutual Exclusion" pattern from the async-mutex docs.
-const txMutex = new Mutex();
+// Guarded: once the process lock is lost, no work runs under it and so nothing more is sent, in
+// the moment before the process exits.
+const txMutex = guardMutex(new Mutex(), () => processLock === null || processLock.isHeld());
 
 // How long a transaction's receipt is waited for, inside the lock above, before the wait gives
 // up. Base makes a block every 2 s (Base Sepolia was measured at 200 ms), so a healthy network
@@ -760,11 +768,21 @@ function wireAgentDbForPluginSql() {
   return agentDbUrl;
 }
 
+// The agent DB url wireAgentDbForPluginSql gave, once it has run; undefined before.
+let agentDbWiring;
+
+/** wireAgentDbForPluginSql's url, wiring it on the first call only. */
+function wiredAgentDbUrl() {
+  if (agentDbWiring === undefined) agentDbWiring = wireAgentDbForPluginSql();
+  return agentDbWiring;
+}
+
 async function initializeEliza() {
   console.log("[ElizaOS] Initializing Orchestrator...");
 
-  // Isolate plugin-sql's agent DB BEFORE the runtime initializes it (see fn doc).
-  const agentDbUrl = wireAgentDbForPluginSql();
+  // Isolate plugin-sql's agent DB BEFORE the runtime initializes it (see fn doc). Wired once:
+  // start() has already done it to take the process lock on the same database.
+  const agentDbUrl = wiredAgentDbUrl();
 
   // Create the ElizaOS core schema (agents, memories, …) on the (possibly fresh)
   // Postgres DB BEFORE the runtime's first query. The programmatic boot path skips
@@ -4454,6 +4472,37 @@ async function publishEncryptionKey(chainId) {
 }
 
 /**
+ * Takes the process lock for this chain and agent on the oracle's own database, waiting while
+ * another process holds it (oracleState/processLock.js). The database is the one the agent schema
+ * is migrated on and the state store uses. Where there is none (the file state backend) no lock
+ * is taken. Once held, losing it ends the process (exit 1, which the supervisor restarts), so it
+ * never answers without it.
+ */
+async function holdProcessLock(chainId) {
+  const postgresUrl = (wiredAgentDbUrl() ?? process.env.POSTGRES_URL) || null;
+  if (!postgresUrl) {
+    console.log("[ProcessLock] No database: no process lock is taken (file state backend).");
+    return;
+  }
+  processLock = createProcessLock({
+    connectionString: postgresUrl,
+    chainId,
+    agentAddress: contract.target,
+    alert: sendAlert,
+    report: (kind) =>
+      Sentry.captureMessage("Oracle process lock", {
+        level: kind === "setting-refused" ? "warning" : "error",
+        tags: { site: "process_lock", kind },
+      }),
+    onLost: async () => {
+      await Promise.resolve(Sentry.flush?.(2000)).catch(() => {});
+      process.exit(1);
+    },
+  });
+  await processLock.acquire();
+}
+
+/**
  * The entry point for the oracle service.
  */
 async function start() {
@@ -4482,17 +4531,19 @@ async function start() {
   // Initialize the connection to the decentralised storage provider.
   await initializeStorage();
 
+  // The chain the RPC is on: a wrong one stops the start here, before anything is read or
+  // written for it. The process lock below is keyed on it.
+  const { chainId } = await provider.getNetwork();
+  assertChainOfKeys(chainId);
+  deploymentChainId = chainId;
+
+  // One process answers for this chain and agent. Before the agent is started (which rewrites
+  // its stored settings) and swept (which empties conversation rooms), and before anything is
+  // read, beaten or sent: a process that cannot take it waits here and does none of those.
+  await holdProcessLock(chainId);
+
   // Initialize the AI model interface.
   await initializeEliza();
-
-  // If the RPC can say which chain it is on right now, a wrong one stops the start here,
-  // before the role is read on it. If it cannot, start-up goes on as in any outage: the role
-  // read below only reads, and the check that must pass is made after it, where the chain id
-  // is needed and must be had.
-  if (expectedChainId !== undefined) {
-    const network = await provider.getNetwork().catch(() => null);
-    if (network) assertChainOfKeys(network.chainId);
-  }
 
   // Ensure the on-chain oracle address is correctly set to this wallet.
   await ensureOracleAuthorized();
@@ -4500,9 +4551,6 @@ async function start() {
   // From here on the cursor and the failed-job queue live in the oracle's own database when it
   // has one. initializeEliza() above has already run the migration that creates the tables,
   // against this same url.
-  const { chainId } = await provider.getNetwork();
-  assertChainOfKeys(chainId);
-  deploymentChainId = chainId;
   ({ store: stateStore } = createStateStore({
     postgresUrl: agentStateDbUrl,
     chainId,

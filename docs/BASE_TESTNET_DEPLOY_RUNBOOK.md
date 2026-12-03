@@ -517,6 +517,7 @@ notes that used to sit on A.8/A.9 predate it. Read-only commands (`rofl trust-ro
 - [ ] Oracle event listener up, polling **Base Sepolia**; ElizaOS + senseai plugin load; MCP registers (if used); no default-agent fallback.
 - [ ] Log-reading note: `oasis rofl machine logs` wraps app stdout as `module":"runtime" level":"warn"`; the app's real level is the text prefix in `msg` — filter on that, not the JSON level.
 - [ ] `[Stream] Serving live reasoning on port 8787.` (absent only when `STREAM_ENABLED=false`; `[Stream] The live reasoning stream could not start (…)` means the oracle answers without it).
+- [ ] `[ProcessLock] Lock connection settings in force: tcp_keepalives_idle=10 tcp_keepalives_interval=5 tcp_keepalives_count=3 tcp_user_timeout=25000 idle_session_timeout=60000.` then `[ProcessLock] Holding the lock for chain 84532 and agent 0x… (key …).` before the ElizaOS lines. `[ProcessLock] Waiting for the lock …` means another process answers for this agent: see [§11](#11-one-oracle-per-agent).
 
 ### 5.1 The live reasoning stream port (8787)
 
@@ -815,6 +816,15 @@ The metrics file gains a `settle` block (`settleMs`, `durationMs`, `fromBlock`, 
   (`oracle_state.oracle_failed_jobs`), so queued retries survive too. Expect the start-up log line
   `[OracleState] Cursor and failed jobs are kept in: postgres.` and no `No stored cursor found`
   line after a restart.
+- **Process lock across the restart.** The new process takes the lock for the chain and agent
+  before it starts the agent ([§11](#11-one-oracle-per-agent)). Read the new machine's log for
+  `[ProcessLock] Holding the lock …` and note its time against the restart transaction in
+  `restart-metrics`: the process itself starts about 74 s after the restart transaction (last
+  warm run), and the lock is normally free by then. `… after waiting N s` on that line means the
+  old session was still on the database when the new process first asked; N is the measured
+  takeover on Cloud SQL and should be under 45 s. A `[ProcessLock] Lock connection settings in
+  force` line with any value other than the ones in §5 means the database refused a setting and
+  the 45 s does not hold (see §11).
 
 ---
 
@@ -1099,6 +1109,83 @@ When the request cannot or should not be run again:
    indexed: `user` is its second topic, `amount` its third.
 2. The treasury's owner sends `amount` of the fee token from the treasury to `user`.
 3. Record the refund's transaction hash next to the original request's hash.
+
+---
+
+## 11. One oracle per agent
+
+Only one oracle process answers for a chain and an agent contract. Two would share the signer
+and the state in the `oracle_agent` database, run each prompt's model twice, and the second one's
+start-up would empty the conversation rooms of answers the first has in flight. So the oracle
+holds a PostgreSQL session-level advisory lock for its chain and agent
+(`oracle/src/oracleState/processLock.js`) on the `oracle_agent` database while it runs. It takes it
+right after reading the chain id, before it starts the agent, sweeps the agent database, reads its
+role, beats or reads the chain cursor. Where the oracle has no database (the file state backend)
+no lock is taken.
+
+**What the lock is.** `pg_try_advisory_lock(1397050963, <key>)`: the first number is the fixed
+class `"SENS"`, the second the first four bytes of sha256 of `senseai-oracle-process`, the chain
+id and the agent address in lower case, one per line. The log prints both (`key 1397050963,…`).
+It sits on its own connection (application name `senseai-oracle-lock`), never one from a pool.
+
+**What an operator sees when a second machine starts for the same agent.** The new process logs
+`[ProcessLock] Waiting for the lock for chain … and agent …: another process holds it. This process
+answers nothing, submits nothing and changes nothing in the database; it asks again every 10 s.`,
+then the same line at most once a minute, and asks every 10 s. If it is still refused 90 s after
+the first refusal it raises one alert, `CRITICAL: Another oracle is answering for this agent`. Its
+stream server is up (it starts before the oracle), but it serves no answers and sends no
+heartbeat. When the first process stops, the waiting one takes the lock at its next ask, logs
+`[ProcessLock] Holding the lock … after waiting N s` and, if it had alerted, sends
+`RESOLVED: This oracle now answers for this agent`. If no second machine should be running, stop
+the one that should not (`oasis rofl machine stop` for that deployment, never `release` on the core
+mainnet machine).
+
+To see the holder: `SELECT l.pid, a.application_name, a.backend_start, a.client_addr FROM pg_locks l
+JOIN pg_stat_activity a USING (pid) WHERE l.locktype = 'advisory' AND l.classid::int = 1397050963
+AND l.objsubid = 2;`. To end a holder whose machine is known to be gone:
+`SELECT pg_terminate_backend(<pid>);`, run as the oracle's database user or an admin. The waiting
+process takes over at its next ask.
+
+**Takeover time after the holder stops.**
+
+| How the holder stops | When the database frees the lock | When the next process holds it |
+| --- | --- | --- |
+| Its process exits or its container is stopped (the kernel closes the socket) | at once | at its next ask: within 10 s, or at once if it is just starting |
+| Its machine is gone without closing the socket (`rofl machine restart` that kills the VM, a lost machine) | about 25 s after the last packet the database had from it: keep-alive probes from 10 s of silence, every 5 s, the socket closed by `tcp_user_timeout` at 25 s | **within 45 s**: 25 s, at most 10 s to the next ask, at most 10 s to connect |
+| The same, with something between the oracle and the database that keeps the server's socket open | at most 60 s after the holder's last query (`idle_session_timeout`) | within 80 s |
+
+After `oasis rofl machine restart` the new oracle process starts about 74 s after the restart
+transaction (Base Sepolia warm run, sense-ai-e2e `BASE_SEPOLIA_VERIFICATION.md`), so the lock is
+normally free when it first asks and the restart costs no more time than before. The times above
+rest on the five settings the lock's session sets on itself (`tcp_keepalives_idle=10`,
+`tcp_keepalives_interval=5`, `tcp_keepalives_count=3`, `tcp_user_timeout=25000`,
+`idle_session_timeout=60000`; any role may set them for its own session). The oracle reads them
+back and logs them (§5). A setting the database refuses is logged by name, raises one
+`WARNING: Oracle lock takeover may take longer than documented`, and the lock is taken all the
+same: one process still answers, but a vanished holder can then keep the lock for as long as the
+database takes to notice by itself (with the operating system's default keep-alive, two hours or
+more), and the way out is `pg_terminate_backend` above.
+
+**When the holder loses the lock.** The holder checks every 10 s, on the lock's connection, that its
+session still holds it (each check bounded at 5 s), and listens for the connection ending. When the
+connection ends or a check fails, it stops answering at once, raises
+`CRITICAL: Oracle lost its process lock` (with the kind of failure only), waits at most 5 s for the
+alert, and exits with status 1. Every compose file restarts the container on failure, and the new
+process waits for the lock like any other. A lost holder learns of it within 15 s of its last good
+check; the database frees the lock no sooner than about 25 s after it, so the holder has stopped
+before another can take over. The answers it had in flight are picked up as after any restart (the
+chain cursor and the failed jobs are in the database; §6, Restart check).
+
+**When the database cannot be reached at start.** The process waits as above and asks every 10 s;
+after 90 s it raises `CRITICAL: Oracle cannot reach its database to take its lock`. It never
+answers without the lock.
+
+**Localnet e2e.** The sense-ai-e2e localnet runs the oracle on its own Postgres, so the lock is
+taken there too. `start-oracle.sh` stops the old oracle before starting the new one, which frees
+the lock at once. An oracle left running from another run on the same database and agent address
+(a localnet redeploy puts the agent at the same address) makes the new one wait: its log says so,
+and its stream server still answers `/health`, so bring-up reads it as started and the specs then
+time out. Stop the stray oracle.
 
 ---
 

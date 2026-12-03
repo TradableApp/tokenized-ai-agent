@@ -230,9 +230,9 @@ describe("processLock", () => {
     });
 
     it("is one key for the agent address in any letter case, and the chain id as a bigint", () => {
-      expect(processLockKey(BigInt(CHAIN_ID), AGENT.toUpperCase().replace("0X", "0x"))).to.deep.equal(
-        processLockKey(CHAIN_ID, AGENT.toLowerCase()),
-      );
+      expect(
+        processLockKey(BigInt(CHAIN_ID), AGENT.toUpperCase().replace("0X", "0x")),
+      ).to.deep.equal(processLockKey(CHAIN_ID, AGENT.toLowerCase()));
     });
 
     it("is another key on another chain, and for another agent", () => {
@@ -417,7 +417,9 @@ describe("processLock", () => {
 
       expect(waiting.settled).to.equal(false);
       expect(alert.calls).to.have.lengthOf(1);
-      expect(alert.calls[0][0]).to.equal("CRITICAL: Oracle cannot reach its database to take its lock");
+      expect(alert.calls[0][0]).to.equal(
+        "CRITICAL: Oracle cannot reach its database to take its lock",
+      );
       expect(alert.calls[0][1]).to.include("ECONNREFUSED");
       await lock.close();
     });
