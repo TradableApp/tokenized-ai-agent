@@ -1113,6 +1113,37 @@ describe("processLock", () => {
       expect(closing.error).to.equal(null);
       expect(lock.isHeld()).to.equal(false);
     });
+
+    it("ends a wait for the lock with an error, never as though the lock were taken", async () => {
+      const server = createFakeServer();
+      const clock = createClock();
+      const first = makeLock(server, clock);
+      await first.lock.acquire();
+      const second = makeLock(server, clock);
+      const waiting = tracked(second.lock.acquire());
+      await clock.advance(5 * SECOND);
+      expect(waiting.settled).to.equal(false);
+
+      await second.lock.close();
+      await clock.advance(10 * SECOND);
+
+      expect(waiting.settled).to.equal(true);
+      expect(waiting.error).to.be.instanceOf(Error);
+      expect(waiting.error.message).to.equal("The process lock was closed before it was taken.");
+      expect(second.lock.isHeld()).to.equal(false);
+    });
+  });
+
+  describe("the driver's own words for a connection that ended or did not answer", () => {
+    it("are the words the installed driver writes", () => {
+      const { NETWORK_MESSAGES } = require("../src/oracleState/processLock");
+      const driver = require("node:fs").readFileSync(require.resolve("pg/lib/client.js"), "utf8");
+
+      expect([...NETWORK_MESSAGES]).to.have.length.above(0);
+      for (const words of NETWORK_MESSAGES) {
+        expect(driver, words).to.include(`new Error('${words}')`);
+      }
+    });
   });
 
   describe("the transaction lock", () => {
