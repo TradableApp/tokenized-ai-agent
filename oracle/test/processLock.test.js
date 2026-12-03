@@ -2,12 +2,19 @@
 
 const { expect } = require("chai");
 const crypto = require("node:crypto");
+const path = require("node:path");
+const { spawn } = require("node:child_process");
 const { Mutex } = require("async-mutex");
 
 const {
   LOCK_CLASS_ID,
+  PROBE_SQL,
+  READ_SETTINGS_SQL,
   SESSION_SETTINGS,
+  SET_SETTING_SQL,
   TIMINGS,
+  TRY_LOCK_SQL,
+  ProcessLockConfigError,
   ProcessLockLostError,
   createProcessLock,
   guardMutex,
@@ -15,19 +22,32 @@ const {
 } = require("../src/oracleState/processLock");
 
 // One process answers per chain and agent contract: the oracle holds a Postgres session-level
-// advisory lock for them while it runs. These tests model the server's lock table and its
-// sessions in memory, so two processes can contend for one key.
+// advisory lock for them while it runs. Most tests below model the server's lock table and its
+// sessions in memory, so two processes can contend for one key; the fake answers only the exact
+// statements the module sends. The statements themselves are run against a real PostgreSQL
+// (PGlite) further down.
 
 const CHAIN_ID = 84532;
 const AGENT = "0x4a0C7e5807f9174499a8F56F2C69c61b39a4c64D";
 const OTHER_AGENT = "0x36ec08471f2b995024967204d7542713cfaf5fa4";
 const SECOND = 1000;
 
+function codedError(message, code) {
+  const error = new Error(message);
+  if (code !== undefined) error.code = code;
+  return error;
+}
+
 /**
- * A server with one advisory lock table and any number of sessions. `connect()` opens a session;
- * the lock is the one the oracle asks for, `pg_try_advisory_lock(int4, int4)`.
+ * A server with one advisory lock table and any number of sessions. `connect()` opens a session.
+ * Only the module's own statements are answered; any other text throws.
  */
-function createFakeServer({ refuseSettings = [], refuseConnect = false } = {}) {
+function createFakeServer({
+  refuseSettings = [],
+  slowSettings = [],
+  connectError = null,
+  tryLockError = null,
+} = {}) {
   const locks = new Map();
   const sessions = [];
 
@@ -36,16 +56,13 @@ function createFakeServer({ refuseSettings = [], refuseConnect = false } = {}) {
   }
 
   function connect() {
-    if (refuseConnect) {
-      const error = new Error("connect ECONNREFUSED");
-      error.code = "ECONNREFUSED";
-      return Promise.reject(error);
-    }
+    if (connectError) return Promise.reject(connectError());
     const listeners = { error: [], end: [] };
     const session = {
       id: sessions.length + 1,
       ended: false,
-      broken: false,
+      hanging: false,
+      slowNextProbeMs: 0,
       settings: {},
       queries: [],
     };
@@ -62,29 +79,26 @@ function createFakeServer({ refuseSettings = [], refuseConnect = false } = {}) {
       },
       async query(text, values = []) {
         session.queries.push(text);
-        if (session.ended) throw new Error("Client was closed and is not queryable");
-        if (session.broken) {
-          const error = new Error("Query read timeout");
-          error.code = "QUERY_TIMEOUT";
-          throw error;
-        }
-        if (/set_config/.test(text)) {
+        if (session.ended) throw codedError("Client was closed and is not queryable");
+        if (session.hanging) return new Promise(() => {});
+        if (text === SET_SETTING_SQL) {
           const [name, value] = values;
           if (refuseSettings.includes(name)) {
-            const error = new Error(`permission denied to set parameter "${name}"`);
-            error.code = "42501";
-            throw error;
+            throw codedError(`permission denied to set parameter "${name}"`, "42501");
           }
           session.settings[name] = value;
+          // Applied on the server, but the client gave up waiting for the answer.
+          if (slowSettings.includes(name)) throw codedError("Query read timeout");
           return { rows: [{ set_config: value }] };
         }
-        if (/FROM pg_settings/.test(text)) {
+        if (text === READ_SETTINGS_SQL) {
           const [names] = values;
           return {
             rows: names.map((name) => ({ name, setting: session.settings[name] ?? "0" })),
           };
         }
-        if (/pg_try_advisory_lock/.test(text)) {
+        if (text === TRY_LOCK_SQL) {
+          if (tryLockError) throw tryLockError();
           const key = values.join(",");
           const holder = locks.get(key);
           if (holder === undefined || holder === session) {
@@ -93,11 +107,16 @@ function createFakeServer({ refuseSettings = [], refuseConnect = false } = {}) {
           }
           return { rows: [{ taken: false }] };
         }
-        if (/FROM pg_locks/.test(text)) {
-          const holder = locks.get(values.join(","));
-          return { rows: [{ held: holder === session ? 1 : 0 }] };
+        if (text === PROBE_SQL) {
+          const answer = { rows: [{ held: locks.get(values.join(",")) === session ? 1 : 0 }] };
+          if (session.slowNextProbeMs > 0) {
+            const delay = session.slowNextProbeMs;
+            session.slowNextProbeMs = 0;
+            await session.sleep(delay);
+          }
+          return answer;
         }
-        throw new Error(`unexpected query: ${text}`);
+        throw new Error(`unexpected statement: ${text}`);
       },
       async end() {
         if (session.ended) return;
@@ -120,14 +139,12 @@ function createFakeServer({ refuseSettings = [], refuseConnect = false } = {}) {
     terminate(session) {
       session.ended = true;
       release(session);
-      const error = new Error("terminating connection due to administrator command");
-      error.code = "57P01";
-      session.emit("error", error);
+      session.emit("error", codedError("terminating connection", "57P01"));
       session.emit("end");
     },
-    /** The network to the session is gone: the client is not told; its queries time out. */
+    /** The network to the session is gone: the client is not told; its queries never answer. */
     partition(session) {
-      session.broken = true;
+      session.hanging = true;
     },
   };
 }
@@ -182,6 +199,7 @@ function makeLock(server, clock, overrides = {}) {
   const alert = recorder();
   const reports = [];
   const lost = [];
+  const lines = [];
   const lock = createProcessLock({
     connect: server.connect,
     chainId: CHAIN_ID,
@@ -189,26 +207,30 @@ function makeLock(server, clock, overrides = {}) {
     alert,
     report: (kind) => reports.push(kind),
     onLost: (kind) => lost.push(kind),
+    onLostFailed: () => lost.push("exit-after-failure"),
     sleep: clock.sleep,
     now: clock.now,
-    log: () => {},
+    log: (line) => lines.push(line),
     ...overrides,
   });
-  return { lock, alert, reports, lost };
+  return { lock, alert, reports, lost, lines };
 }
 
 function tracked(promise) {
-  const state = { settled: false };
+  const state = { settled: false, error: null };
   promise.then(
     () => {
       state.settled = true;
     },
-    () => {
+    (error) => {
       state.settled = true;
+      state.error = error;
     },
   );
   return state;
 }
+
+const titles = (alert) => alert.calls.map(([title]) => title);
 
 describe("processLock", () => {
   describe("the key", () => {
@@ -229,10 +251,12 @@ describe("processLock", () => {
       expect(key.objKey).to.equal(-1760257559);
     });
 
-    it("is one key for the agent address in any letter case, and the chain id as a bigint", () => {
-      expect(
-        processLockKey(BigInt(CHAIN_ID), AGENT.toUpperCase().replace("0X", "0x")),
-      ).to.deep.equal(processLockKey(CHAIN_ID, AGENT.toLowerCase()));
+    it("is one key for the agent address in any letter case, and the chain id as a bigint or decimal text", () => {
+      const key = processLockKey(CHAIN_ID, AGENT.toLowerCase());
+      expect(processLockKey(BigInt(CHAIN_ID), AGENT.toUpperCase().replace("0X", "0x"))).to.deep.equal(
+        key,
+      );
+      expect(processLockKey("84532", AGENT)).to.deep.equal(key);
     });
 
     it("is another key on another chain, and for another agent", () => {
@@ -242,33 +266,41 @@ describe("processLock", () => {
     });
 
     it("refuses a chain id or an agent address it cannot read", () => {
-      expect(() => processLockKey(undefined, AGENT)).to.throw(/chain id/);
+      for (const chain of [undefined, "", " ", "0x14a34", "1.5", -1, 1.5]) {
+        expect(() => processLockKey(chain, AGENT), String(chain)).to.throw(/chain id/);
+      }
       expect(() => processLockKey(CHAIN_ID, "0x1234")).to.throw(/agent address/);
     });
   });
 
   describe("taking it", () => {
-    it("takes the lock when no one holds it, after setting the session's keep-alives", async () => {
+    it("asks for the lock, then sets the holder's session keep-alives each on its own", async () => {
       const server = createFakeServer();
       const clock = createClock();
-      const { lock, alert } = makeLock(server, clock);
+      const { lock, alert, lines } = makeLock(server, clock);
 
       await lock.acquire();
 
       expect(lock.isHeld()).to.equal(true);
       expect(server.holderOf(processLockKey(CHAIN_ID, AGENT))).to.equal(server.sessions[0]);
       const session = server.sessions[0];
-      // The five settings, each sent on its own, all before the lock is asked for.
       expect(session.settings).to.deep.equal(Object.fromEntries(SESSION_SETTINGS));
-      const lockAt = session.queries.findIndex((q) => /pg_try_advisory_lock/.test(q));
-      const lastSet = session.queries.map((q) => /set_config/.test(q)).lastIndexOf(true);
-      expect(lastSet).to.be.lessThan(lockAt);
-      expect(session.queries.filter((q) => /set_config/.test(q))).to.have.lengthOf(5);
+      // The lock first, then the five settings one statement each, then the read-back.
+      expect(session.queries).to.deep.equal([
+        TRY_LOCK_SQL,
+        SET_SETTING_SQL,
+        SET_SETTING_SQL,
+        SET_SETTING_SQL,
+        SET_SETTING_SQL,
+        SET_SETTING_SQL,
+        READ_SETTINGS_SQL,
+      ]);
+      expect(lines.some((line) => line.includes("in force: tcp_keepalives_idle=10"))).to.equal(true);
       expect(alert.calls).to.have.lengthOf(0);
       await lock.close();
     });
 
-    it("bounds a vanished holder: keep-alives at 10 s, every 5 s, 3 probes, 25 s, idle 60 s", () => {
+    it("pins the numbers the takeover bound is made of (values only, no behaviour)", () => {
       // Server side: probes from 10 s of silence, every 5 s; tcp_user_timeout closes the socket
       // 25 s after the last packet it received; idle_session_timeout ends a session that sent no
       // query for 60 s, whatever the network does.
@@ -279,24 +311,22 @@ describe("processLock", () => {
         tcp_user_timeout: "25000",
         idle_session_timeout: "60000",
       });
-      // The holder probes every 10 s with a 5 s query timeout, so it learns of a loss within
-      // 10 + 5 = 15 s of its last good probe, before the server frees the lock 25 s after it.
-      expect(TIMINGS.probeMs + TIMINGS.probeTimeoutMs).to.equal(15 * SECOND);
-      expect(TIMINGS.probeMs + TIMINGS.probeTimeoutMs).to.be.lessThan(25 * SECOND);
+      // The holder checks every 10 s; a check that does not answer in 5 s is checked once more,
+      // for 5 s: the holder stops 10 + 5 + 5 = 20 s after its last good check at the latest,
+      // before the server frees the lock 25 s after it.
+      expect(TIMINGS.probeMs + 2 * TIMINGS.probeTimeoutMs).to.equal(20 * SECOND);
+      expect(TIMINGS.probeMs + 2 * TIMINGS.probeTimeoutMs).to.be.lessThan(25 * SECOND);
       // A live holder is never idle near the server's 60 s.
       expect(TIMINGS.probeMs).to.be.lessThan(60 * SECOND);
-      // A waiter asks every 10 s: from a vanished holder to the next holder, 25 s for the server
-      // to free the lock, at most 10 s to the next ask and 10 s to connect: 45 s.
-      expect(TIMINGS.retryMs).to.equal(10 * SECOND);
-      expect(TIMINGS.connectTimeoutMs).to.equal(10 * SECOND);
+      // From a vanished holder to the next holder: 25 s for the server, at most 10 s to the next
+      // ask and 10 s to connect: 45 s.
       expect(25 * SECOND + TIMINGS.retryMs + TIMINGS.connectTimeoutMs).to.equal(45 * SECOND);
     });
 
-    it("still takes the lock when the server refuses a setting, warns once and logs what it accepted", async () => {
+    it("still holds the lock when the server refuses a setting, warns once and logs what is in force", async () => {
       const server = createFakeServer({ refuseSettings: ["tcp_user_timeout"] });
       const clock = createClock();
-      const lines = [];
-      const { lock, alert } = makeLock(server, clock, { log: (line) => lines.push(line) });
+      const { lock, alert, lines, reports } = makeLock(server, clock);
 
       await lock.acquire();
 
@@ -309,23 +339,60 @@ describe("processLock", () => {
         "tcp_keepalives_count",
         "idle_session_timeout",
       ]);
-      expect(alert.calls).to.have.lengthOf(1);
-      const [title, message] = alert.calls[0];
-      expect(title).to.equal("WARNING: Oracle lock takeover may take longer than documented");
+      expect(titles(alert)).to.deep.equal([
+        "WARNING: Oracle lock takeover may take longer than documented",
+      ]);
+      const [, message] = alert.calls[0];
       expect(message).to.include("tcp_user_timeout");
       expect(message).to.not.include("permission denied");
-      const refusedLine = lines.find((line) => line.includes("refused"));
-      expect(refusedLine).to.include("tcp_user_timeout").and.to.include("42501");
+      expect(reports).to.deep.equal(["setting-refused"]);
+      const refusedLine = lines.find((line) => line.includes("did not take tcp_user_timeout"));
+      expect(refusedLine).to.include("42501");
       expect(refusedLine).to.not.include("permission denied");
-      // The values in force are read back and logged, the refused one as the server has it.
       const readBack = lines.find((line) => line.includes("in force"));
       expect(readBack).to.include("tcp_keepalives_idle=10").and.to.include("tcp_user_timeout=0");
       await lock.close();
     });
+
+    it("does not warn when a setting's answer timed out but the read-back shows it in force", async () => {
+      const server = createFakeServer({ slowSettings: ["idle_session_timeout"] });
+      const clock = createClock();
+      const { lock, alert } = makeLock(server, clock);
+
+      await lock.acquire();
+
+      expect(alert.calls).to.have.lengthOf(0);
+      await lock.close();
+    });
+
+    it("never sets anything on a refused ask, and warns once, when it finally holds", async () => {
+      const server = createFakeServer({ refuseSettings: ["tcp_user_timeout"] });
+      const clock = createClock();
+      const first = makeLock(server, clock);
+      await first.lock.acquire();
+      const second = makeLock(server, clock);
+      tracked(second.lock.acquire());
+
+      // Asks at 0, 10, …, 60 s: 7 refused asks.
+      await clock.advance(60 * SECOND);
+      const refused = server.sessions.slice(1);
+      expect(refused).to.have.lengthOf(7);
+      for (const session of refused) expect(session.queries).to.deep.equal([TRY_LOCK_SQL]);
+      expect(second.lines.filter((line) => line.includes("did not take"))).to.deep.equal([]);
+
+      await first.lock.close();
+      await clock.advance(10 * SECOND);
+
+      expect(second.lock.isHeld()).to.equal(true);
+      expect(
+        titles(second.alert).filter((title) => title.startsWith("WARNING")),
+      ).to.have.lengthOf(1);
+      await second.lock.close();
+    });
   });
 
   describe("a second process on the same key", () => {
-    it("answers nothing while the first holds it, asks again every 10 s and alerts once after 90 s", async () => {
+    it("answers nothing while the first holds it, asks again every 10 s, alerts after 90 s and then hourly", async () => {
       const server = createFakeServer();
       const clock = createClock();
       const first = makeLock(server, clock);
@@ -339,26 +406,48 @@ describe("processLock", () => {
       expect(waiting.settled, "the second process does not go on").to.equal(false);
       expect(second.lock.isHeld()).to.equal(false);
       expect(second.alert.calls).to.have.lengthOf(0);
-      const asks = () =>
-        server.sessions.filter((s) => s.queries.some((q) => /pg_try_advisory_lock/.test(q))).length;
-      // 1 for the first process, 9 for the second (0, 10, …, 80 s).
-      expect(asks()).to.equal(1 + 9);
+      // 1 session for the first process, 9 for the second (0, 10, …, 80 s).
+      expect(server.sessions).to.have.lengthOf(1 + 9);
       // A refused ask does not keep its connection open.
       expect(server.sessions.slice(1).every((s) => s.ended)).to.equal(true);
 
       // The ask at 90 s is refused 90 s after the first refusal: one alert.
       await clock.advance(10 * SECOND);
-      expect(second.alert.calls).to.have.lengthOf(1);
-      const [title, message] = second.alert.calls[0];
-      expect(title).to.equal("CRITICAL: Another oracle is answering for this agent");
+      expect(titles(second.alert)).to.deep.equal([
+        "CRITICAL: Another session holds this oracle's process lock",
+      ]);
+      const [, message] = second.alert.calls[0];
       expect(message).to.include(String(CHAIN_ID)).and.to.include(AGENT);
+      expect(message).to.include("another database session");
 
-      // And no more, however long it waits: 10 more minutes.
-      await clock.advance(600 * SECOND);
+      // None more within the hour: at 90 + 3,590 = 3,680 s still one.
+      await clock.advance(3590 * SECOND);
       expect(second.alert.calls).to.have.lengthOf(1);
-      expect(second.reports).to.deep.equal(["held-elsewhere"]);
+      // The first refused ask at or after 90 + 3,600 = 3,690 s repeats it.
+      await clock.advance(10 * SECOND);
+      expect(second.alert.calls).to.have.lengthOf(2);
+      expect(second.reports).to.deep.equal(["held-elsewhere", "held-elsewhere"]);
       expect(waiting.settled).to.equal(false);
 
+      await first.lock.close();
+      await clock.advance(10 * SECOND);
+      await second.lock.close();
+    });
+
+    it("logs its waiting line at most once a minute", async () => {
+      const server = createFakeServer();
+      const clock = createClock();
+      const first = makeLock(server, clock);
+      await first.lock.acquire();
+      const second = makeLock(server, clock);
+      tracked(second.lock.acquire());
+
+      // Asks at 0, 10, …, 120 s: lines at 0, 60 and 120 s.
+      await clock.advance(120 * SECOND);
+
+      expect(second.lines.filter((line) => line.includes("Waiting for the lock"))).to.have.lengthOf(
+        3,
+      );
       await first.lock.close();
       await clock.advance(10 * SECOND);
       await second.lock.close();
@@ -376,17 +465,18 @@ describe("processLock", () => {
       expect(second.alert.calls).to.have.lengthOf(1);
 
       // The first process's session ends (its process exited): the lock is free at once.
-      await server.terminate(server.sessions[0]);
+      server.terminate(server.sessions[0]);
       // The next ask is at 110 s.
       await clock.advance(10 * SECOND);
 
       expect(waiting.settled).to.equal(true);
       expect(second.lock.isHeld()).to.equal(true);
-      expect(second.alert.calls).to.have.lengthOf(2);
-      const [title, message] = second.alert.calls[1];
-      expect(title).to.equal("RESOLVED: This oracle now answers for this agent");
+      expect(titles(second.alert)).to.deep.equal([
+        "CRITICAL: Another session holds this oracle's process lock",
+        "RESOLVED: This oracle now answers for this agent",
+      ]);
       // First refused at 0 s, taken at 110 s.
-      expect(message).to.include("110 s");
+      expect(second.alert.calls[1][1]).to.include("110 s");
       await second.lock.close();
     });
 
@@ -407,21 +497,119 @@ describe("processLock", () => {
       await second.lock.close();
     });
 
-    it("alerts in the database's words when it cannot connect for 90 s, and never takes the lock", async () => {
-      const server = createFakeServer({ refuseConnect: true });
+    it("refuses to be asked twice", async () => {
+      const server = createFakeServer();
+      const clock = createClock();
+      const { lock } = makeLock(server, clock);
+      await lock.acquire();
+
+      const again = await lock.acquire().then(
+        () => null,
+        (error) => error,
+      );
+
+      expect(again).to.be.an("error");
+      expect(server.sessions).to.have.lengthOf(1);
+      await lock.close();
+    });
+  });
+
+  describe("a database it cannot use", () => {
+    // Network-level: the server could not be reached, or is starting or shutting down. The
+    // process waits and asks again. PostgreSQL error codes (Appendix A): class 08 is
+    // "Connection Exception", 57P01/57P02/57P03 admin_shutdown/crash_shutdown/cannot_connect_now,
+    // 53300 too_many_connections. The others are Node's system error codes.
+    const waits = [
+      ["ECONNREFUSED", codedError("connect ECONNREFUSED", "ECONNREFUSED")],
+      ["ETIMEDOUT", codedError("connect ETIMEDOUT", "ETIMEDOUT")],
+      ["EHOSTUNREACH", codedError("connect EHOSTUNREACH", "EHOSTUNREACH")],
+      ["08006", codedError("connection failure", "08006")],
+      ["57P03", codedError("the database system is starting up", "57P03")],
+      ["53300", codedError("too many connections", "53300")],
+      // node-postgres's own errors for a connection that ended or timed out carry no code.
+      ["a dropped connection", codedError("Connection terminated unexpectedly")],
+      ["a connect timeout", codedError("timeout expired")],
+    ];
+    for (const [name, error] of waits) {
+      it(`waits and asks again on ${name}`, async () => {
+        const server = createFakeServer({ connectError: () => error });
+        const clock = createClock();
+        const { lock } = makeLock(server, clock);
+        const waiting = tracked(lock.acquire());
+
+        await clock.advance(30 * SECOND);
+
+        expect(waiting.settled).to.equal(false);
+        await lock.close();
+      });
+    }
+
+    it("alerts after 90 s that it cannot reach its database, naming the code only", async () => {
+      const server = createFakeServer({
+        connectError: () => codedError("connect ECONNREFUSED 10.0.0.1:5432", "ECONNREFUSED"),
+      });
       const clock = createClock();
       const { lock, alert } = makeLock(server, clock);
-      const waiting = tracked(lock.acquire());
+      tracked(lock.acquire());
 
       await clock.advance(90 * SECOND);
 
-      expect(waiting.settled).to.equal(false);
-      expect(alert.calls).to.have.lengthOf(1);
-      expect(alert.calls[0][0]).to.equal(
+      expect(titles(alert)).to.deep.equal([
         "CRITICAL: Oracle cannot reach its database to take its lock",
-      );
-      expect(alert.calls[0][1]).to.include("ECONNREFUSED");
+      ]);
+      expect(alert.calls[0][1]).to.include("ECONNREFUSED").and.to.not.include("10.0.0.1");
       await lock.close();
+    });
+
+    // A fault in the settings: the boot fails, as it did before the lock was taken first.
+    // 28000/28P01 invalid_authorization_specification/invalid_password and 3D000
+    // invalid_catalog_name (Appendix A); 42501 insufficient_privilege; a certificate the TLS
+    // layer refuses; a certificate file that cannot be read; a connection string that does not
+    // parse; a server that offers no TLS (node-postgres's own uncoded error).
+    const fatal = [
+      ["28P01", codedError('password authentication failed for user "oracle"', "28P01")],
+      ["28000", codedError("no pg_hba.conf entry for host", "28000")],
+      ["3D000", codedError('database "oracle_agent" does not exist', "3D000")],
+      ["42501", codedError("permission denied for database", "42501")],
+      ["UNABLE_TO_VERIFY_LEAF_SIGNATURE", codedError("unable to verify", "UNABLE_TO_VERIFY_LEAF_SIGNATURE")],
+      ["CERT_HAS_EXPIRED", codedError("certificate has expired", "CERT_HAS_EXPIRED")],
+      ["ENOENT", codedError("ENOENT: no such file, open '/certs/client.key'", "ENOENT")],
+      ["ERR_INVALID_URL", codedError("Invalid URL", "ERR_INVALID_URL")],
+      ["Error", codedError("The server does not support SSL connections")],
+    ];
+    for (const [kind, error] of fatal) {
+      it(`fails the start on ${kind === "Error" ? "a server with no TLS" : kind}, with the kind and never the driver's words`, async () => {
+        const server = createFakeServer({ connectError: () => error });
+        const clock = createClock();
+        const { lock, lines } = makeLock(server, clock);
+
+        const thrown = await lock.acquire().then(
+          () => null,
+          (e) => e,
+        );
+
+        expect(thrown).to.be.instanceOf(ProcessLockConfigError);
+        expect(thrown.message).to.include(kind);
+        expect(thrown.message).to.not.include(error.message);
+        expect(lines.join("\n")).to.not.include(error.message);
+        expect(server.sessions).to.have.lengthOf(0);
+      });
+    }
+
+    it("fails the start when the lock statement itself is refused for want of a privilege", async () => {
+      const server = createFakeServer({
+        tryLockError: () => codedError("permission denied for function", "42501"),
+      });
+      const clock = createClock();
+      const { lock } = makeLock(server, clock);
+
+      const thrown = await lock.acquire().then(
+        () => null,
+        (e) => e,
+      );
+
+      expect(thrown).to.be.instanceOf(ProcessLockConfigError);
+      expect(server.sessions[0].ended).to.equal(true);
     });
   });
 
@@ -445,29 +633,31 @@ describe("processLock", () => {
   });
 
   describe("losing it", () => {
-    async function holding() {
-      const server = createFakeServer();
+    async function holding(options) {
+      const server = createFakeServer(options);
       const clock = createClock();
       const made = makeLock(server, clock);
       await made.lock.acquire();
-      return { server, clock, ...made, session: server.sessions[0] };
+      const session = server.sessions[0];
+      session.sleep = clock.sleep;
+      return { server, clock, ...made, session };
     }
 
-    it("stops at once when the server ends the session", async () => {
-      const { server, clock, lock, alert, lost, session } = await holding();
+    it("stops at once when the server ends the session: one alert, one report, one stop", async () => {
+      const { server, clock, lock, alert, lost, reports, session } = await holding();
 
       server.terminate(session);
 
       expect(lock.isHeld(), "not held from the moment it is told").to.equal(false);
       await clock.settle();
       expect(lost).to.deep.equal(["57P01"]);
-      expect(alert.calls).to.have.lengthOf(1);
-      expect(alert.calls[0][0]).to.equal("CRITICAL: Oracle lost its process lock");
+      expect(titles(alert)).to.deep.equal(["CRITICAL: Oracle lost its process lock"]);
       expect(alert.calls[0][1]).to.include("57P01");
+      expect(reports).to.deep.equal(["lost"]);
     });
 
-    it("stops when the client says the connection ended", async () => {
-      const { clock, lock, lost, session } = await holding();
+    it("stops at once when the client says the connection ended", async () => {
+      const { clock, lock, lost, alert, reports, session } = await holding();
 
       session.ended = true;
       session.emit("end");
@@ -475,40 +665,65 @@ describe("processLock", () => {
       expect(lock.isHeld()).to.equal(false);
       await clock.settle();
       expect(lost).to.deep.equal(["connection-ended"]);
+      expect(alert.calls).to.have.lengthOf(1);
+      expect(reports).to.deep.equal(["lost"]);
     });
 
-    it("stops when a probe times out, within one probe interval", async () => {
-      const { server, clock, lock, lost, alert, session } = await holding();
+    it("checks once more when a check does not answer, and stops 20 s after the last good one", async () => {
+      const { server, clock, lock, lost, alert, reports, session } = await holding();
 
       server.partition(session);
-      // The next probe is due 10 s after the lock was taken; its query fails (the 5 s query
-      // timeout is the client's, the fake fails it at once).
-      await clock.advance(10 * SECOND);
-
+      // The check due at 10 s does not answer; its own 5 s bound ends it at 15 s, and a second
+      // check is sent at once.
+      await clock.advance(15 * SECOND);
+      expect(lock.isHeld(), "one check that did not answer is not a loss").to.equal(true);
+      expect(session.queries.filter((q) => q === PROBE_SQL)).to.have.lengthOf(2);
+      // The second check's 5 s bound ends it at 20 s: lost.
+      await clock.advance(4 * SECOND);
+      expect(lost).to.deep.equal([]);
+      await clock.advance(1 * SECOND);
       expect(lock.isHeld()).to.equal(false);
-      expect(lost).to.deep.equal(["QUERY_TIMEOUT"]);
+      expect(lost).to.deep.equal(["probe-timeout"]);
       expect(alert.calls).to.have.lengthOf(1);
+      expect(reports).to.deep.equal(["lost"]);
+      expect(session.ended, "the held connection is closed").to.equal(true);
     });
 
-    it("stops when a probe finds the lock no longer held by its session", async () => {
-      const { server, clock, lock, lost } = await holding();
+    it("keeps the lock when the check after a slow one answers", async () => {
+      const { clock, lock, lost, session } = await holding();
+
+      // The check at 10 s takes 7 s: its 5 s bound ends it at 15 s; the second check answers.
+      session.slowNextProbeMs = 7 * SECOND;
+      await clock.advance(30 * SECOND);
+
+      expect(lock.isHeld()).to.equal(true);
+      expect(lost).to.deep.equal([]);
+      await lock.close();
+    });
+
+    it("stops when a check finds the lock no longer held by its session, with no second check", async () => {
+      const { server, clock, lock, lost, alert, reports, session } = await holding();
 
       server.locks.clear();
       await clock.advance(10 * SECOND);
 
       expect(lock.isHeld()).to.equal(false);
       expect(lost).to.deep.equal(["not-held"]);
+      expect(session.queries.filter((q) => q === PROBE_SQL)).to.have.lengthOf(1);
+      expect(alert.calls).to.have.lengthOf(1);
+      expect(reports).to.deep.equal(["lost"]);
+      expect(session.ended).to.equal(true);
     });
 
-    it("probes every 10 s while it holds, and loses nothing while the server answers", async () => {
+    it("checks every 10 s while it holds, and loses nothing while the server answers", async () => {
       const { clock, lock, lost, session } = await holding();
 
-      // 60 s: probes at 10, 20, …, 60 s.
+      // 60 s: checks at 10, 20, …, 60 s.
       await clock.advance(60 * SECOND);
 
       expect(lock.isHeld()).to.equal(true);
       expect(lost).to.deep.equal([]);
-      expect(session.queries.filter((q) => /FROM pg_locks/.test(q))).to.have.lengthOf(6);
+      expect(session.queries.filter((q) => q === PROBE_SQL)).to.have.lengthOf(6);
       await lock.close();
     });
 
@@ -522,7 +737,7 @@ describe("processLock", () => {
       expect(alert.calls).to.have.lengthOf(1);
     });
 
-    it("waits at most 5 s for the alert before stopping", async () => {
+    it("gives the alert its full 5 s before stopping, and no longer", async () => {
       const server = createFakeServer();
       const clock = createClock();
       const lost = [];
@@ -531,7 +746,6 @@ describe("processLock", () => {
         chainId: CHAIN_ID,
         agentAddress: AGENT,
         alert: () => new Promise(() => {}),
-        report: () => {},
         onLost: (kind) => lost.push(kind),
         sleep: clock.sleep,
         now: clock.now,
@@ -545,10 +759,35 @@ describe("processLock", () => {
       await clock.advance(1 * SECOND);
       expect(lost).to.deep.equal(["57P01"]);
     });
+
+    it("still ends the process when onLost throws", async () => {
+      const server = createFakeServer();
+      const clock = createClock();
+      const ended = [];
+      const lock = createProcessLock({
+        connect: server.connect,
+        chainId: CHAIN_ID,
+        agentAddress: AGENT,
+        alert: async () => {},
+        onLost: () => {
+          throw new Error("flush failed");
+        },
+        onLostFailed: () => ended.push("exit"),
+        sleep: clock.sleep,
+        now: clock.now,
+        log: () => {},
+      });
+      await lock.acquire();
+
+      server.terminate(server.sessions[0]);
+      await clock.settle();
+
+      expect(ended).to.deep.equal(["exit"]);
+    });
   });
 
   describe("the transaction lock", () => {
-    it("runs the work while the process lock is held", async () => {
+    it("runs the work while the process lock is held, and refuses it once it is not", async () => {
       let held = true;
       const mutex = guardMutex(new Mutex(), () => held);
 
@@ -594,6 +833,168 @@ describe("processLock", () => {
 
       expect(ran).to.equal(false);
       expect(refused).to.be.instanceOf(ProcessLockLostError);
+    });
+
+    it("says when work already inside it has finished", async () => {
+      const mutex = guardMutex(new Mutex(), () => true);
+      let release;
+      const inside = mutex.runExclusive(
+        () =>
+          new Promise((resolve) => {
+            release = resolve;
+          }),
+      );
+      let freed = false;
+      const waiting = mutex.waitForUnlock().then(() => {
+        freed = true;
+      });
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(freed).to.equal(false);
+
+      release();
+      await inside;
+      await waiting;
+
+      expect(freed).to.equal(true);
+    });
+  });
+
+  describe("the waiter's sleep", () => {
+    it("keeps a waiting process alive when nothing else does", async function () {
+      this.timeout(10 * SECOND);
+      // A process whose only work is to wait for the lock, with the module's own sleep. With a
+      // sleep that does not hold the event loop open, Node would exit (status 0) at the first
+      // refused ask, and a supervisor that restarts only on failure would not restart it.
+      const modulePath = path.resolve(__dirname, "../src/oracleState/processLock.js");
+      const script = `
+        const { createProcessLock, TRY_LOCK_SQL } = require(${JSON.stringify(modulePath)});
+        const lock = createProcessLock({
+          chainId: 84532,
+          agentAddress: ${JSON.stringify(AGENT)},
+          connect: async () => ({
+            on() {},
+            async query(text) {
+              if (text !== TRY_LOCK_SQL) throw new Error("unexpected");
+              process.stdout.write("asked\\n");
+              return { rows: [{ taken: false }] };
+            },
+            async end() {},
+          }),
+          alert: async () => {},
+          onLost: () => {},
+          log: () => {},
+        });
+        lock.acquire();
+      `;
+      const child = spawn(process.execPath, ["-e", script], { stdio: ["ignore", "pipe", "pipe"] });
+      let output = "";
+      child.stdout.on("data", (chunk) => {
+        output += chunk;
+      });
+      try {
+        // 1.5 s: long past the first ask, well inside the 10 s wait before the next.
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+        expect(output).to.include("asked");
+        expect(child.exitCode, "still running").to.equal(null);
+      } finally {
+        child.kill("SIGKILL");
+      }
+    });
+  });
+
+  describe("the statements, on a real PostgreSQL (PGlite)", () => {
+    // PGlite is one session, so it cannot show two processes contending; the fake above does.
+    // What it shows: each statement parses and answers in the shape the module reads, and the
+    // check sees the lock its own session took (with the real, negative key) and no other.
+    let db;
+
+    beforeEach(async () => {
+      const { PGlite } = require("@electric-sql/pglite");
+      db = new PGlite();
+    });
+
+    afterEach(async () => {
+      await db.close();
+    });
+
+    const KEY = processLockKey(CHAIN_ID, AGENT);
+    const params = [KEY.classId, KEY.objKey];
+
+    it("takes the lock with the real key, and the check counts it once", async () => {
+      expect(KEY.objKey).to.be.lessThan(0);
+
+      const taken = await db.query(TRY_LOCK_SQL, params);
+      const probe = await db.query(PROBE_SQL, params);
+
+      expect(taken.rows).to.deep.equal([{ taken: true }]);
+      expect(probe.rows).to.deep.equal([{ held: 1 }]);
+    });
+
+    it("counts nothing for a key its session does not hold, or once it is released", async () => {
+      const other = processLockKey(CHAIN_ID, OTHER_AGENT);
+      await db.query(TRY_LOCK_SQL, [other.classId, other.objKey]);
+
+      expect((await db.query(PROBE_SQL, params)).rows).to.deep.equal([{ held: 0 }]);
+
+      await db.query(TRY_LOCK_SQL, params);
+      await db.query("SELECT pg_advisory_unlock($1, $2)", params);
+      expect((await db.query(PROBE_SQL, params)).rows).to.deep.equal([{ held: 0 }]);
+    });
+
+    it("counts nothing for a shared lock or a transaction-level one on the same key", async () => {
+      await db.query("SELECT pg_try_advisory_lock_shared($1, $2)", params);
+      expect((await db.query(PROBE_SQL, params)).rows).to.deep.equal([{ held: 0 }]);
+      await db.query("SELECT pg_advisory_unlock_shared($1, $2)", params);
+
+      // Taken in its own statement, a transaction-level lock is gone when the statement ends.
+      await db.query("SELECT pg_try_advisory_xact_lock($1, $2)", params);
+      expect((await db.query(PROBE_SQL, params)).rows).to.deep.equal([{ held: 0 }]);
+    });
+
+    it("sets each session setting and reads all five back", async () => {
+      for (const [name, value] of SESSION_SETTINGS) {
+        const { rows } = await db.query(SET_SETTING_SQL, [name, value]);
+        expect(rows).to.have.lengthOf(1);
+      }
+
+      const { rows } = await db.query(READ_SETTINGS_SQL, [SESSION_SETTINGS.map(([name]) => name)]);
+
+      expect(Object.fromEntries(rows.map((row) => [row.name, row.setting]))).to.deep.equal(
+        Object.fromEntries(SESSION_SETTINGS),
+      );
+    });
+
+    it("holds the lock through the module itself, and keeps it across its checks", async () => {
+      const clock = createClock();
+      const lines = [];
+      const lock = createProcessLock({
+        connect: async () => ({
+          on() {},
+          query: (text, values) => db.query(text, values),
+          end: async () => {},
+        }),
+        chainId: CHAIN_ID,
+        agentAddress: AGENT,
+        alert: async () => {
+          throw new Error("no alert expected");
+        },
+        onLost: () => {
+          throw new Error("not lost");
+        },
+        sleep: clock.sleep,
+        now: clock.now,
+        log: (line) => lines.push(line),
+      });
+
+      await lock.acquire();
+      // Three checks: at 10, 20 and 30 s.
+      await clock.advance(30 * SECOND);
+
+      expect(lock.isHeld()).to.equal(true);
+      expect(lines.join("\n")).to.include(
+        "in force: tcp_keepalives_idle=10 tcp_keepalives_interval=5 tcp_keepalives_count=3 tcp_user_timeout=25000 idle_session_timeout=60000",
+      );
+      await lock.close();
     });
   });
 });

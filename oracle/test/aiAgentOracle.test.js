@@ -391,14 +391,18 @@ describe("aiAgentOracle", function () {
     // A url that is never dialled: the migration, the agent start and the state store are all
     // stood in for below, and the lock module is too.
     const LOCK_DB_URL = "postgresql://oracle:secret@127.0.0.1:1/oracle_agent";
+    const { ProcessLockLostError } = require("../src/oracleState/processLock");
     let order;
     let lockOptions;
     let acquire;
+    let lockHeld;
+    let recordAnswerActivity;
     let savedPostgresUrl;
 
-    function loadOracle({ postgresUrl }) {
+    function loadOracle({ postgresUrl, mockAi = false }) {
       if (postgresUrl) process.env.POSTGRES_URL = postgresUrl;
       else delete process.env.POSTGRES_URL;
+      if (mockAi) process.env.MOCK_AI = "true";
       const { contract, provider } = stubs["./contractUtility"].initializeOracle();
       contract.isOracle.callsFake(async () => {
         order.push("role");
@@ -408,21 +412,35 @@ describe("aiAgentOracle", function () {
         order.push("scan");
         return [];
       });
+      contract.oracleEncryptionKey.callsFake(async () => {
+        order.push("key-publish");
+        return "0x";
+      });
       // Block n made at second 2n, so the look-back can be measured.
       provider.getBlock.callsFake(async (n) => ({ timestamp: n * 2 }));
       stubs["./oracleHeartbeat"].startOracleHeartbeat.callsFake(async () => {
         order.push("heartbeat");
         return { stop: () => {} };
       });
+      const claim = stateStore.claimDueJobs.bind(stateStore);
+      stateStore.claimDueJobs = async (...args) => {
+        order.push("retry");
+        return claim(...args);
+      };
+      recordAnswerActivity = sinon.stub().resolves();
       const realProcessLock = require("../src/oracleState/processLock");
       const realAgentMemory = require("../src/elizaos/agentMemory");
       const oracle = proxyquire("../src/aiAgentOracle", {
         ...stubs,
+        // The developer's own env file is not read: a POSTGRES_URL in it would change which
+        // backend these tests run on.
+        dotenv: { config: () => ({}) },
+        "./answerActivity": { recordAnswerActivity },
         "./oracleState/processLock": {
           ...realProcessLock,
           createProcessLock: (options) => {
             lockOptions = options;
-            return { acquire, isHeld: () => true, close: async () => {} };
+            return { acquire, isHeld: () => lockHeld, close: async () => {} };
           },
         },
         "./agentSchemaMigrator": {
@@ -443,16 +461,57 @@ describe("aiAgentOracle", function () {
         },
         "./oracleState/runtime": {
           ...stubs["./oracleState/runtime"],
-          createStateStore: () => ({ store: stateStore }),
+          createStateStore: () => {
+            order.push("state-store");
+            return { store: stateStore };
+          },
         },
       });
       oracle.initForTest({ ...stubs["./contractUtility"].initializeOracle(), stateStore });
       return withTestKeys(oracle, stubs["./ecies"]);
     }
 
+    const promptArgs = (text = "hello") => [
+      "0x00000000000000000000000000000000000000a1",
+      123,
+      456,
+      457,
+      ethers.toUtf8Bytes(
+        createEncryptedString(
+          { promptText: text, isNewConversation: true, previousMessageId: null, previousMessageCID: null },
+          FAKE_SESSION_KEY,
+        ),
+      ),
+      "0x6b6579",
+    ];
+    const promptEvent = (tx = txHash("lock-lost-prompt")) => ({
+      blockNumber: 10001,
+      transactionHash: tx,
+      index: 0,
+      getBlock: () => Promise.resolve({ timestamp: Math.floor(Date.now() / 1000) }),
+    });
+    // The lock goes while the answer is being stored, after the model has run and before the
+    // answer is submitted.
+    const loseLockWhileStoring = () => {
+      stubs["./storage/storage"].uploadData.callsFake(async (buffer) => {
+        lockHeld = false;
+        const hash = crypto.createHash("sha256").update(buffer).digest("hex");
+        return `fake_cid_${hash.substring(0, 10)}`;
+      });
+    };
+    const settle = async () => {
+      for (let i = 0; i < 50; i += 1) await new Promise((resolve) => setImmediate(resolve));
+    };
+    const criticalAlerts = () =>
+      stubs["./alerting"].sendAlert
+        .getCalls()
+        .map((call) => String(call.args[0]))
+        .filter((title) => title.includes("CRITICAL") || title.includes("Catch-up"));
+
     beforeEach(() => {
       order = [];
       lockOptions = undefined;
+      lockHeld = true;
       acquire = async () => {
         order.push("lock");
       };
@@ -464,9 +523,10 @@ describe("aiAgentOracle", function () {
       if (savedPostgresUrl === undefined) delete process.env.POSTGRES_URL;
       else process.env.POSTGRES_URL = savedPostgresUrl;
       delete process.env.EVENT_BATCH_SIZE;
+      delete process.env.MOCK_AI;
     });
 
-    it("takes the lock before the agent is started or swept, and before any read, beat or scan", async () => {
+    it("takes the lock before the agent is started or swept, and before any read, write, beat, send or scan", async () => {
       const oracle = loadOracle({ postgresUrl: LOCK_DB_URL });
 
       await oracle.start();
@@ -477,7 +537,10 @@ describe("aiAgentOracle", function () {
         "agent-start",
         "sweep",
         "role",
+        "state-store",
         "heartbeat",
+        "key-publish",
+        "retry",
         "scan",
       ]);
       expect(order.filter((step) => step === "lock")).to.have.lengthOf(1);
@@ -488,6 +551,8 @@ describe("aiAgentOracle", function () {
         stubs["./contractUtility"].initializeOracle().contract.target,
       );
       expect(lockOptions.connectionString).to.equal(LOCK_DB_URL);
+      // Its alerts go out through the oracle's alert path.
+      expect(lockOptions.alert).to.equal(stubs["./alerting"].sendAlert);
     });
 
     it("does nothing else while another process holds the lock", async () => {
@@ -498,7 +563,7 @@ describe("aiAgentOracle", function () {
       const oracle = loadOracle({ postgresUrl: LOCK_DB_URL });
 
       void oracle.start();
-      for (let i = 0; i < 50; i += 1) await new Promise((resolve) => setImmediate(resolve));
+      await settle();
 
       expect(order).to.deep.equal(["lock"]);
       sinon.assert.notCalled(stubs["./oracleHeartbeat"].startOracleHeartbeat);
@@ -512,6 +577,191 @@ describe("aiAgentOracle", function () {
       expect(lockOptions).to.equal(undefined);
       expect(order).to.not.include("lock");
       expect(order).to.include.members(["agent-start", "role", "heartbeat", "scan"]);
+    });
+
+    it("stops the start when the chain cannot be read, before the lock or anything else", async () => {
+      const oracle = loadOracle({ postgresUrl: LOCK_DB_URL });
+      stubs["./contractUtility"].initializeOracle().provider.getNetwork.rejects(
+        new Error("could not detect network"),
+      );
+
+      const thrown = await oracle.start().then(
+        () => null,
+        (error) => error,
+      );
+
+      expect(thrown).to.be.an("error");
+      expect(lockOptions).to.equal(undefined);
+      expect(order).to.deep.equal([]);
+    });
+
+    it("exits with status 1 when the lock is lost", async () => {
+      const oracle = loadOracle({ postgresUrl: LOCK_DB_URL });
+      await oracle.start();
+      const exit = sinon.stub(process, "exit");
+
+      await lockOptions.onLost("57P01");
+
+      sinon.assert.calledOnceWithExactly(exit, 1);
+    });
+
+    it("still exits with status 1 when reporting the loss fails", async () => {
+      const oracle = loadOracle({ postgresUrl: LOCK_DB_URL });
+      await oracle.start();
+      const exit = sinon.stub(process, "exit");
+      stubs["@sentry/node"].flush = sinon.stub().rejects(new Error("flush failed"));
+
+      try {
+        await lockOptions.onLost("57P01");
+      } finally {
+        delete stubs["@sentry/node"].flush;
+      }
+
+      sinon.assert.calledOnceWithExactly(exit, 1);
+    });
+
+    it("waits for a transaction already inside the transaction lock before it exits", async () => {
+      const oracle = loadOracle({ postgresUrl: LOCK_DB_URL, mockAi: true });
+      await oracle.start();
+      const { contract } = stubs["./contractUtility"].initializeOracle();
+      let mine;
+      contract.submitAnswer.callsFake(
+        () =>
+          new Promise((resolve) => {
+            mine = () => resolve({ hash: "0xA", wait: () => Promise.resolve({ hash: "0xA" }) });
+          }),
+      );
+      const answering = oracle.handlePrompt(...promptArgs(), promptEvent());
+      for (let i = 0; i < 200 && !mine; i += 1) await new Promise((r) => setImmediate(r));
+      expect(mine, "the answer is being sent").to.be.a("function");
+      const exit = sinon.stub(process, "exit");
+
+      const losing = lockOptions.onLost("57P01");
+      await settle();
+      sinon.assert.notCalled(exit);
+
+      mine();
+      await answering;
+      await losing;
+      sinon.assert.calledOnceWithExactly(exit, 1);
+    });
+
+    it("leaves no trace of an answer refused because the lock went while it was being made", async () => {
+      const oracle = loadOracle({ postgresUrl: LOCK_DB_URL, mockAi: true });
+      await oracle.start();
+      const cursorBefore = await stateStore.loadCursor();
+      loseLockWhileStoring();
+      const { contract } = stubs["./contractUtility"].initializeOracle();
+      const sentry = stubs["@sentry/node"].captureException;
+      sentry.resetHistory();
+
+      const thrown = await oracle
+        .handleAndRecord("PromptSubmitted", oracle.handlePrompt, ...promptArgs(), promptEvent())
+        .then(
+          () => null,
+          (error) => error,
+        );
+
+      expect(thrown).to.be.instanceOf(ProcessLockLostError);
+      expect(contract.submitAnswer.called, "nothing is sent").to.equal(false);
+      expect(criticalAlerts(), "no fatal or dropped alert").to.deep.equal([]);
+      expect(await stateStore.countFailedJobs(), "nothing queued").to.deep.equal({
+        pending: 0,
+        exhausted: 0,
+      });
+      expect(
+        recordAnswerActivity.getCalls().filter((call) => call.args[0].kind === "answer_failed"),
+        "no failed answer recorded",
+      ).to.deep.equal([]);
+      const sites = sentry.getCalls().map((call) => call.args[1]?.tags?.site);
+      expect(sites).to.not.include("handle_prompt").and.to.not.include("handle_and_record_fatal");
+      expect(await stateStore.loadCursor()).to.equal(cursorBefore);
+    });
+
+    it("refuses new work at once once the lock is gone, before any model runs", async () => {
+      const oracle = loadOracle({ postgresUrl: LOCK_DB_URL, mockAi: true });
+      await oracle.start();
+      lockHeld = false;
+      const upload = stubs["./storage/storage"].uploadData;
+      upload.resetHistory();
+
+      const thrown = await oracle
+        .handleAndRecord("PromptSubmitted", oracle.handlePrompt, ...promptArgs(), promptEvent())
+        .then(
+          () => null,
+          (error) => error,
+        );
+
+      expect(thrown).to.be.instanceOf(ProcessLockLostError);
+      expect(upload.called).to.equal(false);
+      expect(criticalAlerts()).to.deep.equal([]);
+    });
+
+    it("leaves a re-run job as it was when the lock goes during its attempt", async () => {
+      const oracle = loadOracle({ postgresUrl: LOCK_DB_URL, mockAi: true });
+      await oracle.start();
+      const tx = txHash("rerun-lock-lost");
+      await stateStore.requeueForRerun({
+        transactionHash: tx,
+        logIndex: 0,
+        eventName: "PromptSubmitted",
+        blockNumber: 101,
+      });
+      const { provider, contract } = stubs["./contractUtility"].initializeOracle();
+      provider.getTransactionReceipt.resolves({
+        logs: [{ address: contract.target, index: 0, transactionHash: tx }],
+        blockNumber: 101,
+        transactionHash: tx,
+      });
+      contract.interface.parseLog.returns({ name: "PromptSubmitted", args: promptArgs() });
+      provider.getBlock.resolves({ timestamp: Math.floor(Date.now() / 1000) });
+      loseLockWhileStoring();
+
+      await oracle.retryFailedJobs();
+
+      expect(contract.submitAnswer.called).to.equal(false);
+      expect(criticalAlerts()).to.deep.equal([]);
+      expect(await stateStore.countFailedJobs()).to.deep.equal({ pending: 1, exhausted: 0 });
+      // Past its lease (15 min), it is offered again with no attempt counted and its mark kept.
+      storeClock.ms += 16 * 60 * 1000;
+      const [job] = await stateStore.claimDueJobs({ limit: 1, leaseMs: 0 });
+      expect(job.attempts).to.equal(0);
+      expect(job.lastError).to.match(/^\[rerun requested\]/);
+    });
+
+    it("claims no retry once the lock is gone", async () => {
+      const oracle = loadOracle({ postgresUrl: LOCK_DB_URL });
+      await oracle.start();
+      await stateStore.enqueueFailedJob({
+        transactionHash: txHash("not-claimed"),
+        logIndex: 0,
+        eventName: "PromptSubmitted",
+        blockNumber: 101,
+        delayMs: 0,
+      });
+      lockHeld = false;
+      order.length = 0;
+
+      await oracle.retryFailedJobs();
+
+      expect(order).to.not.include("retry");
+      expect(await stateStore.countFailedJobs()).to.deep.equal({ pending: 1, exhausted: 0 });
+    });
+
+    it("saves no cursor once the lock is gone, from the scan or anywhere else", async () => {
+      const oracle = loadOracle({ postgresUrl: LOCK_DB_URL });
+      await oracle.start();
+      // The start's catch-up ends at the head the provider stub gives: 10,000.
+      expect(await stateStore.loadCursor()).to.equal(10000);
+      lockHeld = false;
+
+      await oracle.persistCursor(20000);
+      await oracle.rewindCursor(5000);
+      await oracle.processPastEvents(10001, 10010);
+
+      expect(await stateStore.loadCursor()).to.equal(10000);
+      expect(oracle.getLastProcessedBlock()).to.equal(10000);
+      expect(criticalAlerts()).to.deep.equal([]);
     });
   });
 
