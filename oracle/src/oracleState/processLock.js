@@ -642,6 +642,8 @@ function createProcessLock({
       }
       await sleepWaiting(TIMINGS.retryMs);
     }
+    // close() ended the wait: the caller must not go on as though the lock were taken.
+    throw new Error("The process lock was closed before it was taken.");
   }
 
   async function close() {
@@ -660,6 +662,7 @@ function createProcessLock({
 
 module.exports = {
   LOCK_CLASS_ID,
+  NETWORK_MESSAGES,
   PROBE_SQL,
   READ_SETTINGS_SQL,
   SESSION_SETTINGS,
