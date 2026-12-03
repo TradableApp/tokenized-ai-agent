@@ -531,4 +531,66 @@ describe("eventPoller — one pass of the poll loop", () => {
       });
     });
   });
+
+  describe("a process that no longer holds its process lock", () => {
+    const lockLost = () =>
+      Object.assign(new Error("no longer holds the process lock"), {
+        name: "ProcessLockLostError",
+      });
+
+    it("stops when a pass fails for the lost lock: no outage failure, no error line, no further pass", async () => {
+      head = 105;
+      queryEvents.resolves([event("PromptSubmitted", 101, 0)]);
+      handleEvent.rejects(lockLost());
+      const p = poller();
+
+      const wait = await p.tick();
+
+      expect(wait, "no further pass is scheduled").to.equal(null);
+      sinon.assert.notCalled(outage.failure);
+      sinon.assert.notCalled(log.error);
+      sinon.assert.notCalled(persistCursor);
+    });
+
+    it("surfaces the lost lock over another failure of the same pass, and logs the lost lock as nothing", async () => {
+      head = 105;
+      queryEvents.resolves([event("PromptSubmitted", 101, 0), event("PromptSubmitted", 102, 0)]);
+      handleEvent.onFirstCall().rejects(new Error("model refused"));
+      handleEvent.onSecondCall().rejects(lockLost());
+      const p = poller();
+
+      const wait = await p.tick();
+
+      expect(wait).to.equal(null);
+      sinon.assert.notCalled(outage.failure);
+      const lines = log.error.getCalls().map((call) => String(call.args[0]));
+      expect(lines.some((line) => line.includes("Error in polling loop"))).to.equal(false);
+      expect(lines.some((line) => line.includes("process lock"))).to.equal(false);
+    });
+
+    it("runs no pass once the lock is gone", async () => {
+      head = 105;
+      const p = poller({ holdsLock: () => false });
+
+      const wait = await p.tick();
+
+      expect(wait).to.equal(null);
+      sinon.assert.notCalled(getHead);
+      sinon.assert.notCalled(queryEvents);
+      sinon.assert.notCalled(outage.failure);
+    });
+
+    it("schedules no further pass when the lock went during a pass that otherwise succeeded", async () => {
+      head = 105;
+      let held = true;
+      persistCursor.callsFake(async () => {
+        held = false;
+      });
+      const p = poller({ holdsLock: () => held });
+
+      const wait = await p.tick();
+
+      expect(wait).to.equal(null);
+    });
+  });
 });

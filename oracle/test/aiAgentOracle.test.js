@@ -402,7 +402,7 @@ describe("aiAgentOracle", function () {
     let recordAnswerActivity;
     let savedPostgresUrl;
 
-    function loadOracle({ postgresUrl, mockAi = false }) {
+    function loadOracle({ postgresUrl, mockAi = false, pollSleep }) {
       if (postgresUrl) process.env.POSTGRES_URL = postgresUrl;
       else delete process.env.POSTGRES_URL;
       if (mockAi) process.env.MOCK_AI = "true";
@@ -478,7 +478,7 @@ describe("aiAgentOracle", function () {
           },
         },
       });
-      oracle.initForTest({ ...stubs["./contractUtility"].initializeOracle(), stateStore });
+      oracle.initForTest({ ...stubs["./contractUtility"].initializeOracle(), stateStore, pollSleep });
       return withTestKeys(oracle, stubs["./ecies"]);
     }
 
@@ -846,6 +846,122 @@ describe("aiAgentOracle", function () {
       for (const { line, index } of sends) {
         expect(code[index - 1].trim(), line.trim()).to.equal("await requireLockBeforeSend();");
       }
+    });
+
+    it("asks the lock right before the oracle's own registration, under the transaction mutex", () => {
+      const source = require("node:fs").readFileSync(
+        require("node:path").join(__dirname, "../src/aiAgentOracle.js"),
+        "utf8",
+      );
+      const start = source.indexOf("async function ensureOracleAuthorized(");
+      const end = source.indexOf("\n}\n", start);
+      const body = source.slice(start, end);
+      const code = body.split("\n").filter((line) => {
+        const text = line.trim();
+        return text !== "" && !text.startsWith("//") && !text.startsWith("*");
+      });
+      const sends = code
+        .map((line, index) => ({ line, index }))
+        .filter(({ line }) => /contract\.addOracle\(|submitTx\(/.test(line));
+
+      expect(sends).to.have.length(2);
+      for (const { line, index } of sends) {
+        expect(code[index - 1].trim(), line.trim()).to.equal("await requireLockBeforeSend();");
+      }
+      expect(body).to.include("txMutex.runExclusive(");
+    });
+
+    it("sends no registration and raises no setup alert when the lock's check before it finds it gone", async () => {
+      const oracle = loadOracle({ postgresUrl: LOCK_DB_URL });
+      await oracle.start();
+      stubs["./alerting"].sendAlert.resetHistory();
+      const components = stubs["./contractUtility"].initializeOracle();
+      oracle.initForTest({ ...components, stateStore, isSapphire: true });
+      const { contract } = components;
+      contract.isOracle.resolves(false);
+      contract.addOracle.resetHistory();
+      contract.addOracle.populateTransaction = sinon.stub().resolves({ data: "0xdata" });
+      stubs["./roflUtility"].submitTx.resetHistory();
+      confirmAnswer = false;
+      confirmCalls = 0;
+
+      void oracle.ensureOracleAuthorized().catch(() => {});
+      await settle();
+
+      expect(confirmCalls, "the send asked first").to.be.at.least(1);
+      expect(contract.addOracle.called, "nothing is sent").to.equal(false);
+      expect(stubs["./roflUtility"].submitTx.called, "nothing is sent").to.equal(false);
+      expect(criticalAlerts()).to.deep.equal([]);
+    });
+
+    it("surfaces the lost lock from a batch, and reports none of its lost-lock failures", async () => {
+      const oracle = loadOracle({ postgresUrl: LOCK_DB_URL });
+      const sentry = stubs["@sentry/node"].captureException;
+      sentry.resetHistory();
+      const errorLines = [];
+      sinon.stub(console, "error").callsFake((...args) => {
+        errorLines.push(args.join(" "));
+      });
+      let thrown;
+      try {
+        thrown = await oracle
+          .settleBatch([
+            Promise.reject(new Error("model refused")),
+            Promise.reject(new ProcessLockLostError()),
+            Promise.reject(new ProcessLockLostError()),
+          ])
+          .then(
+            () => null,
+            (error) => error,
+          );
+      } finally {
+        console.error.restore();
+      }
+
+      expect(thrown).to.be.instanceOf(ProcessLockLostError);
+      const reported = sentry
+        .getCalls()
+        .filter((call) => call.args[1]?.tags?.site === "settle_batch_secondary")
+        .map((call) => call.args[0]);
+      expect(reported.some((error) => error instanceof ProcessLockLostError)).to.equal(false);
+      expect(reported.map((error) => error.message)).to.deep.equal(["model refused"]);
+      expect(errorLines.filter((line) => line.includes("process lock"))).to.deep.equal([]);
+    });
+
+    it("stops the poll loop once the lock is gone, with no outage failure or error line", async () => {
+      const waits = [];
+      let waitArrived = () => {};
+      const oracle = loadOracle({
+        postgresUrl: LOCK_DB_URL,
+        pollSleep: () =>
+          new Promise((release) => {
+            waits.push(release);
+            waitArrived();
+          }),
+      });
+      await oracle.start();
+      await new Promise((resolve) => {
+        waitArrived = resolve;
+        if (waits.length > 0) resolve();
+      });
+      const { provider } = stubs["./contractUtility"].initializeOracle();
+      provider.getBlockNumber.resetHistory();
+      const errorLines = [];
+      sinon.stub(console, "error").callsFake((...args) => {
+        errorLines.push(args.join(" "));
+      });
+      try {
+        lockHeld = false;
+        waits[0]();
+        await settle();
+      } finally {
+        console.error.restore();
+      }
+
+      expect(waits, "no further pass is scheduled").to.have.lengthOf(1);
+      expect(provider.getBlockNumber.called, "no pass runs").to.equal(false);
+      expect(errorLines.filter((line) => line.includes("Error in polling loop"))).to.deep.equal([]);
+      expect(criticalAlerts()).to.deep.equal([]);
     });
 
     it("saves no cursor when the lock's check before the save finds it gone", async () => {
