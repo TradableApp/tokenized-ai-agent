@@ -390,6 +390,9 @@ describe("aiAgentOracle", function () {
   describe("start", () => {
     beforeEach(() => {
       process.env.EVENT_BATCH_SIZE = "10000";
+      // These cases pin where the scan starts, not where it stops: no confirmation depth, so the
+      // scan reaches the head (this suite's network would otherwise hold back its default).
+      process.env.EVENT_CONFIRMATION_BLOCKS = "0";
       // The start function calls ensureOracleAuthorized and processPastEvents, which need these stubs.
       stubs["./contractUtility"].initializeOracle().contract.isOracle.resolves(true);
       stubs["./contractUtility"].initializeOracle().contract.queryFilter.resolves([]);
@@ -397,6 +400,7 @@ describe("aiAgentOracle", function () {
 
     afterEach(() => {
       delete process.env.EVENT_BATCH_SIZE;
+      delete process.env.EVENT_CONFIRMATION_BLOCKS;
     });
 
     it("should start from a recent block if no cursor is stored", async () => {
@@ -543,6 +547,61 @@ describe("aiAgentOracle", function () {
 
         // 3,600,000 ms / 200 ms = 18,000 blocks: 30,000 - 18,000 = 12,000.
         expect(queryFilter.firstCall.args[1]).to.equal(12000);
+      });
+    });
+
+    describe("with a confirmation depth: the start-up scan stops at the settled head", () => {
+      let provider;
+      let queryFilter;
+      let warnings;
+
+      beforeEach(() => {
+        process.env.EVENT_CONFIRMATION_BLOCKS = "20";
+        ({ provider, contract: { queryFilter } } = stubs["./contractUtility"].initializeOracle());
+        // Head 10,000; settled head 10,000 - 20 = 9,980. Block n made at second n: 1-second
+        // blocks, so the one-hour look-back starts at 10,000 - 3,600 = 6,400.
+        provider.getBlockNumber.resolves(10000);
+        provider.getBlock.callsFake(async (n) => ({ timestamp: n }));
+        warnings = [];
+        const realWarn = console.warn;
+        sinon.stub(console, "warn").callsFake((...args) => {
+          warnings.push(args.join(" "));
+          return realWarn.apply(console, args);
+        });
+      });
+
+      it("scans the look-back only up to the settled head and stores the cursor there", async () => {
+        await aiAgentOracle.start();
+
+        // One query (batch 10,000 covers 6,400..9,980), ending at the settled head, not 10,000.
+        expect(queryFilter.firstCall.args[1]).to.equal(6400);
+        expect(queryFilter.firstCall.args[2]).to.equal(9980);
+        expect(await stateStore.loadCursor()).to.equal(9980);
+        expect(aiAgentOracle.getLastProcessedBlock()).to.equal(9980);
+      });
+
+      it("rewinds a cursor past the head to the settled head", async () => {
+        // 12,000 is not a block yet: rewound to 9,980, so blocks 9,981..10,000 are read once
+        // they are settled.
+        await stateStore.advanceCursor(12000);
+
+        await aiAgentOracle.start();
+
+        expect(await stateStore.loadCursor()).to.equal(9980);
+      });
+
+      it("keeps a stored cursor inside the depth as it is: no rewind, no warning, nothing read", async () => {
+        // 9,990 lies between the settled head 9,980 and the head 10,000, as a cursor saved by a
+        // version with no depth can. It is kept, and nothing is read until the settled head
+        // passes it.
+        await stateStore.advanceCursor(9990);
+
+        await aiAgentOracle.start();
+
+        expect(await stateStore.loadCursor()).to.equal(9990);
+        expect(aiAgentOracle.getLastProcessedBlock()).to.equal(9990);
+        expect(queryFilter.called).to.equal(false);
+        expect(warnings.filter((line) => line.includes("ahead of chain head"))).to.deep.equal([]);
       });
     });
 
