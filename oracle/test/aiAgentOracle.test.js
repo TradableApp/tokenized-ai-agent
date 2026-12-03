@@ -944,6 +944,8 @@ describe("aiAgentOracle", function () {
         waitArrived = resolve;
         if (waits.length > 0) resolve();
       });
+      // What the start itself alerted (the key publish on these stubs) is not under test here.
+      stubs["./alerting"].sendAlert.resetHistory();
       const { provider } = stubs["./contractUtility"].initializeOracle();
       provider.getBlockNumber.resetHistory();
       const errorLines = [];

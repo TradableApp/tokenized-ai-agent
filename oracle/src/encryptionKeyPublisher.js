@@ -9,7 +9,9 @@
  * where the proof is signed by the key itself (`decryptor.proveKey`).
  *
  *   check(): reads the key on chain and publishes this oracle's key when it differs. Never
- *            throws. Calls made while one runs share it.
+ *            throws. Calls made while one runs share it. Gives "lock-lost", and pages nothing,
+ *            when the transaction lock refuses because the process no longer holds its process
+ *            lock: the process is stopping.
  *   watch(): calls check() on a timer.
  *
  * A key that cannot be published does not stop the oracle or hold its answers: the oracle can
@@ -188,6 +190,11 @@ function createKeyPublisher({
 
       return await publish();
     } catch (error) {
+      // The process lock is gone and the process is stopping: not a failure to publish.
+      if (error?.name === "ProcessLockLostError") {
+        log.warn("[OracleKey] Not published: this process no longer holds the lock.");
+        return "lock-lost";
+      }
       const revert = revertOf(contract, error);
       if (revert?.name === "EncryptionKeyHeldByAnotherOracle") return heldByOther(revert.args[0]);
       if (revert?.name !== "InvalidEncryptionKey" && revert?.name !== "InvalidEncryptionKeyProof") {

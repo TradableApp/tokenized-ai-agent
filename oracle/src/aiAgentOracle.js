@@ -3530,29 +3530,41 @@ async function ensureOracleAuthorized() {
   try {
     const isLocalnet = NETWORK_NAME === "sapphire-localnet";
 
-    if (isLocalnet) {
-      // On localnet, we can send a direct transaction as we control the TEE simulation.
-      const tx = await contract.addOracle(signer.address, { gasLimit: 1000000 });
+    // Under the transaction mutex, as every other send, and with the lock asked right before.
+    await txMutex.runExclusive(async () => {
+      if (isLocalnet) {
+        // On localnet, we can send a direct transaction as we control the TEE simulation.
+        await requireLockBeforeSend();
+        const tx = await contract.addOracle(signer.address, { gasLimit: 1000000 });
 
-      await waitForReceipt(tx);
-    } else {
-      // On testnet/mainnet, the transaction must be signed by the ROFL TEE.
-      console.log("Populating addOracle transaction...");
-      const txUnsigned = await contract.addOracle.populateTransaction(signer.address);
+        await waitForReceipt(tx);
+      } else {
+        // On testnet/mainnet, the transaction must be signed by the ROFL TEE.
+        console.log("Populating addOracle transaction...");
+        const txUnsigned = await contract.addOracle.populateTransaction(signer.address);
 
-      const txParams = {
-        to: AI_AGENT_CONTRACT_ADDRESS,
-        gas: 2000000, // addOracle is a simple transaction, a fixed high limit is safe
-        value: 0,
-        data: txUnsigned.data,
-      };
+        const txParams = {
+          to: AI_AGENT_CONTRACT_ADDRESS,
+          gas: 2000000, // addOracle is a simple transaction, a fixed high limit is safe
+          value: 0,
+          data: txUnsigned.data,
+        };
 
-      const txHash = await submitTx(txParams);
-      console.log(`addOracle transaction submitted: ${txHash}`);
-    }
+        await requireLockBeforeSend();
+        const txHash = await submitTx(txParams);
+        console.log(`addOracle transaction submitted: ${txHash}`);
+      }
+    });
 
     console.log(`Successfully registered oracle address ${signer.address}`);
   } catch (err) {
+    // The process lock is gone: not a failed setup. The process is stopping (the loss handler
+    // ends it), so the start goes no further and alerts nothing.
+    if (err instanceof ProcessLockLostError) {
+      console.warn("[ProcessLock] Registration not sent: this process no longer holds the lock.");
+      await new Promise(() => {});
+    }
+
     const errorMessage = `FATAL: Failed to confirm oracle authorization for ${signer.address}. Error: ${describeError(err)}`;
 
     await sendAlert("CRITICAL: Oracle Setup Failed", errorMessage);
@@ -4206,16 +4218,26 @@ async function retryFailedJobs() {
  *
  * Not Promise.all: that rejects on the first failure while the other events are still being
  * answered, and the caller would rescan the range and start each of them a second time.
+ *
+ * A lost process lock is what the caller gets when one is among the failures: the process is
+ * stopping, and the caller stops quietly on it. Further lost-lock failures are not failures of
+ * their events and are neither logged nor reported.
  */
 async function settleBatch(tasks) {
   const results = await Promise.allSettled(tasks);
   const failures = results.filter((result) => result.status === "rejected");
-  // The caller gets the first failure; the others must not vanish with it.
-  for (const { reason } of failures.slice(1)) {
-    console.error(`[Batch] Another event of the same batch also failed: ${describeError(reason)}`);
-    Sentry.captureException(reason, { tags: { site: "settle_batch_secondary" } });
+  if (failures.length === 0) return;
+  const thrown =
+    failures.find(({ reason }) => reason instanceof ProcessLockLostError) ?? failures[0];
+  // The others must not vanish with the one the caller gets.
+  for (const failure of failures) {
+    if (failure === thrown || failure.reason instanceof ProcessLockLostError) continue;
+    console.error(
+      `[Batch] Another event of the same batch also failed: ${describeError(failure.reason)}`,
+    );
+    Sentry.captureException(failure.reason, { tags: { site: "settle_batch_secondary" } });
   }
-  if (failures.length > 0) throw failures[0].reason;
+  throw thrown.reason;
 }
 
 /**
@@ -4493,7 +4515,8 @@ async function dispatchEvent(event) {
  * Saves the cursor after every pass so progress survives periods of inactivity.
  *
  * The pass itself is in eventPoller.js; this is the loop around it. A pass never throws: a
- * failure comes back as a longer wait.
+ * failure comes back as a longer wait. Once the process lock is gone the pass answers null and
+ * the loop ends: the loss handler ends the process.
  * @param {number} startBlock - The block to start polling from.
  * @param {number} confirmationBlocks - How far below the head it reads (confirmationDepth.js).
  */
@@ -4508,6 +4531,7 @@ async function pollEvents(startBlock, confirmationBlocks) {
     confirmationBlocks,
     // Where a block is made only for a transaction, a depth above 0 waits for the next one.
     warnWhenHeld: isMinedOnDemand(NETWORK_NAME) && confirmationBlocks > 0,
+    holdsLock: lockHeld,
     getHead: () => provider.getBlockNumber(),
     roleReady: () => oracleRole.ready(),
     queryEvents: (fromBlock, toBlock) =>
@@ -4534,6 +4558,7 @@ async function pollEvents(startBlock, confirmationBlocks) {
 
   while (true) {
     const waitMs = await poller.tick();
+    if (waitMs === null) return;
     await pollSleep(waitMs);
   }
 }
@@ -4838,6 +4863,7 @@ module.exports = {
   flushDroppedRequestDigest,
   ensureOracleAuthorized,
   processPastEvents,
+  settleBatch,
   RECEIPT_WAIT_TIMEOUT_MS,
   retryFailedJobs,
   enqueueEventWork,
