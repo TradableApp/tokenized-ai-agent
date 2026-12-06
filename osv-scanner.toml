@@ -27,6 +27,11 @@ effectiveUntil = 2027-02-28
 reason = "glob 10.5.0, glob 13.0.7: fixed only in glob 14; the 10.x and 13.x lines required by mocha, hardhat-gas-reporter and solhint have no fix. Build and test tooling only; not part of the oracle image."
 
 [[IgnoredVulns]]
+id = "GHSA-c6wh-w8c3-cv3g"
+effectiveUntil = 2027-02-28
+reason = "glob 5.0.15, 7.1.7, 7.2.3, 8.1.0, 10.5.0, 13.0.7: fixed only in glob 14.0.6, and no earlier line has a fix. Required as ^5.0.15 by sc-istanbul and as ^7 by globby and shelljs (all under solidity-coverage), as ^8.1.0 by solidity-coverage's mocha 10, exactly as 7.1.7 by typechain, as ^10 by mocha 11 and hardhat-gas-reporter, and as ^13.0.6 by solhint. The advisory concerns an absolute ignore pattern that is dropped when the root or working directory path contains braces. Patterns come from this repository's own tooling. Build, test and lint tooling only; not part of the oracle image."
+
+[[IgnoredVulns]]
 id = "GHSA-qxr8-q827-836c"
 effectiveUntil = 2027-02-28
 reason = "glob 13.0.7: required as ^13.0.6 by solhint; fixed only in glob 14.0.6, and the 13.x line has no fix. The advisory concerns brace expansion of ignore patterns, which solhint takes from this repository's own lint command and settings. Lint tooling only; not part of the oracle image."

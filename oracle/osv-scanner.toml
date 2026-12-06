@@ -27,6 +27,11 @@ effectiveUntil = 2027-02-28
 reason = "glob 10.5.0, glob 13.0.7: fixed only in glob 14; the 10.x and 13.x lines required by @elizaos/core, mocha and nyc have no fix. The oracle passes no cancellation signal to glob."
 
 [[IgnoredVulns]]
+id = "GHSA-c6wh-w8c3-cv3g"
+effectiveUntil = 2027-02-28
+reason = "glob 7.2.3, 8.1.0, 10.5.0, 13.0.7: fixed only in glob 14.0.6, and no earlier line has a fix. The 7.x copy is required by nyc, test-exclude and rimraf 3 (under nyc and eslint) and the 10.x copy by mocha 11, none of which the image installs (it installs without dev dependencies); the 8.x copy is required as ^8 by protobufjs-cli under protons, a code generator that @autonomys/auto-dag-data declares and its built files never load; the 13.x copy is required as ^13 by @elizaos/core 1.7.2, whose built files never load it. The oracle's own code does not import glob. The advisory concerns an absolute ignore pattern that is dropped when the root or working directory path contains braces."
+
+[[IgnoredVulns]]
 id = "GHSA-qxr8-q827-836c"
 effectiveUntil = 2027-02-28
 reason = "glob 13.0.7: required as ^13 by @elizaos/core 1.7.2; fixed only in glob 14.0.6, and the 13.x line has no fix. Nothing in @elizaos/core's built files loads glob, and the oracle's own code does not import it."
