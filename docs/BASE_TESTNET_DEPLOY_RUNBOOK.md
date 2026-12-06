@@ -1475,6 +1475,7 @@ and waits for its one-hour refund.
 - [ ] Before the ownership handover, the oracle role is moved to the oracle's own address and the deploy wallet's removed, in the order in §1.1 (never the removal first).
 - [ ] Safe threshold and signer set confirmed; Tenderly simulation green before any batch is sent.
 - [ ] Wait one heartbeat interval before judging boot; read `machine show` → `net.oasis.error` before reading logs.
+- [ ] **The service's user is settled in `compose.base-mainnet.yaml`.** The key service socket refused the image's own user on the machine image of 2026-12-06 (boot lessons above). Either the mainnet file runs the service as on Base Sepolia, or a narrower way in (the socket's group, or an entrypoint that opens the socket and drops to the image's user) has been proven on a Base Sepolia machine first. The first boot's log must show the `[OracleKeys]` line.
 - [ ] Payload mirror: the production `<bucket>` applied via Cloud Build on promotion to `prod`; writer key minted and pasted single-line (§9); `payloadMirror.failed` stays 0 across the first heartbeat after the first answered prompt.
 
 ## Footguns

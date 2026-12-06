@@ -8,6 +8,9 @@ services:
     platform: linux/amd64
     entrypoint: /bin/sh -c 'node src/index.js'
     restart: on-failure
+    # Not settled, and to settle before the first deploy from this file: which user the service
+    # runs as. On the Base Sepolia deployment the image's own user was refused on the key service
+    # socket below and the service runs as 0:0 (compose.base-testnet.yaml).
     volumes:
       - /run/rofl-appd.sock:/run/rofl-appd.sock
     # The live reasoning stream (oracle/src/stream/streamServer.js), the only port this
