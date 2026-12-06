@@ -576,6 +576,18 @@ ciphertext only.
   certificate authority limits how many it issues for one name in a week, which would bound how
   often a testnet machine can be replaced under this name).
 
+  Measured on the first run with the name (2026-12-06, a mainnet medium machine): **the proxy
+  reads the name's records when the machine boots, not afterwards.** The machine booted before
+  the records were right, the certificate was never issued, and it stayed that way after the
+  records were corrected: the proxy answered no TLS handshake for the name (or for the machine's
+  own `p8787` name), and each failed attempt counted against the certificate authority's limit
+  on failed validations. One `oasis rofl machine restart` with the records resolving fixed it
+  (certificate issued, `/health` 200 within four minutes of the restart transaction). So the order
+  is: deploy, read the two values from `machine show`, create the records, wait until both
+  resolve from a public resolver, then restart the machine. An update and redeploy to the same
+  machine kept the same address. In a DNS provider's form whose host field is completed with
+  the domain, enter the host without the domain, or the record is made under a doubled name.
+
   Measured by the Phase 0 probe on a Sapphire **testnet** machine on 2026-11-25 (a `playground_short`
   machine, which is not the mainnet size; read again on a mainnet machine before launch): the
   proxy passes the event stream unbuffered and uncompressed (frames arrived a mean 75 ms after
@@ -1371,6 +1383,9 @@ mainnet run can check for it up front instead of rediscovering it.
 | A testnet machine stopped with `oasis rofl machine stop` never serves again after `machine restart`: `machine show` still says `accepted` with the same proxy URL and `Paid until`, the URL fails the TLS handshake and `machine logs` returns **404** (seen 2026-11-25, 18 min waited) | The stop command sent is a terminate: the rented machine is gone | Do not stop a testnet machine you still need. For a fresh machine remove the deployment's `machines:` block from `rofl.yaml` and deploy again |
 | A one-off test needs a ROFL app of its own | `oasis rofl create` stakes 100 TEST (100 ROSE on mainnet) | The stake comes back in full on `oasis rofl remove` (measured 2026-11-25: 157.998 TEST before, 152.954 after one 5 TEST hour and gas). Reusing an existing app instead overwrites that app's enclave policy on chain, which then needs a `rofl update` to put back |
 | A long-lived response through the ROFL proxy ends after about 30 s (`UND_ERR_SOCKET`, curl exit 18) | The proxy on the testnet provider closes every connection 30.3 to 30.5 s after it opens, with frames every 0.5 s or with none; the same server held 75 s locally (measured 2026-11-25; not yet measured on a mainnet machine) | The stream server must end each connection itself in under 30 s and the reader reconnect from its cursor: set `STREAM_MAX_CONN_MS` below 30000 wherever its default is higher (the settings list in section 5.1 gives the default of the code you deploy). The proxy speaks HTTP/1.1 and does not buffer or compress |
+| The oracle logs `connect EACCES /run/rofl-appd.sock` at boot and no `[OracleKeys]` line; it never has a signer (seen 2026-12-06 on a mainnet medium machine) | The key service socket on the machine belongs to root, and the image's own user (`node`) is refused on it | The Base Sepolia compose files run the oracle as `user: "0:0"`. Check the first boot's log for the `[OracleKeys]` line before anything else, and settle the same for `compose.base-mainnet.yaml` before the first mainnet deploy |
+| The stream's custom name fails the TLS handshake although its DNS records are right | The proxy read the records at boot, when they were missing or wrong (section 5.1) | Restart the machine once both records resolve; do not keep retrying, each failure counts against the certificate authority's limit |
+| The first prompt after the oracle role is granted takes minutes (252 s on 2026-12-06) | The oracle only starts answering once it holds the role, and it first scans from its start block in the provider's log range (10 blocks a request on the free tier: about 21,000 blocks took 4.5 minutes) | Expected. Give the first smoke a long timeout and time the oracle on a later prompt (49 to 70 s in the run that followed) |
 
 ### Admin operations and the Safe
 
