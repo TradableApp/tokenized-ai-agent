@@ -42,6 +42,11 @@ effectiveUntil = 2027-02-28
 reason = "glob 13.0.7: required as ^13 by @elizaos/core; fixed only in glob 14. The plugin passes no cancellation signal to glob."
 
 [[IgnoredVulns]]
+id = "GHSA-c6wh-w8c3-cv3g"
+effectiveUntil = 2027-02-28
+reason = "glob 13.0.7: required as ^13 by @elizaos/core 1.7.2; fixed only in glob 14.0.6, and the 13.x line has no fix. Nothing in @elizaos/core's built files loads glob, and the plugin does not import it. The advisory concerns an absolute ignore pattern that is dropped when the root or working directory path contains braces."
+
+[[IgnoredVulns]]
 id = "GHSA-qxr8-q827-836c"
 effectiveUntil = 2027-02-28
 reason = "glob 13.0.7: required as ^13 by @elizaos/core 1.7.2; fixed only in glob 14.0.6, and the 13.x line has no fix. Nothing in @elizaos/core's built files loads glob, and the plugin does not import it."
@@ -113,6 +118,11 @@ reason = "tar 7.5.24: required as ^7.5.1 by the @elizaos/cli dev dependency; fix
 
 [[IgnoredVulns]]
 id = "GHSA-7c32-79xj-j3jp"
+effectiveUntil = 2027-02-28
+reason = "tar 7.5.24: required as ^7.5.1 by the @elizaos/cli dev dependency; fixed only in tar 8.x, outside that range. The CLI's built files never load tar, and it is not in the bundled plugin dist (the image build removes the plugin's node_modules)."
+
+[[IgnoredVulns]]
+id = "GHSA-9239-v992-p74f"
 effectiveUntil = 2027-02-28
 reason = "tar 7.5.24: required as ^7.5.1 by the @elizaos/cli dev dependency; fixed only in tar 8.x, outside that range. The CLI's built files never load tar, and it is not in the bundled plugin dist (the image build removes the plugin's node_modules)."
 
