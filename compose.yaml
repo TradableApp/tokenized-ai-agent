@@ -2,11 +2,15 @@ services:
   oracle:
     build:
       dockerfile: ./Dockerfile.oracle
+    # image-built-from: 00c502f6b59ec1dfa1a5a72254b5c00e6e89c518
     # pinned from :base-testnet
-    image: ghcr.io/tradableapp/tokenized-ai-agent@sha256:61a1365bb6a4093c94eaa352e7332e5ef2284ff86a1f1650c8e450b9aa93d1de
+    image: ghcr.io/tradableapp/tokenized-ai-agent@sha256:7f3c86298d591c0055ca51c68777757c921e73184dbf4b9d83ac2ccdbb4ee05d
     platform: linux/amd64
     entrypoint: /bin/sh -c 'node src/index.js'
     restart: on-failure
+    # The ROFL key service socket is root's on the machine, and the image's own user (node) is
+    # refused on it (connect EACCES), so the oracle would never get its keys.
+    user: "0:0"
     volumes:
       - /run/rofl-appd.sock:/run/rofl-appd.sock
     # The live reasoning stream (oracle/src/stream/streamServer.js), the only port this
@@ -24,7 +28,6 @@ services:
       # Source: oracle/.env.oracle{,.base-testnet}  ·  regenerated on every rofl:set:base-testnet.
       # 🔒 On-chain ROFL secrets (injected at runtime):
       # =============================================================================
-      - PRIVATE_KEY=${PRIVATE_KEY:-}
       - IRYS_PAYMENT_PRIVATE_KEY=${IRYS_PAYMENT_PRIVATE_KEY:-}
       - AUTONOMYS_API_KEY=${AUTONOMYS_API_KEY:-}
       - CHAIN_GPT_API_KEY=${CHAIN_GPT_API_KEY:-}
@@ -44,10 +47,9 @@ services:
       # === 📄 ORC BUNDLE CONFIGURATION (PLAINTEXT) ===
       # =============================================================================
       - NETWORK_NAME=baseSepolia
-      - PUBLIC_KEY=0x0416f5d18e33f98511a465603133837e3ec99c7f3a9ecc8beade30d520753317d54edbf421d412b673c36639fc9147e54e3150b4499eb344efdb2ac04dab952f9f
-      - TOKEN_CONTRACT_ADDRESS=0xD77FF82e661C3838a59ea78bbF31F8c4c2BD8A80
-      - AI_AGENT_CONTRACT_ADDRESS=0x4a0C7e5807f9174499a8F56F2C69c61b39a4c64D
-      - AI_AGENT_ESCROW_CONTRACT_ADDRESS=0x36ec08471F2b995024967204D7542713cFaf5Fa4
+      - TOKEN_CONTRACT_ADDRESS=0xDd6d91cDa2d292b71cB86bDA10ebcB11C410932E
+      - AI_AGENT_CONTRACT_ADDRESS=0x43bc6435E9EF893a6fa947e46cf7243cFaa1ed2e
+      - AI_AGENT_ESCROW_CONTRACT_ADDRESS=0xdC85acFE18B37510A27FE8c6980d9151A3B90Cc6
       - IRYS_NETWORK=devnet
       - IRYS_PAYMENT_RPC_URL=https://sepolia.base.org
       - IRYS_BALANCE_ALERT_THRESHOLD=0.02
@@ -79,6 +81,8 @@ services:
       - CMC_ENABLED=false
       - CFGI_ENABLED=false
       - PAYLOAD_MIRROR_BUCKET=tradable-app-garrick-senseai-payloads
+      - STREAM_ENABLED=true
+      - STORAGE_PROVIDER=autonomys-only
       - BASE_MAINNET_RPC=https://mainnet.base.org
       - SAPPHIRE_MAINNET_RPC=https://sapphire.oasis.io
       - SAPPHIRE_TESTNET_RPC=https://testnet.sapphire.oasis.io
