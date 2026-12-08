@@ -17,9 +17,34 @@ const PACKAGE_NAME = "@coingecko/coingecko-mcp";
 const PINNED_VERSION = "2.5.0";
 const INSTALLED_PACKAGE = path.join(ORACLE_ROOT, "node_modules", ...PACKAGE_NAME.split("/"));
 
+// What the tool catalogue may cost, in characters of tool descriptions. The framework's MCP plugin
+// writes every offered tool's name and whole description into every prompt it composes, so this
+// is paid on each model call a user's prompt makes.
+//
+// Measured with a real `tools/list` over stdio against 2.5.0, started with `--no-tools=docs` only:
+// 49 tools, 131,108 characters of descriptions (132,871 as the plugin's `- **name**: description`
+// lines). A fifth of that is 131,108 / 5 = 26,221.6; the budget is that, rounded down to 26,000.
+// The list kept today measures 19,793 (15% of the whole).
+const CATALOGUE_BUDGET_CHARS = 26000;
+
 function loadLaunchSettings() {
   // Loaded inside each test so a missing module fails that test, not the whole file.
   return require("../src/elizaos/coingeckoToolServer").coingeckoToolServer;
+}
+
+function loadOfferedTools() {
+  return require("../src/elizaos/coingeckoToolServer").OFFERED_TOOLS;
+}
+
+// The package's own list of the tools it can offer, read from its files rather than from a started
+// server: the server offers only what it is asked for, so it cannot say what else there is.
+function packageTools() {
+  const { endpoints } = require(path.join(INSTALLED_PACKAGE, "tools.js"));
+  return new Map(endpoints.map(({ tool }) => [tool.name, tool]));
+}
+
+function descriptionChars(tools) {
+  return tools.reduce((sum, tool) => sum + (tool.description || "").length, 0);
 }
 
 function loadCharacter() {
@@ -31,7 +56,7 @@ function isInsideInstalledPackage(file) {
   return fs.realpathSync(file).startsWith(fs.realpathSync(INSTALLED_PACKAGE) + path.sep);
 }
 
-async function listToolNames(settings) {
+async function listTools(settings) {
   const transport = new StdioClientTransport({
     command: settings.command,
     args: settings.args,
@@ -48,7 +73,7 @@ async function listToolNames(settings) {
   try {
     await client.connect(transport);
     const { tools } = await client.listTools();
-    return tools.map((tool) => tool.name);
+    return tools;
   } catch (error) {
     // "Connection closed" alone says nothing; what the server printed says why.
     error.message = `${error.message}\n--- tool server stderr ---\n${serverErrors}`;
@@ -85,10 +110,27 @@ describe("the market-data tool server", function () {
       );
     });
 
-    it("passes one option only, the one that turns the documentation search off", function () {
+    // The documentation search off, then one include per tool kept. With any include the server
+    // offers only the tools named, and a name it does not know stops it rather than being skipped.
+    it("turns the documentation search off and names each tool it offers", function () {
       const [, ...options] = loadLaunchSettings()({}).args;
 
-      expect(options).to.deep.equal(["--no-tools=docs"]);
+      expect(options).to.deep.equal([
+        "--no-tools=docs",
+        ...loadOfferedTools().map((name) => `--tool=${name}`),
+      ]);
+    });
+
+    // `--tools=code` would send the model's code and the key to a third party; `--tools=dynamic`
+    // and `--tools=all` replace the named list with every tool. Client presets and capabilities
+    // rewrite the tools' schemas and names.
+    it("passes nothing that turns on a kind of tool or rewrites the tools", function () {
+      const [, ...options] = loadLaunchSettings()({}).args;
+      const others = options.filter(
+        (option) => option !== "--no-tools=docs" && !/^--tool=get_[a-z_]+$/.test(option),
+      );
+
+      expect(others).to.deep.equal([]);
     });
 
     it("uses the pro environment when a key is set", function () {
@@ -122,6 +164,34 @@ describe("the market-data tool server", function () {
         "COINGECKO_ENVIRONMENT",
         "COINGECKO_PRO_API_KEY",
       ]);
+    });
+  });
+
+  describe("the tools offered", function () {
+    it("are a non-empty list with no name twice", function () {
+      const offered = loadOfferedTools();
+
+      expect(offered).to.be.an("array").that.is.not.empty;
+      expect(new Set(offered).size).to.equal(offered.length);
+    });
+
+    // A release that renames or drops one fails here, rather than the server refusing to list
+    // any tool on a run day.
+    it("are each a tool the installed package has", function () {
+      const known = packageTools();
+
+      expect(loadOfferedTools().filter((name) => !known.has(name))).to.deep.equal([]);
+    });
+
+    it("include every tool the watch expects of the server", function () {
+      expect(loadOfferedTools()).to.include.members([...MARKET_DATA_TOOLS.coingecko_mcp_local]);
+    });
+
+    it("are described in fewer characters than the budget", function () {
+      const known = packageTools();
+      const chars = descriptionChars(loadOfferedTools().map((name) => known.get(name)));
+
+      expect(chars).to.be.below(CATALOGUE_BUDGET_CHARS);
     });
   });
 
@@ -164,9 +234,20 @@ describe("the market-data tool server", function () {
   describe("started from the installed package", function () {
     this.timeout(30000);
 
+    let tools;
     let names;
     before(async function () {
-      names = await listToolNames(loadLaunchSettings()({}));
+      tools = await listTools(loadLaunchSettings()({}));
+      names = tools.map((tool) => tool.name);
+    });
+
+    it("offers exactly the tools named, and no other", function () {
+      expect([...names].sort()).to.deep.equal([...loadOfferedTools()].sort());
+    });
+
+    // What the prompts are given, measured on the running server rather than the package's files.
+    it("offers a catalogue described in fewer characters than the budget", function () {
+      expect(descriptionChars(tools)).to.be.below(CATALOGUE_BUDGET_CHARS);
     });
 
     it("offers the fixed market-data tools", function () {
