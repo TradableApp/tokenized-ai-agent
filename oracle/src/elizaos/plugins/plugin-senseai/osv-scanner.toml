@@ -37,11 +37,6 @@ effectiveUntil = 2027-02-28
 reason = "esbuild 0.18.20: pinned to ~0.18.20 by @esbuild-kit/core-utils under drizzle-kit, which the @elizaos/cli dev dependency brings in; fixed in 0.25.0. The advisory concerns esbuild's development server; the plugin is built with Bun."
 
 [[IgnoredVulns]]
-id = "GHSA-3g3m-2fjr-6pw4"
-effectiveUntil = 2027-02-28
-reason = "glob 13.0.7: required as ^13 by @elizaos/core; fixed only in glob 14. The plugin passes no cancellation signal to glob."
-
-[[IgnoredVulns]]
 id = "GHSA-c6wh-w8c3-cv3g"
 effectiveUntil = 2027-02-28
 reason = "glob 13.0.7: required as ^13 by @elizaos/core 1.7.2; fixed only in glob 14.0.6, and the 13.x line has no fix. Nothing in @elizaos/core's built files loads glob, and the plugin does not import it. The advisory concerns an absolute ignore pattern that is dropped when the root or working directory path contains braces."
@@ -97,6 +92,11 @@ effectiveUntil = 2027-02-28
 reason = "tar 7.5.24: required as ^7.5.1 by the @elizaos/cli dev dependency; fixed only in tar 8.x, outside that range. The CLI's built files never load tar, and it is not in the bundled plugin dist (the image build removes the plugin's node_modules)."
 
 [[IgnoredVulns]]
+id = "GHSA-343g-5v7x-x325"
+effectiveUntil = 2027-02-28
+reason = "tar 7.5.24: required as ^7.5.1 by the @elizaos/cli dev dependency; fixed only in tar 8.0.0, outside that range, and no 7.x release has a fix. The CLI's built files never load tar, and it is not in the bundled plugin dist (the image build removes the plugin's node_modules). The advisory concerns the asynchronous extractor exhausting the heap on an archive whose link entry has a deeply nested link path carried in a long-linkpath meta entry; nothing here extracts an archive with tar."
+
+[[IgnoredVulns]]
 id = "GHSA-3wwj-8j6r-q339"
 effectiveUntil = 2027-02-28
 reason = "tar 7.5.24: required as ^7.5.1 by the @elizaos/cli dev dependency; fixed only in tar 8.x, outside that range. The CLI's built files never load tar, and it is not in the bundled plugin dist (the image build removes the plugin's node_modules)."
@@ -105,6 +105,11 @@ reason = "tar 7.5.24: required as ^7.5.1 by the @elizaos/cli dev dependency; fix
 id = "GHSA-4pf9-5fpx-xmr6"
 effectiveUntil = 2027-02-28
 reason = "tar 7.5.24: required as ^7.5.1 by the @elizaos/cli dev dependency; fixed only in tar 8.x, outside that range. The CLI's built files never load tar, and it is not in the bundled plugin dist (the image build removes the plugin's node_modules)."
+
+[[IgnoredVulns]]
+id = "GHSA-5qxq-cgm8-6j7r"
+effectiveUntil = 2027-02-28
+reason = "tar 7.5.24: required as ^7.5.1 by the @elizaos/cli dev dependency; fixed only in tar 8.0.0, outside that range, and no 7.x release has a fix. The CLI's built files never load tar, and it is not in the bundled plugin dist (the image build removes the plugin's node_modules). The advisory concerns the asynchronous extractor exhausting the heap on an archive whose symbolic or hard link has a deeply nested link path; nothing here extracts an archive with tar."
 
 [[IgnoredVulns]]
 id = "GHSA-6wwr-g865-f46r"
