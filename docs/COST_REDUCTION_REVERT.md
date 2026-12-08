@@ -250,7 +250,7 @@ COINGECKO_ENVIRONMENT: process.env.COINGECKO_API_KEY ? "pro" : "demo",
 ```
 
 In the oracle the same two names are the environment of the CoinGecko tool server it starts,
-filled from `COINGECKO_API_KEY` (`oracle/src/elizaos/coingeckoToolServer.js:104-113`).
+filled from `COINGECKO_API_KEY` (`oracle/src/elizaos/coingeckoToolServer.js:107-116`).
 
 **`COINGECKO_PRO_API_KEY` is NOT an env var you set — setting it changes nothing at runtime.** The
 snippet above is the trap: `COINGECKO_PRO_API_KEY` is the name of the *ElizaOS setting*, and it is
@@ -270,7 +270,7 @@ populated from `process.env.COINGECKO_API_KEY`. **No code path that runs** reads
 
 That code does not run. It is almost certainly why the env var was set in the first place: the
 plugin was replaced with the MCP approach, the check was commented out, and the env entry
-survived. Recorded so a reader tracing only `coingeckoToolServer.js:111` does not conclude they have missed a
+survived. Recorded so a reader tracing only `coingeckoToolServer.js:114` does not conclude they have missed a
 consumer — and so the var is not re-added if anyone un-comments that loader, which would need only
 `COINGECKO_API_KEY` anyway.
 

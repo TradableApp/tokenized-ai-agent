@@ -63,7 +63,7 @@ const OFFERED_TOOLS = Object.freeze([
 ]);
 
 // A tool name as the package spells them: no space, no other option's syntax.
-const TOOL_NAME = /^get_[a-z_]+$/;
+const TOOL_NAME = /^get_[a-z][a-z_]*$/;
 
 /**
  * Refuses a list that would not name the tools offered: the server reads no `--tool` as "offer
@@ -82,6 +82,9 @@ function checkOfferedTools(list) {
     throw new Error(
       `The CoinGecko tool list holds a value that is not a tool name (${bad.length} in all).`,
     );
+  }
+  if (new Set(list).size !== list.length) {
+    throw new Error("The CoinGecko tool list names a tool more than once.");
   }
 }
 
