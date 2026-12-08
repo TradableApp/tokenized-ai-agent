@@ -210,6 +210,8 @@ describe("the market-data tool server", function () {
         ["a blank name", ["get_simple_price", "   "]],
         ["a name that is not text", ["get_simple_price", 42]],
         ["a name with space around it", [" get_simple_price"]],
+        ["a name of underscores only", ["get__"]],
+        ["a name twice", ["get_simple_price", "get_global", "get_simple_price"]],
         ["a list that is not an array", "get_simple_price"],
       ]) {
         it(`refuses ${what}`, function () {
