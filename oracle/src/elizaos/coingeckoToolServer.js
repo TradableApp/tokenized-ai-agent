@@ -27,15 +27,18 @@ const SERVER_ENTRY = require.resolve("@coingecko/coingecko-mcp");
 /**
  * The tools the server offers, one line each, so one can be added or removed on its own.
  *
- * Each is a read from CoinGecko. A name the installed release does not have stops the server from
- * listing any tool (the watch then raises its alert), never a silent fallback to every tool. The
- * test holds each name to the installed package and the whole list's descriptions to a budget.
+ * Each is a read from CoinGecko. A name the installed release does not have makes the server exit
+ * before it offers any tool (the watch then raises its alert). With no tool named the server would
+ * offer every tool, so an empty list, or a name that is not a plain tool name, is refused below
+ * when this module loads, and the oracle stops at start-up. The test holds each name to the
+ * installed package and the whole list's descriptions to a budget.
  *
  * Left out, with their reasons: on-chain and DEX tools (pools, tokens on a network, trades,
  * holders; nothing in the oracle's prompts or actions asks for them), exchanges, NFTs, public
- * treasuries, categories, the full coin and platform lists (whole lists, each a large answer;
- * `get_search` finds an id), OHLC and a single day's history (the market chart covers a range),
- * top gainers and losers, contract-address lookups, and token prices by contract.
+ * treasuries, the full coin and platform lists and the supported currencies (whole lists, each a
+ * large answer; `get_search` finds an id), OHLC, a single day's history and the chart by contract
+ * address (the market chart covers a range), top gainers and losers, and token prices by contract
+ * address (`get_coins_contract` gives a coin's market data from its address).
  */
 const OFFERED_TOOLS = Object.freeze([
   // The current price of one or more coins by id, in any currency: the most asked question.
@@ -44,15 +47,45 @@ const OFFERED_TOOLS = Object.freeze([
   "get_coins_markets",
   // One coin's page: market data (ATH, supply, change) and what the project is.
   "get_id_coins",
+  // The same page found by a token's contract address, which users paste instead of a name.
+  "get_coins_contract",
   // A coin's price, market cap and volume over a time range: history and trend questions.
   "get_range_coins_market_chart",
   // Finds a coin's id from its name or symbol, which the other tools take.
   "get_search",
+  // The list of categories (AI, layer 2, meme...), whose ids `get_coins_markets` takes to rank a
+  // category's coins.
+  "get_list_coins_categories",
   // The coins, NFTs and categories trending on CoinGecko now: sentiment questions.
   "get_search_trending",
   // Total market cap, volume and dominance: questions about the market as a whole.
   "get_global",
 ]);
+
+// A tool name as the package spells them: no space, no other option's syntax.
+const TOOL_NAME = /^get_[a-z_]+$/;
+
+/**
+ * Refuses a list that would not name the tools offered: the server reads no `--tool` as "offer
+ * every tool".
+ *
+ * @param {unknown} list
+ */
+function checkOfferedTools(list) {
+  if (!Array.isArray(list) || list.length === 0) {
+    throw new Error(
+      "The CoinGecko tool list is empty or not a list: the server would offer every tool.",
+    );
+  }
+  const bad = list.filter((name) => typeof name !== "string" || !TOOL_NAME.test(name));
+  if (bad.length > 0) {
+    throw new Error(
+      `The CoinGecko tool list holds a value that is not a tool name (${bad.length} in all).`,
+    );
+  }
+}
+
+checkOfferedTools(OFFERED_TOOLS);
 
 // The `=` is needed: with a space the server fails to start.
 const SERVER_OPTIONS = ["--no-tools=docs", ...OFFERED_TOOLS.map((name) => `--tool=${name}`)];
@@ -82,4 +115,4 @@ function coingeckoToolServer(env) {
   };
 }
 
-module.exports = { coingeckoToolServer, OFFERED_TOOLS };
+module.exports = { coingeckoToolServer, OFFERED_TOOLS, checkOfferedTools };
