@@ -24,7 +24,7 @@ const INSTALLED_PACKAGE = path.join(ORACLE_ROOT, "node_modules", ...PACKAGE_NAME
 // Measured with a real `tools/list` over stdio against 2.5.0, started with `--no-tools=docs` only:
 // 49 tools, 131,108 characters of descriptions (132,871 as the plugin's `- **name**: description`
 // lines). A fifth of that is 131,108 / 5 = 26,221.6; the budget is that, rounded down to 26,000.
-// The list kept today measures 19,793 (15% of the whole).
+// The nine tools kept today measure 20,683 (16% of the whole).
 const CATALOGUE_BUDGET_CHARS = 26000;
 
 function loadLaunchSettings() {
@@ -34,6 +34,10 @@ function loadLaunchSettings() {
 
 function loadOfferedTools() {
   return require("../src/elizaos/coingeckoToolServer").OFFERED_TOOLS;
+}
+
+function loadListCheck() {
+  return require("../src/elizaos/coingeckoToolServer").checkOfferedTools;
 }
 
 // The package's own list of the tools it can offer, read from its files rather than from a started
@@ -121,9 +125,10 @@ describe("the market-data tool server", function () {
       ]);
     });
 
-    // `--tools=code` would send the model's code and the key to a third party; `--tools=dynamic`
-    // and `--tools=all` replace the named list with every tool. Client presets and capabilities
-    // rewrite the tools' schemas and names.
+    // `--tools=dynamic` replaces the named list with tools that call any endpoint. `--tools=code`
+    // and `--tools=all` are ignored by 2.5.0 while tools are named, but would matter in another
+    // release (the code tool sends the model's code and the key to a third party). Client presets
+    // and capabilities rewrite the tools' schemas and names.
     it("passes nothing that turns on a kind of tool or rewrites the tools", function () {
       const [, ...options] = loadLaunchSettings()({}).args;
       const others = options.filter(
@@ -183,15 +188,48 @@ describe("the market-data tool server", function () {
       expect(loadOfferedTools().filter((name) => !known.has(name))).to.deep.equal([]);
     });
 
+    // Users paste a token's contract address, and ask for the top coins of a category, whose id
+    // `get_coins_markets` takes from this list.
+    it("include a lookup by contract address and the list of categories", function () {
+      expect(loadOfferedTools()).to.include.members([
+        "get_coins_contract",
+        "get_list_coins_categories",
+      ]);
+    });
+
+    // With no tool named the server offers every tool, so the list is checked when the module
+    // loads and the oracle stops at start-up rather than run with the whole catalogue.
+    describe("the check made when the module loads", function () {
+      it("accepts the list kept", function () {
+        expect(() => loadListCheck()(loadOfferedTools())).to.not.throw();
+      });
+
+      for (const [what, list] of [
+        ["an empty list", []],
+        ["an empty name", ["get_simple_price", ""]],
+        ["a blank name", ["get_simple_price", "   "]],
+        ["a name that is not text", ["get_simple_price", 42]],
+        ["a name with space around it", [" get_simple_price"]],
+        ["a list that is not an array", "get_simple_price"],
+      ]) {
+        it(`refuses ${what}`, function () {
+          expect(() => loadListCheck()(list)).to.throw(/CoinGecko tool list/);
+        });
+      }
+    });
+
     it("include every tool the watch expects of the server", function () {
       expect(loadOfferedTools()).to.include.members([...MARKET_DATA_TOOLS.coingecko_mcp_local]);
     });
 
     it("are described in fewer characters than the budget", function () {
       const known = packageTools();
-      const chars = descriptionChars(loadOfferedTools().map((name) => known.get(name)));
+      const offered = loadOfferedTools();
+      const found = offered.map((name) => known.get(name)).filter(Boolean);
 
-      expect(chars).to.be.below(CATALOGUE_BUDGET_CHARS);
+      // An unknown name is reported here as a failed assertion, not a TypeError.
+      expect(found.length, "tools the package has").to.equal(offered.length);
+      expect(descriptionChars(found)).to.be.below(CATALOGUE_BUDGET_CHARS);
     });
   });
 
