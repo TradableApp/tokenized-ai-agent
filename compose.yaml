@@ -2,9 +2,9 @@ services:
   oracle:
     build:
       dockerfile: ./Dockerfile.oracle
-    # image-built-from: 00c502f6b59ec1dfa1a5a72254b5c00e6e89c518
+    # image-built-from: df0a5a6d6a7e24ff12bc8339fc5a80a563f38f79
     # pinned from :base-testnet
-    image: ghcr.io/tradableapp/tokenized-ai-agent@sha256:7f3c86298d591c0055ca51c68777757c921e73184dbf4b9d83ac2ccdbb4ee05d
+    image: ghcr.io/tradableapp/tokenized-ai-agent@sha256:cf2fbc4360cbac817082096102121207846ee8c54c29849996de161f0fa80ccf
     platform: linux/amd64
     entrypoint: /bin/sh -c 'node src/index.js'
     restart: on-failure
@@ -61,13 +61,13 @@ services:
       - TRADABLE_ASSISTANT_URL=https://tradableassistant-kadkjrl2wa-uc.a.run.app
       - EVENT_BATCH_SIZE=10
       - PGLITE_DATA_DIR=./.eliza/.elizadb
-      - GOOGLE_SMALL_MODEL=gemini-3.5-flash-lite
-      - GOOGLE_LARGE_MODEL=gemini-3.8-flash
-      - GOOGLE_IMAGE_MODEL=gemini-3.5-flash-lite
+      - GOOGLE_SMALL_MODEL=gemini-2.5-flash-lite
+      - GOOGLE_LARGE_MODEL=gemini-2.5-flash-lite
+      - GOOGLE_IMAGE_MODEL=gemini-2.5-flash-lite
       - GOOGLE_EMBEDDING_MODEL=gemini-embedding-001
-      - SMALL_MODEL=gemini-3.5-flash-lite
-      - LARGE_MODEL=gemini-3.8-flash
-      - IMAGE_MODEL=gemini-3.5-flash-lite
+      - SMALL_MODEL=gemini-2.5-flash-lite
+      - LARGE_MODEL=gemini-2.5-flash-lite
+      - IMAGE_MODEL=gemini-2.5-flash-lite
       - TEXT_EMBEDDING_MODEL=gemini-embedding-001
       - EMBEDDING_PROVIDER=google
       - EMBEDDING_DIMENSION=3072
