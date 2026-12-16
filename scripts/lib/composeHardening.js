@@ -182,6 +182,8 @@ function serviceRefusals(svc, fallback) {
     const refusal = tmpfsRefusal(svc.tmpfs);
     if (refusal) why.push(refusal);
   }
+  // The rule limits what is mounted; it does not require the socket. A service with no volumes:
+  // passes here, and an oracle started without the socket cannot reach the key service.
   if ("volumes" in svc && !sameList(svc.volumes, [SOCKET_VOLUME])) {
     why.push(`volumes must be exactly [${SOCKET_VOLUME}] — nothing else of the machine is mounted (it is ${show(svc.volumes)})`);
   }

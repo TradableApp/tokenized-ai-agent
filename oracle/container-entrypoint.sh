@@ -162,6 +162,9 @@ EOF
     groups_want="$s_gid"
     done_line="key service socket $SOCKET ($was): its group can write it; joining group $s_gid, nothing changed on the socket"
   else
+    # Root changes the mode of a file it owns. Of another owner's it cannot: that takes FOWNER,
+    # which the compose file does not add back. So such a socket is left as it is, group included.
+    [ "$s_uid" = 0 ] || fail "key service socket $SOCKET ($was) is not root's and the oracle's user cannot write it; its mode cannot be changed here, so nothing was changed and the oracle is not started"
     "$CHGRP" "$gid" "$SOCKET" || fail "could not give the key service socket the oracle's group; not started"
     "$CHMOD" g+w "$SOCKET" || fail "could not give the key service socket group write; not started"
     done_line="key service socket $SOCKET ($was): group set to $gid and group write added, mode now $(printf '%04o' $((mode | 0020)))"

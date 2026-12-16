@@ -702,8 +702,9 @@ only a machine shows is below.
    start: any line naming one of these paths with `not found` means the image differs.
 5. **The chgrp and chmod without CAP_DAC_OVERRIDE or CAP_FOWNER.** Root changes the socket's
    group with CAP_CHOWN and its mode as the socket's owner. If the socket is not root's
-   (`owner U` other than 0) and its group must change, the chmod is refused and the line is
-   `could not give the key service socket group write`: take the fallback.
+   (`owner U` other than 0) and the oracle's user cannot already write it, root cannot change its
+   mode, so the entrypoint changes nothing and stops with a line that says the socket
+   `is not root's`: take the fallback.
 6. **No tight restart loop.** Podman restarts an `on-failure` container at once and without limit
    (podman v5.4.1, `shouldRestart` and `handleRestartPolicy` in `libpod/container_internal.go`).
    The entrypoint pauses 30 s before each failing exit, so a lasting fault shows one failure line
