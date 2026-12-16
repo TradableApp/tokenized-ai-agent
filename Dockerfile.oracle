@@ -78,7 +78,18 @@ COPY --from=builder --chown=node:node /app/oracle/package.json ./package.json
 # the agent EACCES's on `mkdir ./.eliza/.elizadb` at first boot.
 RUN chown node:node /app/oracle
 
+# The image's default user stays `node`, so a run that skips the compose file (`docker run`, an
+# old compose with its own entrypoint) is never root: it fails closed on the key service socket.
+# The ROFL compose files start the entrypoint as root (`user: "0:0"`, required by
+# scripts/rofl-preflight.sh): the socket, bind-mounted from the machine, is root's and refuses
+# `node`, so the entrypoint first lets `node` reach it (oracle/container-entrypoint.sh says how),
+# then runs the command through setpriv as `node`, with no capability in any set and no new
+# privileges. Started as `node`, it runs the command as it is.
+COPY --chmod=0755 ./oracle/container-entrypoint.sh /usr/local/bin/oracle-entrypoint
+
 USER node
+
+ENTRYPOINT ["/usr/local/bin/oracle-entrypoint"]
 
 # The commit the image is built from, and the oracle names its Sentry release after it
 # (oracle/src/sentryInit.js). The image:build:* scripts and scripts/release-mainnet.sh pass it,

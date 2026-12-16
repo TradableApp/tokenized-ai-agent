@@ -55,6 +55,7 @@ COMPOSE_FILE="${1:?usage: rofl-preflight.sh <compose-file>}"
 . "$(dirname "$0")/rofl-image-refs.sh"
 . "$(dirname "$0")/rofl-image-source.sh"
 . "$(dirname "$0")/rofl-env-sections.sh"
+. "$(dirname "$0")/rofl-container-hardening.sh"
 failures=""
 
 # IMAGES PINNED BY DIGEST. The bundle measures this file, not the image it names, so the enclave
@@ -120,6 +121,38 @@ if [ -n "$built_from_refusal" ]; then
   esac
   echo "   then commit the compose file. No bundle was built."
   exit 1
+fi
+
+# THE ORACLE RUNS HARDENED. The image's own user is `node`; its entrypoint starts as root only to
+# reach the key service socket and drops to `node` for good. The compose file starts it as root
+# (`user: "0:0"`), must not bypass it (`entrypoint:`), and must keep root's reach small before the
+# drop: every capability dropped but the four the entrypoint uses, no new privileges, a read-only
+# root filesystem, nothing of the machine mounted but the socket, no key outside the rule's
+# allow-list, and no service but the oracle's image (the only one whose entrypoint drops root).
+# The file is read as YAML (scripts/lib/composeHardening.js). The recorded root
+# fallback is allowed and named on the ✅ line. A file the rule cannot read is a refusal, never a pass.
+hardening=""
+if ! hardening="$(rofl_hardening_refusals "$COMPOSE_FILE")"; then
+  hardening=$'\037could not read the services and their settings'
+fi
+if [ -n "$hardening" ]; then
+  echo "❌ Preflight: '$COMPOSE_FILE' does not run the oracle as the image's entrypoint expects — refusing to build an ORC bundle."
+  while IFS=$'\037' read -r service why; do
+    if [ -n "$service" ]; then
+      echo "  ✗ service '$service' $why"
+    else
+      echo "  ✗ $why"
+    fi
+  done <<< "$hardening"
+  echo "   Each service sets user: \"0:0\" and no entrypoint:, cap_drop [ALL], at most cap_add CHOWN, SETUID,"
+  echo "   SETGID, SETPCAP, security_opt [no-new-privileges:true], read_only: true, and no key outside the"
+  echo "   allow-list in scripts/lib/composeHardening.js (see the Docker section of CLAUDE.md). This file"
+  echo "   is not regenerated: edit it, then commit it. No bundle was built."
+  exit 1
+fi
+runs_as_root_note=""
+if rofl_runs_as_root_fallback "$COMPOSE_FILE"; then
+  runs_as_root_note=" ⚠️ The oracle runs as root: the fallback recorded in the file (# oracle-runs-as-root:)."
 fi
 
 # Scan ONLY the plaintext config block, not the whole YAML. The `- ` prefix alone also
@@ -385,7 +418,7 @@ fi
 # success line is what gets read, so an unconditional ✅ made a run where the staleness guard
 # never executed look fully verified.
 if [ "${staleness_skipped:-0}" = "1" ]; then
-  echo "✅ Preflight: '$COMPOSE_FILE' names every image by digest, built from the oracle code at HEAD, and has no placeholder, quoted or inline-comment values (⚠️ staleness check skipped, and the config not compared with its env files — env file absent)."
+  echo "✅ Preflight: '$COMPOSE_FILE' names every image by digest, built from the oracle code at HEAD, and has no placeholder, quoted or inline-comment values (⚠️ staleness check skipped, and the config not compared with its env files — env file absent).${runs_as_root_note}"
 else
-  echo "✅ Preflight: '$COMPOSE_FILE' names every image by digest, built from the oracle code at HEAD, has the config its env files generate, and has no placeholder, quoted or inline-comment values."
+  echo "✅ Preflight: '$COMPOSE_FILE' names every image by digest, built from the oracle code at HEAD, has the config its env files generate, and has no placeholder, quoted or inline-comment values.${runs_as_root_note}"
 fi
