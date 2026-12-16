@@ -7,10 +7,11 @@ const path = require("node:path");
 
 // Guards `oracle/container-entrypoint.sh`, the image's entrypoint. It starts as root only so that
 // the oracle's own user can reach the ROFL key service socket, then drops to that user for good
-// and runs the oracle. Every command it decides with (`id`, `stat`, `getent`, `chgrp`, `chmod`,
-// `setpriv`) is a stub on PATH that records its arguments, so each decision is tested without a
-// container: what is done to the socket, which groups the oracle keeps, the drop's flags, and that
-// a failed drop never leaves the oracle running as root.
+// and runs the oracle. The shipped script names every path it uses (the socket, /proc/self/status
+// and each command) on fixed lines, and reads none of them from the environment or PATH. Each test
+// runs a copy with those lines pointed at stubs that record their arguments, so each decision is
+// tested without a container: what is done to the socket, which groups the oracle keeps, the
+// drop's flags, and that a failed drop never leaves the oracle running as root.
 
 const SCRIPT = path.join(__dirname, "..", "container-entrypoint.sh");
 const ORACLE_UID = "1000";
@@ -37,9 +38,9 @@ const STUBS = {
   id: `#!/bin/sh
 echo "id $*" >> "$STUB_LOG"
 case "$*" in
-  "-u") echo "$STUB_EUID" ;;
-  "-u node") echo ${ORACLE_UID} ;;
-  "-g node") echo ${ORACLE_GID} ;;
+  "-u") [ "\${STUB_ID_FAIL:-}" = 1 ] && exit 1; echo "$STUB_EUID" ;;
+  "-u node") echo "\${STUB_NODE_UID:-${ORACLE_UID}}" ;;
+  "-g node") echo "\${STUB_NODE_GID:-${ORACLE_GID}}" ;;
   *) exit 1 ;;
 esac
 `,
@@ -68,11 +69,45 @@ while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do shift; done
 shift
 exec "$@"
 `,
+  sleep: `#!/bin/sh
+echo "sleep $*" >> "$STUB_LOG"
+`,
   // Stands in for node: records how it was run, then exits.
   "fake-oracle": `#!/bin/sh
 echo "oracle $* HOME=$HOME" >> "$STUB_LOG"
 `,
 };
+
+// The fixed lines of the shipped script, and what each must be in the image (Debian bookworm, as
+// node:24-slim is: each path is where its package installs it, and /bin and /usr/bin are one
+// directory there).
+const FIXED = {
+  SOCKET: "/run/rofl-appd.sock",
+  PROC_STATUS: "/proc/self/status",
+  START_STATUS: "/proc/self/status",
+  ID: "/usr/bin/id",
+  STAT: "/usr/bin/stat",
+  GETENT: "/usr/bin/getent",
+  CUT: "/usr/bin/cut",
+  AWK: "/usr/bin/awk",
+  CHGRP: "/bin/chgrp",
+  CHMOD: "/bin/chmod",
+  SETPRIV: "/usr/bin/setpriv",
+  SLEEP: "/bin/sleep",
+  FAIL_PAUSE_SECONDS: "30",
+};
+const TEST_PAUSE = "7";
+
+/** The shipped script with its fixed lines pointed at `paths`; throws when a line is missing. */
+function rewritten(paths) {
+  let text = fs.readFileSync(SCRIPT, "utf8");
+  for (const [name, value] of Object.entries(paths)) {
+    const line = new RegExp(`^${name}=.*$`, "m");
+    if (!line.test(text)) throw new Error(`the script has no fixed line ${name}=`);
+    text = text.replace(line, () => `${name}=${value}`);
+  }
+  return text;
+}
 
 /** Runs the entrypoint in a fresh directory with stubbed commands; `socket` is "socket", "dir" or null. */
 async function run({ shell, euid = "0", socket = "socket", stat = "0 0 755", status = DROPPED_STATUS, startStatus = DROPPED_STATUS, env = {} } = {}) {
@@ -90,6 +125,28 @@ async function run({ shell, euid = "0", socket = "socket", stat = "0 0 755", sta
   fs.writeFileSync(startStatusFile, startStatus);
 
   const socketPath = path.join(dir, "s.sock");
+  const copy = path.join(dir, "entrypoint.sh");
+  const stub = (name) => path.join(bin, name);
+  fs.writeFileSync(
+    copy,
+    rewritten({
+      SOCKET: socketPath,
+      PROC_STATUS: statusFile,
+      START_STATUS: startStatusFile,
+      ID: stub("id"),
+      STAT: stub("stat"),
+      GETENT: stub("getent"),
+      CUT: "/usr/bin/cut",
+      AWK: "/usr/bin/awk",
+      CHGRP: stub("chgrp"),
+      CHMOD: stub("chmod"),
+      SETPRIV: stub("setpriv"),
+      SLEEP: stub("sleep"),
+      FAIL_PAUSE_SECONDS: TEST_PAUSE,
+    }),
+    { mode: 0o755 },
+  );
+
   let server = null;
   if (socket === "socket") {
     server = net.createServer();
@@ -99,17 +156,15 @@ async function run({ shell, euid = "0", socket = "socket", stat = "0 0 755", sta
   }
 
   const args = [path.join(bin, "fake-oracle"), "src/index.js"];
-  const result = spawnSync(shell || SCRIPT, shell ? [SCRIPT, ...args] : args, {
+  const result = spawnSync(shell || copy, shell ? [copy, ...args] : args, {
     encoding: "utf8",
     env: {
-      PATH: `${bin}:/usr/bin:/bin`,
+      // The stubs are not on PATH: the copy reaches them only through its rewritten lines.
+      PATH: "/usr/bin:/bin",
       HOME: "/root",
       STUB_LOG: log,
       STUB_EUID: euid,
       STUB_STAT: stat,
-      ROFL_APPD_SOCKET: socketPath,
-      ENTRYPOINT_PROC_STATUS: statusFile,
-      ENTRYPOINT_START_STATUS: startStatusFile,
       ...env,
     },
   });
@@ -135,7 +190,8 @@ for (const shell of SHELLS) {
     this.timeout(20000);
 
     it("joins the socket's group when that group can already write it, and changes nothing on it", async function () {
-      const { code, stdout, calls } = await run({ shell, stat: "0 1234 770" });
+      const status = DROPPED_STATUS.replace("Groups:\t", "Groups:\t1234 ");
+      const { code, stdout, calls } = await run({ shell, stat: "0 1234 770", status });
 
       expect(code, stdout).to.equal(0);
       expect(named(calls, "chgrp")).to.deep.equal([]);
@@ -214,10 +270,13 @@ for (const shell of SHELLS) {
       expect(stdout).to.include("not a socket");
     });
 
-    it("runs the command as it is when it is started as another user than root", async function () {
+    it("runs the command as it is when it is started as another user than root, and says so", async function () {
       const { code, stdout, calls } = await run({ shell, euid: "1000" });
 
       expect(code, stdout).to.equal(0);
+      expect(stdout.split("\n").filter(Boolean)).to.deep.equal([
+        "[entrypoint] started as uid 1000, not root: running the command as it is; the key service socket is not changed",
+      ]);
       expect(named(calls, "setpriv")).to.deep.equal([]);
       expect(named(calls, "chgrp")).to.deep.equal([]);
       expect(named(calls, "oracle")).to.deep.equal(["oracle src/index.js HOME=/root"]);
@@ -269,7 +328,83 @@ for (const shell of SHELLS) {
   });
 }
 
+for (const shell of SHELLS) {
+  describe(`container-entrypoint.sh${shell ? ` under ${shell}` : ""}: checks that fail closed`, function () {
+    this.timeout(20000);
+    const failsClosed = (result, why) => {
+      expect(result.code, result.stdout).to.not.equal(0);
+      expect(named(result.calls, "oracle")).to.deep.equal([]);
+      if (why) expect(result.stderr).to.include(why);
+    };
+
+    it("joins only an ordinary group: a system group or nogroup that can write the socket is replaced, never joined", async function () {
+      for (const gid of ["4", "42", "999", "65534"]) {
+        const { code, calls } = await run({ shell, stat: `0 ${gid} 770` });
+        expect(code, gid).to.equal(0);
+        expect(named(calls, "chgrp"), gid).to.have.length(1);
+        for (const drop of named(calls, "setpriv")) expect(drop, gid).to.include(" --clear-groups ");
+      }
+    });
+
+    it("refuses to run the oracle when the dropped process holds a supplementary group it was not given", async function () {
+      const status = DROPPED_STATUS.replace("Groups:\t", "Groups:\t4 ");
+      failsClosed(await run({ shell, status }), "groups");
+    });
+
+    it("refuses to run the oracle when the dropped process lacks the group it was to join", async function () {
+      failsClosed(await run({ shell, stat: "0 1234 770" }), "groups");
+    });
+
+    it("checks each field of the socket's owner and mode on its own", async function () {
+      for (const stat of ["0 0 75x", "0 0 755 9", "x 0 755", "0 0 7558", "0 0", "-1 0 755", "0 0 12345"]) {
+        const result = await run({ shell, stat });
+        failsClosed(result, "owner and mode");
+        expect(named(result.calls, "setpriv"), stat).to.deep.equal([]);
+        expect(named(result.calls, "chgrp"), stat).to.deep.equal([]);
+      }
+    });
+
+    it("never runs the command when the user it was started as cannot be read", async function () {
+      failsClosed(await run({ shell, env: { STUB_ID_FAIL: "1" } }), "started as");
+      failsClosed(await run({ shell, euid: "abc" }), "started as");
+    });
+
+    it("refuses an oracle user that is root by uid or gid", async function () {
+      failsClosed(await run({ shell, env: { STUB_NODE_UID: "0" } }), "root");
+      failsClosed(await run({ shell, env: { STUB_NODE_GID: "0" } }), "root");
+    });
+
+    it("pauses once before exiting on a failure, so the engine's restart is not a tight loop", async function () {
+      const chgrp = await run({ shell, stat: "0 0 755", env: { STUB_CHGRP_FAIL: "1" } });
+      expect(named(chgrp.calls, "sleep")).to.deep.equal([`sleep ${TEST_PAUSE}`]);
+      const probe = await run({ shell, status: DROPPED_STATUS.replace("NoNewPrivs:\t1", "NoNewPrivs:\t0") });
+      expect(named(probe.calls, "sleep")).to.deep.equal([`sleep ${TEST_PAUSE}`]);
+      const ok = await run({ shell });
+      expect(named(ok.calls, "sleep")).to.deep.equal([]);
+    });
+  });
+}
+
 describe("container-entrypoint.sh as a file", function () {
+  it("names the socket, the status file and every command on fixed lines, with their paths in the image", function () {
+    const text = fs.readFileSync(SCRIPT, "utf8");
+    for (const [name, value] of Object.entries(FIXED)) {
+      expect(text.match(new RegExp(`^${name}=.*$`, "gm")), name).to.deep.equal([`${name}=${value}`]);
+    }
+  });
+
+  it("reads nothing it decides with from the environment, and runs no command by name from PATH", function () {
+    const text = fs.readFileSync(SCRIPT, "utf8");
+    expect(text).to.not.match(/ROFL_APPD_SOCKET|ENTRYPOINT_/);
+    const code = text
+      .split("\n")
+      .filter((l) => !/^\s*#/.test(l) && !/^[A-Z_]+=/.test(l))
+      .join("\n")
+      .replace(/'[^']*'/g, "''")
+      .replace(/"[^"$]*"/g, '""');
+    expect(code).to.not.match(/(^|[\s;(|&]|\$\()(id|stat|getent|cut|awk|chgrp|chmod|setpriv|sleep)\s/m);
+  });
+
   it("is executable", function () {
     expect(fs.statSync(SCRIPT).mode & 0o111).to.not.equal(0);
   });
