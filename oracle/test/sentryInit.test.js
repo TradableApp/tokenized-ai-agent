@@ -1,9 +1,37 @@
 'use strict';
 
 const { expect } = require('chai');
-const { scrubSensitiveData, scrubbedEvent, redactedStandIn } = require('../src/sentryInit');
+const { scrubSensitiveData, scrubbedEvent, redactedStandIn, sentryReleaseFor } = require('../src/sentryInit');
 
 describe('sentryInit', () => {
+  describe('sentryReleaseFor', () => {
+    const COMMIT = 'abcdef0123456789abcdef0123456789abcdef01';
+
+    it('names the release after a full commit id', () => {
+      expect(sentryReleaseFor(COMMIT)).to.equal(`tokenized-ai-agent-oracle@${COMMIT}`);
+    });
+
+    it('reads the commit without the space around it', () => {
+      expect(sentryReleaseFor(` ${COMMIT}\n`)).to.equal(`tokenized-ai-agent-oracle@${COMMIT}`);
+    });
+
+    for (const [label, value] of [
+      ['undefined', undefined],
+      ['empty', ''],
+      ['spaces', '   '],
+      ['a short id', COMMIT.slice(0, 7)],
+      ['41 characters', `${COMMIT}0`],
+      ['upper case', COMMIT.toUpperCase()],
+      ['not hex', 'g'.repeat(40)],
+      ['two ids', `${COMMIT} ${COMMIT}`],
+      ['a number', 42],
+    ]) {
+      it(`names none for ${label}`, () => {
+        expect(sentryReleaseFor(value)).to.equal(undefined);
+      });
+    }
+  });
+
   describe('scrubSensitiveData', () => {
     it('redacts top-level sensitive keys', () => {
       const result = scrubSensitiveData({ privateKey: 'secret', message: 'ok' });
@@ -243,6 +271,77 @@ describe('sentryInit', () => {
         'http.request.header.x_senseai_stream_proof': ['not-a-real-proof'],
       });
       expect(JSON.stringify(scrubbed)).to.not.include('not-a-real-proof');
+    });
+
+    describe('the release', () => {
+      const COMMIT = '0123456789abcdef0123456789abcdef01234567';
+
+      // Runs initSentry with ORACLE_COMMIT set to `commit` (unset when undefined) and returns the
+      // options Sentry.init was given and every line written to the console.
+      const initWithCommit = (commit) => {
+        const sentry = {
+          init: sinon.stub(),
+          onUnhandledRejectionIntegration: sinon.stub().returns({ name: 'OnUnhandledRejection' }),
+        };
+        const saved = { dsn: process.env.SENTRY_DSN, commit: process.env.ORACLE_COMMIT };
+        process.env.SENTRY_DSN = 'https://public@sentry.example/1';
+        if (commit === undefined) delete process.env.ORACLE_COMMIT;
+        else process.env.ORACLE_COMMIT = commit;
+        const lines = [];
+        const record = (...args) => lines.push(args.join(' '));
+        const stubs = ['log', 'warn', 'error', 'info'].map((m) => sinon.stub(console, m).callsFake(record));
+        try {
+          proxyquire('../src/sentryInit', { '@sentry/node': sentry }).initSentry();
+        } finally {
+          stubs.forEach((s) => s.restore());
+          for (const [name, value] of [['SENTRY_DSN', saved.dsn], ['ORACLE_COMMIT', saved.commit]]) {
+            if (value === undefined) delete process.env[name];
+            else process.env[name] = value;
+          }
+        }
+        return { options: sentry.init.firstCall.args[0], lines };
+      };
+
+      it('names the release after the commit the image was built from', () => {
+        const { options, lines } = initWithCommit(COMMIT);
+
+        expect(options.release).to.equal(`tokenized-ai-agent-oracle@${COMMIT}`);
+        expect(lines.join('\n')).to.not.include('no release');
+      });
+
+      for (const [label, commit] of [
+        ['unset', undefined],
+        ['empty', ''],
+        ['short', COMMIT.slice(0, 12)],
+        ['upper case', COMMIT.toUpperCase()],
+        ['not hex', 'z'.repeat(40)],
+      ]) {
+        it(`names no release, and says so once, when the commit is ${label}`, () => {
+          const { options, lines } = initWithCommit(commit);
+
+          expect(options).to.not.have.property('release');
+          const warnings = lines.filter((line) => line.includes('no release'));
+          expect(warnings, lines.join('\n')).to.have.length(1);
+          if (commit) expect(warnings[0]).to.not.include(commit);
+        });
+      }
+
+      it('says nothing about a release when no DSN is set', () => {
+        const saved = process.env.SENTRY_DSN;
+        delete process.env.SENTRY_DSN;
+        const lines = [];
+        const stubs = ['log', 'warn'].map((m) =>
+          sinon.stub(console, m).callsFake((...args) => lines.push(args.join(' '))),
+        );
+        try {
+          proxyquire('../src/sentryInit', { '@sentry/node': { init: sinon.stub() } }).initSentry();
+        } finally {
+          stubs.forEach((s) => s.restore());
+          if (saved !== undefined) process.env.SENTRY_DSN = saved;
+        }
+
+        expect(lines.join('\n')).to.not.include('no release');
+      });
     });
 
     it('scrubs transactions as it scrubs events', () => {

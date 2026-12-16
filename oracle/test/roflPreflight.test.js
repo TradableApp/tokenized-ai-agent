@@ -573,6 +573,32 @@ describe("rofl-preflight.sh", function () {
       });
     }
 
+    // The image carries the commit it is built from (Dockerfile.oracle's ORACLE_COMMIT), and the
+    // oracle names its Sentry release after it. Every way the image is built passes it.
+    const COMMIT_ARG = "--build-arg ORACLE_COMMIT=$(git rev-parse HEAD)";
+
+    it("every image:build script passes the commit it is built from", function () {
+      const builds = Object.keys(scripts).filter((name) => name.startsWith("image:build:"));
+      expect(builds, "image:build scripts").to.not.deep.equal([]);
+      for (const name of builds) {
+        expect(scripts[name], name).to.include(` ${COMMIT_ARG} `);
+      }
+    });
+
+    it("release-mainnet.sh passes the commit its image is built from", function () {
+      const release = fs.readFileSync(path.join(REPO_ROOT, "scripts", "release-mainnet.sh"), "utf8");
+      const builds = release.split("\n").filter((line) => /^\s*docker build\b/.test(line));
+      expect(builds, "docker build lines").to.have.length(1);
+      expect(builds[0]).to.include(` --build-arg ORACLE_COMMIT="$(git rev-parse HEAD)" `);
+    });
+
+    it("Dockerfile.oracle puts the commit into the runner's environment", function () {
+      const dockerfile = fs.readFileSync(path.join(REPO_ROOT, "Dockerfile.oracle"), "utf8");
+      const runner = dockerfile.slice(dockerfile.lastIndexOf("\nFROM "));
+      expect(runner).to.match(/^ARG ORACLE_COMMIT=""$/m);
+      expect(runner).to.match(/^ENV ORACLE_COMMIT=\$\{ORACLE_COMMIT\}$/m);
+    });
+
     for (const [name, env] of [
       ["compose.base-mainnet.yaml", "base-mainnet"],
       ["compose.mainnet.yaml", "mainnet"],
