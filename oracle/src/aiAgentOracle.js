@@ -660,8 +660,8 @@ const stuckSubmissions = createStuckSubmissionAlert({
  */
 async function signerNonceGap() {
   const [pending, latest] = await Promise.all([
-    provider.getTransactionCount(signer.address, "pending"),
-    provider.getTransactionCount(signer.address, "latest"),
+    provider.getTransactionCount(signer?.address, "pending"),
+    provider.getTransactionCount(signer?.address, "latest"),
   ]);
   return Number(pending) - Number(latest);
 }

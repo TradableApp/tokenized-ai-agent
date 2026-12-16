@@ -241,6 +241,22 @@ describe("stuck submission alert", () => {
     ]);
   });
 
+  it("does not wait for ever on an alert that never returns: the next one goes after the send's time limit", async () => {
+    const alert = sinon.stub().resolves();
+    alert.onFirstCall().returns(new Promise(() => {}));
+    // 20 ms stands in for the module's limit, so the test waits a real 20 ms and no longer.
+    const { alerter } = alerterAt(1_000_000, { alert, sendTimeoutMs: 20 });
+
+    void alerter.noteStuck({ call: "submitAnswer", waitedMs: TWO_MINUTES });
+    await new Promise((resolve) => setImmediate(resolve));
+    await alerter.noteMined();
+
+    expect(titles(alert)).to.deep.equal([
+      "CRITICAL: Oracle submission not mined",
+      "RESOLVED: Oracle submissions are being mined again",
+    ]);
+  });
+
   it("starts a new stretch, with a new alert, after one ended", async () => {
     const { alerter, alert } = alerterAt();
     await alerter.noteStuck({ call: "submitAnswer", waitedMs: TWO_MINUTES });

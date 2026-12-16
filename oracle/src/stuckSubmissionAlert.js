@@ -25,7 +25,9 @@
  * Every send is tied to its stretch. The alert and the reminder each wait up to 5 s for the
  * nonce reads, and a submission mined meanwhile ends the stretch: then the alert or reminder is
  * not sent. The ending notice goes only for a stretch whose alert was sent, so a stretch that
- * ends while its alert waits sends nothing at all, and a CRITICAL never follows its RESOLVED. The alert carries what kind of submission it was, how long it was
+ * ends while its alert waits sends nothing at all. Sends go out one at a time, in the order
+ * they were raised, so a notice does not arrive before the alert it ends (a send that has not
+ * returned after 30 s is no longer waited for). The alert carries what kind of submission it was, how long it was
  * waited for, the signer's public address and the gap between its pending and latest nonce as the
  * provider reports them; never a transaction hash, an RPC address, a payload or a prompt.
  *
@@ -42,6 +44,9 @@ const { monotonicNow } = require("./alertThrottle");
 const REMIND_EVERY_MS = 60 * 60 * 1000;
 // The nonce gap is a nicety; an alert never waits longer than this for it.
 const NONCE_READ_TIMEOUT_MS = 5 * 1000;
+// How long the next send waits for the one before it. The alert sender sets no time limit of its
+// own, and a send that never returns must not hold every later alert back.
+const SEND_TIMEOUT_MS = 30 * 1000;
 
 // The contract calls the oracle submits through. Anything else is named "unknown", so text that
 // is not a call name never reaches an alert or a report tag.
@@ -84,6 +89,7 @@ function gapText(gap) {
  *   now?: () => number,
  *   remindEveryMs?: number,
  *   nonceReadTimeoutMs?: number,
+ *   sendTimeoutMs?: number,
  *   schedule?: (fn: () => any, ms: number) => any,
  *   cancel?: (timer: any) => void,
  * }} options
@@ -96,6 +102,7 @@ function createStuckSubmissionAlert({
   now = monotonicNow,
   remindEveryMs = REMIND_EVERY_MS,
   nonceReadTimeoutMs = NONCE_READ_TIMEOUT_MS,
+  sendTimeoutMs = SEND_TIMEOUT_MS,
   schedule = unrefTimeout,
   cancel = clearTimeout,
 }) {
@@ -119,12 +126,40 @@ function createStuckSubmissionAlert({
     }
   }
 
-  async function send(title, message) {
-    try {
-      await alert(title, message);
-    } catch (error) {
-      console.error(`[StuckSubmission] The alert was not sent: ${describeError(error)}`);
-    }
+  // Sends go out one at a time, in the order they were raised: a notice raised while the alert
+  // before it is still being delivered waits for it, so it cannot arrive first. A send that fails
+  // is logged and does not hold the next one back, and neither does one that has not returned
+  // after sendTimeoutMs: the next goes then, and only in that case can the two arrive out of order.
+  let lastSend = Promise.resolve();
+
+  function send(title, message) {
+    lastSend = lastSend.then(async () => {
+      let timer;
+      try {
+        const sent = Promise.resolve()
+          .then(() => alert(title, message))
+          .then(() => "sent");
+        // A send that fails after its time limit has passed is still logged, never unhandled.
+        sent.catch(() => {});
+        const outcome = await Promise.race([
+          sent,
+          new Promise((resolve) => {
+            timer = setTimeout(() => resolve("slow"), sendTimeoutMs);
+            timer.unref?.();
+          }),
+        ]);
+        if (outcome === "slow") {
+          console.error(
+            `[StuckSubmission] An alert had not returned after ${Math.round(sendTimeoutMs / 1000)} s; the next one is not held back for it.`,
+          );
+        }
+      } catch (error) {
+        console.error(`[StuckSubmission] The alert was not sent: ${describeError(error)}`);
+      } finally {
+        clearTimeout(timer);
+      }
+    });
+    return lastSend;
   }
 
   function signer() {
