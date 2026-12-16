@@ -574,15 +574,20 @@ describe("rofl-preflight.sh", function () {
     }
 
     // The image carries the commit it is built from (Dockerfile.oracle's ORACLE_COMMIT), and the
-    // oracle names its Sentry release after it. Every way the image is built passes it
-    // (release-mainnet.sh's build is run and its arguments read in pinImageDigest.test.js).
-    const COMMIT_ARG = "--build-arg ORACLE_COMMIT=$(git rev-parse HEAD)";
+    // oracle names its Sentry release after it. The image:build scripts and release-mainnet.sh
+    // pass it (the release script's build is run and its arguments read in
+    // pinImageDigest.test.js); the commit comes from scripts/rofl-image-commit.sh, which refuses
+    // uncommitted changes in what the image copies (roflImageCommit.test.js), and a refusal stops
+    // the build. Quoting either value is allowed.
+    const TAKES_COMMIT = /^ORACLE_COMMIT="?\$\(bash scripts\/rofl-image-commit\.sh\)"? && docker build /;
+    const PASSES_COMMIT = / --build-arg ORACLE_COMMIT="?\$(ORACLE_COMMIT|\{ORACLE_COMMIT\})"? /;
 
-    it("every image:build script passes the commit it is built from", function () {
+    it("every image:build script takes the commit from rofl-image-commit.sh and passes it", function () {
       const builds = Object.keys(scripts).filter((name) => name.startsWith("image:build:"));
       expect(builds, "image:build scripts").to.not.deep.equal([]);
       for (const name of builds) {
-        expect(scripts[name], name).to.include(` ${COMMIT_ARG} `);
+        expect(scripts[name], name).to.match(TAKES_COMMIT);
+        expect(scripts[name], name).to.match(PASSES_COMMIT);
       }
     });
 

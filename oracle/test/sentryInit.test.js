@@ -220,10 +220,12 @@ describe('sentryInit', () => {
       const previous = process.env.SENTRY_DSN;
       process.env.SENTRY_DSN = 'https://public@sentry.example/1';
       const log = sinon.stub(console, 'log');
+      const warn = sinon.stub(console, 'warn');
       try {
         proxyquire('../src/sentryInit', { '@sentry/node': sentry }).initSentry();
       } finally {
         log.restore();
+        warn.restore();
         if (previous === undefined) delete process.env.SENTRY_DSN;
         else process.env.SENTRY_DSN = previous;
       }
@@ -319,12 +321,74 @@ describe('sentryInit', () => {
         it(`names no release, and says so once, when the commit is ${label}`, () => {
           const { options, lines } = initWithCommit(commit);
 
-          expect(options).to.not.have.property('release');
+          // An explicit empty release, never none: given none, the SDK looks one up itself
+          // (SENTRY_RELEASE, GITHUB_SHA and others), and Sentry would name a release after all.
+          expect(options.release).to.equal('');
           const warnings = lines.filter((line) => line.includes('no release'));
           expect(warnings, lines.join('\n')).to.have.length(1);
           if (commit) expect(warnings[0]).to.not.include(commit);
         });
       }
+
+      describe('as the real SDK sends it', function () {
+        this.timeout(60000);
+
+        const { spawnSync } = require('child_process');
+        const fs = require('fs');
+        const os = require('os');
+        const path = require('path');
+
+        const ELSEWHERE = 'release-from-elsewhere-0001';
+        const ELSEWHERE_SHA = 'fedcba9876543210fedcba9876543210fedcba98';
+
+        // Runs the real SDK, as initSentry configures it, in a process of its own (Sentry is
+        // initialised once per process, so nothing here reaches the other tests), with a release
+        // offered where the SDK looks for one by itself, and returns every envelope it would
+        // have sent and the release of the error event among them.
+        const sentWith = (oracleCommit) => {
+          const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sentry-release-'));
+          const output = path.join(dir, 'sent.json');
+          const env = { ...process.env, PROBE_OUTPUT: output, SENTRY_RELEASE: ELSEWHERE, GITHUB_SHA: ELSEWHERE_SHA };
+          if (oracleCommit === undefined) delete env.ORACLE_COMMIT;
+          else env.ORACLE_COMMIT = oracleCommit;
+          try {
+            const result = spawnSync(process.execPath, [path.resolve(__dirname, 'helpers/sentryReleaseProbe.js')], {
+              cwd: path.resolve(__dirname, '..'),
+              env,
+              encoding: 'utf8',
+            });
+            expect(result.status, result.stderr).to.equal(0);
+            const envelopes = JSON.parse(fs.readFileSync(output, 'utf8'));
+            const events = envelopes.flatMap((envelope) =>
+              envelope
+                .split('\n')
+                .filter(Boolean)
+                .map((line) => JSON.parse(line))
+                .filter((item) => Array.isArray(item?.exception?.values)),
+            );
+            expect(events, 'the error event').to.have.length(1);
+            return { text: envelopes.join('\n'), event: events[0] };
+          } finally {
+            fs.rmSync(dir, { recursive: true, force: true });
+          }
+        };
+
+        it('sends no release, and none from elsewhere, when the image carries no commit', () => {
+          const { text, event } = sentWith(undefined);
+
+          expect(event).to.not.have.property('release');
+          expect(text).to.not.include(ELSEWHERE);
+          expect(text).to.not.include(ELSEWHERE_SHA);
+        });
+
+        it("sends the image's release, and nothing from elsewhere, when it carries a commit", () => {
+          const { text, event } = sentWith(COMMIT);
+
+          expect(event.release).to.equal(`tokenized-ai-agent-oracle@${COMMIT}`);
+          expect(text).to.not.include(ELSEWHERE);
+          expect(text).to.not.include(ELSEWHERE_SHA);
+        });
+      });
 
       it('says nothing about a release when no DSN is set', () => {
         const saved = process.env.SENTRY_DSN;

@@ -576,6 +576,23 @@ describe("release-mainnet.sh", function () {
     expect(lookedUp(t)).to.deep.equal([`${IMAGE}:0.2.0`]);
   });
 
+  it("stops before it changes either file or builds when what the image copies has uncommitted changes", function () {
+    // The image would carry HEAD as its commit and code HEAD does not hold, so its Sentry release
+    // would name the wrong code: the commit comes from rofl-image-commit.sh, which refuses.
+    const before = mainnetCompose(pinned("0.1.0", HEX_B));
+    const t = setup(before, { name: "compose.base-mainnet.yaml" });
+    fs.writeFileSync(path.join(t.dir, "oracle/src/index.js"), "module.exports = 2;\n");
+    const { code, out, docker } = release(t, "0.2.0");
+
+    expect(code, out).to.not.equal(0);
+    expect(out).to.include("uncommitted changes in what the image is built from");
+    expect(out).to.include("oracle/src/index.js");
+    expect(docker).to.deep.equal([]);
+    expect(lookedUp(t)).to.deep.equal([]);
+    expect(read(t)).to.equal(before);
+    expect(fs.readFileSync(path.join(t.dir, "rofl.yaml"), "utf8")).to.equal("name: test\nversion: 0.1.0\n");
+  });
+
   it("refuses a version that is not a tag before it changes either file", function () {
     const before = mainnetCompose(pinned("0.1.0", HEX_B));
     for (const version of ["0.2|0", "0.2/0", "0.2 0", "-0.2.0", "0.2.0&"]) {
