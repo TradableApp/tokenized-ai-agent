@@ -17,14 +17,21 @@
 
 const SETTING = "EVENT_CONFIRMATION_BLOCKS";
 
-// About 2 s of chain on the Base networks, one ordinary lag of a backend behind a load balancer:
-// Base produces a block every 2 s (1 block), Base Sepolia every 200 ms (10 x 0.2 s = 2 s).
+// Base mainnet holds back 3 blocks (2 s blocks, so 6 s). One block covered a backend one block
+// behind the one that answered the head, and nothing more: not a short reorg, in which a block
+// the oracle has already read is replaced and an event can land in a block behind the cursor.
+// Such an event is never read: a prompt waits for its one-hour refund, and a branch, rename or
+// delete, whose fee is already paid, is not done. Three blocks also cover a reorg up to that
+// depth, and cost a few more seconds before each answer starts (2 blocks x 2 s = 4 s more than
+// one block). The owner chose that trade for mainnet.
+// Base Sepolia holds back about 2 s of chain, one ordinary lag of a backend behind a load
+// balancer: a block every 200 ms, so 10 x 0.2 s = 2 s.
 // Sapphire makes a block about every 6 s, so its default is one block, the least, about 6 s.
 // The local networks mine a block only when a transaction arrives, so a depth there would leave
 // the newest block unread until the next transaction, and the oracle's own answer is that
 // transaction: 0.
 const DEFAULT_CONFIRMATION_BLOCKS = Object.freeze({
-  base: 1,
+  base: 3,
   baseSepolia: 10,
   sapphire: 1,
   "sapphire-testnet": 1,

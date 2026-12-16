@@ -810,9 +810,12 @@ The metrics file gains a `settle` block (`settleMs`, `durationMs`, `fromBlock`, 
   the head less `EVENT_CONFIRMATION_BLOCKS` (`oracle/src/confirmationDepth.js`), because the head
   and the log query can be answered by different backends and one that has not seen a block
   answers an empty list for it. Optional; the default is 10 on Base Sepolia (2 s of 200 ms
-  blocks), 1 on Base mainnet (2 s), 1 on Sapphire (one block, about 6 s), 0 on the local
-  networks, and a set value must be a whole number from 0 to 300 or start-up stops. On the Base
-  networks each prompt is read about 2 s later. The depth in force is logged once at start-up
+  blocks), 3 on Base mainnet (6 s: one block covers a lagging backend, three also cover a short
+  reorg), 1 on Sapphire (one block, about 6 s), 0 on the local networks, and a set value must be
+  a whole number from 0 to 300 or start-up stops. Each prompt is read about 2 s later on Base
+  Sepolia and 6 s later on Base mainnet. The branch lookup (and the re-run script's) reads
+  settled blocks too, so it waits that long for the newest blocks to settle before it says a
+  branch was not submitted. The depth in force is logged once at start-up
   (`[Poll] Confirmation depth: 10 blocks (default for baseSepolia)`). A stored cursor past the
   head is rewound to the settled head; one inside the depth, as an earlier version with no depth
   could store it, is kept as it is. While healthy the heartbeat's `blockLag` is at least the
@@ -1457,6 +1460,38 @@ and waits for its one-hour refund.
   remove them; a user removes them from a build that still points at the old pair, or from a
   block explorer: `cancelSpendingLimit()` on the old escrow (refused while the user still has a
   prompt pending there), then `approve(<old escrow>, 0)` on the token.
+
+### Pausing the fee token on mainnet: close the prompts switch first
+
+Before the fee token's owner pauses the token on mainnet, the owner closes the prompts switch for
+the network and agent (the same switch as above). Reopen it only after the token is resumed.
+
+Why: while the token is paused it refuses every transfer, so the escrow cannot pay out the fee an
+answer settles, and the oracle's answer transaction is refused. The oracle has already asked the
+model and written the answer to storage by then; it treats the refusal as an error that will not pass on a retry, drops the event
+and does not answer it, so that model and storage spend is wasted. A dropped prompt is not tried
+again after the resume; it can be refunded once it is an hour old. Cancelling and refunds are
+refused by the paused token too, until it is resumed. Closing the switch first stops new paid
+prompts reaching the oracle while it cannot settle them.
+
+What the operator sees while the token is paused: one `CRITICAL: Oracle Fatal Error` alert, and
+one Sentry event, for each prompt or regeneration the oracle drops this way, with the event's name
+and block and the token's refusal. Branches, renames and deletes pay their fee when they are
+requested, which the paused token refuses, so none arrives to be dropped.
+
+What users see: with the switch closed, the dApp's notice says new prompts are closed and its paid
+actions are switched off in every open tab. The dApp also reads the token itself, every five
+minutes, and once it finds the token paused it shows a notice of its own: cancelling and refunds
+are refused until the token is resumed, and the payment stays in the escrow. Until that read, the
+switch's notice still says cancelling and refunds work, which stops being true the moment the token
+is paused; so the window is at most five minutes after the pause. A prompt sent just before the
+switch closed and dropped while the token was paused is not answered; its user can claim the
+refund once the token is resumed and the prompt is an hour old.
+
+Order: close the switch; let the prompts already sent be answered, which takes a few seconds each;
+pause the token; do the work that needed the pause; resume the token; reopen the switch. Reopened
+while the token is still paused, the switch would only let users send prompts whose payment the
+token refuses (nothing is taken, nothing is sent).
 
 ### Mainnet pre-flight additions (do before the first mainnet `rofl deploy`)
 

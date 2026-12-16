@@ -35,6 +35,7 @@
  * and for a rename or delete (`metadataStanding`).
  */
 
+const { settledHead } = require("../confirmationDepth");
 const { isLaterPosition } = require("./store");
 
 const UINT256_LIMIT = 2n ** 256n;
@@ -118,6 +119,12 @@ const BRANCH_LOOKUP_GAP_MS = 100;
 const BRANCH_LOOKUP_RETRIES = 4;
 const BRANCH_LOOKUP_RETRY_BASE_MS = 1000;
 
+// While a lookup waits for the newest blocks to settle (settledLookupEnd): how often it asks the
+// head, and how many asks in a row may find the head no higher before the wait fails as a read.
+// 30 asks 1 s apart is 30 s with no new block: five Sapphire blocks (~6 s), fifteen on Base (2 s).
+const SETTLE_POLL_MS = 1000;
+const SETTLE_STALL_POLLS = 30;
+
 /** The range is too long to look up within MAX_BRANCH_LOOKUP_CALLS queries: cannot tell. */
 class BranchLookupTooLongError extends Error {
   constructor(calls) {
@@ -194,6 +201,69 @@ async function anyLogInRange({
 }
 
 /**
+ * The newest block a branch lookup reads: the settled head (`head - confirmationBlocks`, the
+ * helper the poller and the catch-up use), once it has reached the head first seen.
+ *
+ * The lookup reads only settled blocks, as the scan does: a backend behind the one that answered
+ * the head answers a log query for a block it has not seen with an empty list, which would read
+ * as "not mined" and send the branch a second time. But a branch can be mined in the newest
+ * blocks too (this oracle's own submission, mined just before its record could be written), and
+ * reading only up to the settled head of the moment would miss it the same way. So "not found"
+ * must cover every block up to the head seen when the lookup began, each read once it is settled:
+ * this waits for the head to move `confirmationBlocks` past it (no wait at depth 0, the local
+ * networks), and gives back the settled head then. A hit in the unsettled blocks is never taken
+ * on its own, so a reorg within the depth cannot make a branch look done that is not.
+ *
+ * The wait follows the head as long as it keeps moving; asked `stallPolls` times in a row with no
+ * higher head, it fails as a read (never "not found"). A head that is not a whole number fails
+ * the same way. At the defaults the wait is about 6 s on Base (3 blocks of 2 s), 2 s on Base
+ * Sepolia (10 of 200 ms) and 6 s on Sapphire (1 block).
+ *
+ * @param {{ getHead: () => Promise<number|bigint>, confirmationBlocks: number,
+ *   sleep?: (ms: number) => Promise<void>, pollMs?: number, stallPolls?: number }} options
+ * @returns {Promise<number>}
+ */
+async function settledLookupEnd({
+  getHead,
+  confirmationBlocks,
+  sleep = defaultSleep,
+  pollMs = SETTLE_POLL_MS,
+  stallPolls = SETTLE_STALL_POLLS,
+}) {
+  if (!Number.isSafeInteger(confirmationBlocks) || confirmationBlocks < 0) {
+    throw new TypeError("A log lookup needs a whole confirmation depth.");
+  }
+  const readHead = async () => {
+    const answer = await getHead();
+    const head = typeof answer === "number" || typeof answer === "bigint" ? Number(answer) : NaN;
+    if (!Number.isSafeInteger(head) || head < 0) {
+      throw new TypeError("The node gave back no usable head block.");
+    }
+    return head;
+  };
+  const firstHead = await readHead();
+  // The highest head seen: a backend behind answers a lower one, which is no progress.
+  let highest = firstHead;
+  let stillFor = 0;
+  while (settledHead(highest, confirmationBlocks) < firstHead) {
+    if (stillFor >= stallPolls) {
+      throw new Error(
+        `The chain head did not move in ${stallPolls} asks while the lookup waited for the newest blocks to settle.`,
+      );
+    }
+    await sleep(pollMs);
+    const head = await readHead();
+    if (head > highest) {
+      highest = head;
+      stillFor = 0;
+    } else {
+      stillFor += 1;
+    }
+  }
+  return settledHead(highest, confirmationBlocks);
+}
+
+/**
  * A rename or delete against the newest update applied for its conversation: false when it is
  * after that one (or none is applied), "already-applied" at the same position, "superseded" when
  * a later one was applied.
@@ -214,4 +284,5 @@ module.exports = {
   branchStanding,
   isBranchRecorded,
   metadataStanding,
+  settledLookupEnd,
 };
