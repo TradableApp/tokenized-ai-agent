@@ -809,11 +809,10 @@ The metrics file gains a `settle` block (`settleMs`, `durationMs`, `fromBlock`, 
 - **Settled blocks only.** The catch-up and the poll loop read, and save the cursor, only up to
   the head less `EVENT_CONFIRMATION_BLOCKS` (`oracle/src/confirmationDepth.js`), because the head
   and the log query can be answered by different backends and one that has not seen a block
-  answers an empty list for it. Optional; the default is 10 on Base Sepolia (2 s of 200 ms
-  blocks), 3 on Base mainnet (6 s: one block covers a lagging backend, three also cover a short
-  reorg), 1 on Sapphire (one block, about 6 s), 0 on the local networks, and a set value must be
-  a whole number from 0 to 300 or start-up stops. Each prompt is read about 2 s later on Base
-  Sepolia and 6 s later on Base mainnet. The branch lookup (and the re-run script's) reads
+  answers an empty list for it. Optional; the default is 10 on Base Sepolia and on Base mainnet
+  (2 s: both make a block every 200 ms, Base mainnet measured on 2026-12-16), 1 on Sapphire (one
+  block, about 6 s), 0 on the local networks, and a set value must be a whole number from 0 to
+  300 or start-up stops. On the Base networks each prompt is read about 2 s later. The branch lookup (and the re-run script's) reads
   settled blocks too, so it waits that long for the newest blocks to settle before it says a
   branch was not submitted. The depth in force is logged once at start-up
   (`[Poll] Confirmation depth: 10 blocks (default for baseSepolia)`). A stored cursor past the

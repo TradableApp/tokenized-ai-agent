@@ -121,7 +121,8 @@ const BRANCH_LOOKUP_RETRY_BASE_MS = 1000;
 
 // While a lookup waits for the newest blocks to settle (settledLookupEnd): how often it asks the
 // head, and how many asks in a row may find the head no higher before the wait fails as a read.
-// 30 asks 1 s apart is 30 s with no new block: five Sapphire blocks (~6 s), fifteen on Base (2 s).
+// 30 asks 1 s apart is 30 s with no new block: five Sapphire blocks (~6 s), 150 on the Base
+// networks (200 ms). Expressed in time, so it holds whatever the block time.
 const SETTLE_POLL_MS = 1000;
 const SETTLE_STALL_POLLS = 30;
 
@@ -216,8 +217,8 @@ async function anyLogInRange({
  *
  * The wait follows the head as long as it keeps moving; asked `stallPolls` times in a row with no
  * higher head, it fails as a read (never "not found"). A head that is not a whole number fails
- * the same way. At the defaults the wait is about 6 s on Base (3 blocks of 2 s), 2 s on Base
- * Sepolia (10 of 200 ms) and 6 s on Sapphire (1 block).
+ * the same way. At the defaults the wait is the depth in time: about 2 s on both Base networks
+ * (10 blocks of 200 ms) and 6 s on Sapphire (1 block).
  *
  * @param {{ getHead: () => Promise<number|bigint>, confirmationBlocks: number,
  *   sleep?: (ms: number) => Promise<void>, pollMs?: number, stallPolls?: number }} options

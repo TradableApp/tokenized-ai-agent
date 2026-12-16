@@ -17,21 +17,21 @@
 
 const SETTING = "EVENT_CONFIRMATION_BLOCKS";
 
-// Base mainnet holds back 3 blocks (2 s blocks, so 6 s). One block covered a backend one block
-// behind the one that answered the head, and nothing more: not a short reorg, in which a block
-// the oracle has already read is replaced and an event can land in a block behind the cursor.
-// Such an event is never read: a prompt waits for its one-hour refund, and a branch, rename or
-// delete, whose fee is already paid, is not done. Three blocks also cover a reorg up to that
-// depth, and cost a few more seconds before each answer starts (2 blocks x 2 s = 4 s more than
-// one block). The owner chose that trade for mainnet.
-// Base Sepolia holds back about 2 s of chain, one ordinary lag of a backend behind a load
-// balancer: a block every 200 ms, so 10 x 0.2 s = 2 s.
+// Both Base networks hold back about 2 s of chain. Both make a block every 200 ms (Base Sepolia
+// measured earlier; Base mainnet measured on 2026-12-16 on two public endpoints, 50,000 blocks
+// in 10,000 s), so 2 s is 10 blocks. That covers a backend up to 2 s behind the one that answered
+// the head, an ordinary lag behind a load balancer, and a reorg that replaces no more than the
+// newest 2 s of blocks. A deeper reorg can put an event in a block behind the cursor, where it
+// is never read: a prompt then waits for its one-hour refund, and a branch, rename or delete,
+// whose fee is already paid, is not done. The cost is the same 2 s before each answer starts.
+// (Base mainnet used to hold back 1 block, on the belief that it made a block every 2 s; at
+// 200 ms that was 0.2 s.)
 // Sapphire makes a block about every 6 s, so its default is one block, the least, about 6 s.
 // The local networks mine a block only when a transaction arrives, so a depth there would leave
 // the newest block unread until the next transaction, and the oracle's own answer is that
 // transaction: 0.
 const DEFAULT_CONFIRMATION_BLOCKS = Object.freeze({
-  base: 3,
+  base: 10,
   baseSepolia: 10,
   sapphire: 1,
   "sapphire-testnet": 1,
@@ -42,8 +42,8 @@ const DEFAULT_CONFIRMATION_BLOCKS = Object.freeze({
 // A network not in the table gets the largest deployed-network default, never 0.
 const UNKNOWN_NETWORK_CONFIRMATION_BLOCKS = Math.max(...Object.values(DEFAULT_CONFIRMATION_BLOCKS));
 
-// 300 blocks of Sapphire's ~6 s is ~30 min, half the escrow's one-hour refund window; on Base,
-// 10 min. A deeper setting would leave most prompts to the refund, so it stops start-up.
+// 300 blocks of Sapphire's ~6 s is ~30 min, half the escrow's one-hour refund window; on the
+// Base networks (200 ms blocks), 60 s. A deeper setting would leave most prompts to the refund, so it stops start-up.
 const MAX_CONFIRMATION_BLOCKS = 300;
 
 /** The depth a network holds back when EVENT_CONFIRMATION_BLOCKS is not set. */

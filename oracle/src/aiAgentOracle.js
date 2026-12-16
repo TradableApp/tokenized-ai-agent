@@ -629,9 +629,9 @@ async function requireLockBeforeSend() {
 const txMutex = guardMutex(new Mutex(), confirmLockHeld);
 
 // How long a transaction's receipt is waited for, inside the lock above, before the wait gives
-// up. Base makes a block every 2 s (Base Sepolia was measured at 200 ms), so a healthy network
-// includes a transaction within a few seconds; two minutes is 60 Base blocks and 600 on Base
-// Sepolia, which a healthy network never reaches. When it is reached ethers v6 rejects with code
+// up. Both Base networks make a block every 200 ms (Base mainnet measured on 2026-12-16), so a
+// healthy network includes a transaction within a few seconds; two minutes is 600 blocks, which
+// a healthy network never reaches. When it is reached ethers v6 rejects with code
 // TIMEOUT, the lock is released, and the caller settles the submission by its hash
 // (minedDespiteFailedWait) or hands it to the retry handling.
 const RECEIPT_WAIT_TIMEOUT_MS = 2 * 60 * 1000;

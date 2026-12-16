@@ -5497,7 +5497,7 @@ describe("aiAgentOracle", function () {
     });
 
     it("sets a limit a healthy network never reaches", () => {
-      // Base makes a block every 2 s; a healthy network includes a transaction within a few.
+      // Base makes a block every 200 ms; a healthy network includes a transaction within seconds.
       expect(aiAgentOracle.RECEIPT_WAIT_TIMEOUT_MS).to.be.at.least(60 * 1000);
       expect(aiAgentOracle.RECEIPT_WAIT_TIMEOUT_MS).to.be.at.most(10 * 60 * 1000);
     });
