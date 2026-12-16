@@ -615,6 +615,28 @@ describe("rofl-preflight.sh", function () {
       expect(out).to.not.include("service 'oracle'");
     });
 
+    describe('`user: "0:0"` only for the oracle\'s own image, alone in the file', function () {
+      // Starting as root is safe only for an image whose entrypoint drops it: the oracle's. A
+      // second service, or another image, would run as root with the key service socket in reach.
+      const GOOD = ['user: "0:0"', "cap_drop: [ALL]", "cap_add: [CHOWN, SETUID, SETGID, SETPCAP]", "security_opt: [no-new-privileges:true]", "read_only: true"];
+      const svc = (name, image) => [`  ${name}:`, `    image: ${image}`, ...GOOD.map((l) => `    ${l}`)];
+
+      it("refuses a second service, even one as hardened as the oracle", function () {
+        ruleRefuses(["services:", ...svc("oracle", PINNED_IMAGE), ...svc("helper", PINNED_IMAGE), ""].join("\n"), "one service");
+      });
+
+      it("refuses another image, pinned or not", function () {
+        ruleRefuses(["services:", ...svc("oracle", `ghcr.io/example/other@${DIGEST}`), ""].join("\n"), "image");
+        ruleRefuses(["services:", ...svc("oracle", `ghcr.io/tradableapp/tokenized-ai-agent-fork@${DIGEST}`), ""].join("\n"), "image");
+        ruleRefuses(["services:", "  oracle:", ...GOOD.map((l) => `    ${l}`), ""].join("\n"), "image");
+      });
+
+      it("passes the oracle's image by digest, and by tag before a release pins it", function () {
+        rulePasses(["services:", ...svc("oracle", PINNED_IMAGE), ""].join("\n"));
+        rulePasses(["services:", ...svc("oracle", "ghcr.io/tradableapp/tokenized-ai-agent:base-mainnet-latest"), ""].join("\n"));
+      });
+    });
+
     describe("read as YAML, so no layout gets past it", function () {
       const GOOD = ['user: "0:0"', "cap_drop: [ALL]", "cap_add: [CHOWN, SETUID, SETGID, SETPCAP]", "security_opt: [no-new-privileges:true]", "read_only: true"];
 
