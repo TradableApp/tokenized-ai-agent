@@ -298,9 +298,10 @@ function outgoingRequestIntegrations() {
 
 /**
  * The release the oracle reports to Sentry under, named after the commit its image was built from
- * (`ORACLE_COMMIT`, which Dockerfile.oracle bakes into the image from the build argument every
- * image build passes). Sentry groups errors by release, so an error is tied to the image that
- * raised it. The value comes from the image, never from the env files.
+ * (`ORACLE_COMMIT`, which Dockerfile.oracle bakes into the image from the build argument the
+ * image:build scripts and release-mainnet.sh pass). Sentry groups errors by release, so an error
+ * is tied to the image that raised it. The value comes from the image, never from the env files or from the variables the
+ * SDK would otherwise read a release from (see the `release` option below).
  */
 const SENTRY_RELEASE_PREFIX = "tokenized-ai-agent-oracle@";
 
@@ -336,7 +337,13 @@ function initSentry({ transport } = {}) {
     dsn,
     environment,
     tracesSampleRate,
-    ...(release ? { release } : {}),
+    // Always given, empty when the image carries no commit. Left out, the SDK looks a release up
+    // itself (SENTRY_RELEASE, GITHUB_SHA and some thirty other variables: `getRelease` in
+    // @sentry/node-core's sdk/index.js, which looks only when the option is undefined), and an
+    // event would name it while the oracle says it names none. An empty value stops that lookup,
+    // and @sentry/core sets an event's release only from a value that is not empty
+    // (prepareEvent.js). The release comes from the image or not at all.
+    release: release ?? "",
     // Sentry's default prints an unhandled rejection's stack itself, as it is. The process's
     // own handler (index.js) prints the described error; Sentry still reports the rejection.
     integrations: [

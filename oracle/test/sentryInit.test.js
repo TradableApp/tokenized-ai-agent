@@ -252,10 +252,12 @@ describe('sentryInit', () => {
       const previous = process.env.SENTRY_DSN;
       process.env.SENTRY_DSN = 'https://public@sentry.example/1';
       const log = sinon.stub(console, 'log');
+      const warn = sinon.stub(console, 'warn');
       try {
         proxyquire('../src/sentryInit', { '@sentry/node': sentry }).initSentry();
       } finally {
         log.restore();
+        warn.restore();
         if (previous === undefined) delete process.env.SENTRY_DSN;
         else process.env.SENTRY_DSN = previous;
       }

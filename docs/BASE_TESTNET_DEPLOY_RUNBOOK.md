@@ -471,8 +471,10 @@ notes that used to sit on A.8/A.9 predate it. Read-only commands (`rofl trust-ro
   Mints cert `rofl-oracle-base-testnet` on the Cloud SQL instance (name and address are in the operator's private notes), pushes the 4 Postgres
   secrets to the `base-testnet` deployment, stamps `POSTGRES_HOST` (it sits above the delimiter: the database address is a secret). Idempotent.
 - [ ] **A.3 Build the oracle image (me):** `bun run image:build:base-testnet` (`Dockerfile.oracle`, multi-stage — builds Brain + inner-plugin dists in-image).
-  The build passes the commit at HEAD (`ORACLE_COMMIT`), and the oracle names its Sentry release
-  `tokenized-ai-agent-oracle@<commit>` after it; build from a clean checkout at the commit you will pin.
+  The build passes the commit at HEAD (`ORACLE_COMMIT`, from `scripts/rofl-image-commit.sh`), and the
+  oracle names its Sentry release `tokenized-ai-agent-oracle@<commit>` after it. The build refuses while
+  anything the image copies has uncommitted changes: commit them first, at the commit you will pin.
+  Only this script (and `release-mainnet.sh`) passes the commit; a `docker compose build` names no release.
 - [ ] **A.4 Push image (you — watch the ghcr push):** `! bun run image:push:base-testnet`.
   It ends by running `image:pin:base-testnet`, which reads the digest of the tag just pushed from
   the registry (`docker buildx imagetools inspect`) and writes it into `compose.base-testnet.yaml`

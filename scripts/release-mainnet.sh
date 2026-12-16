@@ -15,6 +15,14 @@ IMAGE_BASE_NAME="ghcr.io/tradableapp/tokenized-ai-agent"
 
 . "$(dirname "$0")/rofl-image-refs.sh"
 
+# The commit the image is built from, named as its Sentry release. Read before anything is
+# written, so a tree with uncommitted changes in what the image copies stops the release with
+# both files as they were (rofl.yaml and the compose file are not among those paths).
+if ! ORACLE_COMMIT="$(bash "$(dirname "$0")/rofl-image-commit.sh")"; then
+  echo "❌ Aborting; nothing was changed."
+  exit 1
+fi
+
 # --- 1. SET VERSION ---
 # Get and display the current version from rofl.yaml
 # Nothing is written until both the current and the new version are known to be usable.
@@ -57,7 +65,7 @@ rm "${COMPOSE_FILE}.bak"
 # Build and push the version-tagged Docker image
 IMAGE_FULL_NAME="${IMAGE_BASE_NAME}:${NEW_VERSION}"
 echo "Building mainnet image: $IMAGE_FULL_NAME..."
-docker build --platform linux/amd64 --build-arg ORACLE_COMMIT="$(git rev-parse HEAD)" -t "$IMAGE_FULL_NAME" -f Dockerfile.oracle .
+docker build --platform linux/amd64 --build-arg ORACLE_COMMIT="$ORACLE_COMMIT" -t "$IMAGE_FULL_NAME" -f Dockerfile.oracle .
 
 echo "Pushing mainnet image..."
 docker push "$IMAGE_FULL_NAME"

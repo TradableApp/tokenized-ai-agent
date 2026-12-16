@@ -56,13 +56,6 @@ FROM node:24-slim
 
 WORKDIR /app
 
-# The commit the image is built from. Every image build passes `git rev-parse HEAD` (the
-# image:build:* scripts and release-mainnet.sh), and the oracle names its Sentry release after it
-# (oracle/src/sentryInit.js). A build without it carries an empty value, and the oracle then sends
-# its reports with no release and says so once at start-up.
-ARG ORACLE_COMMIT=""
-ENV ORACLE_COMMIT=${ORACLE_COMMIT}
-
 COPY --from=builder --chown=node:node /app/artifacts ./artifacts
 COPY --from=builder --chown=node:node /app/packages/shared-schema ./packages/shared-schema
 
@@ -86,5 +79,15 @@ COPY --from=builder --chown=node:node /app/oracle/package.json ./package.json
 RUN chown node:node /app/oracle
 
 USER node
+
+# The commit the image is built from, and the oracle names its Sentry release after it
+# (oracle/src/sentryInit.js). The image:build:* scripts and scripts/release-mainnet.sh pass it,
+# taken from scripts/rofl-image-commit.sh, which refuses uncommitted changes in what the image
+# copies; they are the only builds the runbook uses. Any other build (`docker compose build` from
+# a compose file's `build:` block included) passes none: the value is empty, and the oracle sends
+# its reports with no release and says so once at start-up. Declared last, so a new commit changes
+# the cache key of no layer above.
+ARG ORACLE_COMMIT=""
+ENV ORACLE_COMMIT=${ORACLE_COMMIT}
 
 CMD ["node", "src/index.js"]
