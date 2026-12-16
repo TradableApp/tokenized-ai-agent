@@ -10,8 +10,8 @@
  *     it); a run without the compose file is `node` and fails closed on the socket;
  *   - drops every capability and adds back at most CHOWN, SETUID, SETGID and SETPCAP;
  *   - sets `security_opt: [no-new-privileges:true]` and nothing else there, and `read_only: true`;
- *   - mounts nothing from the machine but the key service socket, and tmpfs only as
- *     `rw,noexec,nosuid,nodev,mode=1777`;
+ *   - mounts nothing from the machine but the key service socket, and tmpfs only at the two
+ *     places the oracle writes (/tmp and /app/oracle/.eliza), as `rw,noexec,nosuid,nodev,mode=1777`;
  *   - is the only service in the file, and runs the oracle's image (ghcr.io/tradableapp/
  *     tokenized-ai-agent): `user: "0:0"` is safe only for an image whose entrypoint drops root;
  *   - sets no other key: only the ones in ALLOWED_KEYS, each held to its shape below. Anything
@@ -19,8 +19,10 @@
  *     refused by name.
  *
  * The agreed fallback, should the drop not work on the machine, is a compose-only change recorded
- * in the file on a comment line `# oracle-runs-as-root: <reason>`. It is allowed only in a file
- * with one service, which then has exactly `user: "0:0"`, exactly
+ * in the file on a comment line `# oracle-runs-as-root: <reason>`. The line must be a comment:
+ * the same words inside a value (a block scalar, a quoted string) record nothing, which is told
+ * by reading the file again without the line and finding the same settings. It is allowed only in
+ * a file with one service, which then has exactly `user: "0:0"`, exactly
  * `entrypoint: ["node", "src/index.js"]`, no `cap_add`, and every other rule above.
  *
  * The file is read with js-yaml's core schema (YAML 1.2): a merge key `<<` stays a key, so it is
@@ -36,8 +38,10 @@ const FALLBACK_ENTRYPOINT = ["node", "src/index.js"];
 const SOCKET_VOLUME = "/run/rofl-appd.sock:/run/rofl-appd.sock";
 const SECURITY_OPT = ["no-new-privileges:true"];
 const TMPFS_OPTIONS = "rw,noexec,nosuid,nodev,mode=1777";
-// A tmpfs here would hide what the container needs from the machine or the kernel.
-const TMPFS_FORBIDDEN = ["/proc", "/sys", "/dev", "/run"];
+// The only places the oracle writes under a read-only root (oracle/src/postgresBootstrap.js and
+// the agent's local database directory). A tmpfs anywhere else would hide the image's own files,
+// or what the container needs from the machine, behind an empty writable directory.
+const TMPFS_ALLOWED = ["/tmp", "/app/oracle/.eliza"];
 const FALLBACK_RECORD = /^\s*# oracle-runs-as-root:(.*)$/;
 // The only image whose entrypoint drops root, by tag or digest; rofl-image-refs.sh separately
 // requires the digest before a bundle is built.
@@ -97,6 +101,22 @@ function fallbackRecords(text) {
   return { withReason, empty };
 }
 
+/**
+ * True when every fallback record line is a YAML comment: the file read without those lines gives
+ * the same settings. A record line that is content of a value changes them, or stops the read.
+ */
+function recordsAreComments(text, doc, yaml) {
+  const without = text
+    .split(/\r?\n/)
+    .filter((line) => !FALLBACK_RECORD.test(line))
+    .join("\n");
+  try {
+    return JSON.stringify(yaml.load(without, { schema: yaml.CORE_SCHEMA })) === JSON.stringify(doc);
+  } catch {
+    return false;
+  }
+}
+
 function tmpfsRefusal(value) {
   if (!isStringList(value)) return "tmpfs must be a list of `<path>:" + TMPFS_OPTIONS + "` items";
   const seen = new Set();
@@ -108,8 +128,8 @@ function tmpfsRefusal(value) {
     const wellFormed =
       target.startsWith("/") && segments.length > 0 && segments.every((s) => /^[A-Za-z0-9_.-]+$/.test(s) && s !== "." && s !== "..");
     if (!wellFormed) return `tmpfs item ${show(item)} does not name an absolute path`;
-    if (TMPFS_FORBIDDEN.some((p) => target === p || target.startsWith(`${p}/`))) {
-      return `tmpfs item ${show(item)} covers ${target}, which the container needs from the machine`;
+    if (!TMPFS_ALLOWED.includes(target)) {
+      return `tmpfs item ${show(item)} is not at a place the oracle writes — tmpfs is allowed only at ${TMPFS_ALLOWED.join(" and ")}`;
     }
     if (options !== TMPFS_OPTIONS) return `tmpfs item ${show(item)} must have exactly the options ${TMPFS_OPTIONS}`;
     if (seen.has(target)) return `tmpfs lists ${target} twice`;
@@ -221,7 +241,13 @@ function hardeningRefusals(text, yaml) {
     });
   }
   let fallback = withReason.length > 0;
-  if (fallback && (withReason.length > 1 || empty > 0 || names.length > 1)) {
+  if ((fallback || empty > 0) && !recordsAreComments(text, doc, yaml)) {
+    refusals.push({
+      service: "",
+      why: "has the words of the root fallback record (# oracle-runs-as-root:) inside a value, not on a comment line — that records nothing",
+    });
+    fallback = false;
+  } else if (fallback && (withReason.length > 1 || empty > 0 || names.length > 1)) {
     refusals.push({
       service: "",
       why: "records the root fallback (# oracle-runs-as-root:) other than once, with a reason, in a file with one service",
@@ -241,9 +267,14 @@ function hardeningRefusals(text, yaml) {
 }
 
 /** True when the file records the root fallback the way hardeningRefusals accepts it. */
-function runsAsRootFallback(text) {
+function runsAsRootFallback(text, yaml) {
   const { withReason, empty } = fallbackRecords(text);
-  return withReason.length === 1 && empty === 0;
+  if (withReason.length !== 1 || empty !== 0) return false;
+  try {
+    return recordsAreComments(text, yaml.load(text, { schema: yaml.CORE_SCHEMA }), yaml);
+  } catch {
+    return false;
+  }
 }
 
 function loadYaml() {
@@ -271,7 +302,7 @@ if (require.main === module) {
     process.stderr.write(`❌ The compose hardening rule could not read ${file} (${err.code || "error"}).\n`);
     process.exit(2);
   }
-  if (mode === "fallback") process.exit(runsAsRootFallback(text) ? 0 : 1);
+  if (mode === "fallback") process.exit(runsAsRootFallback(text, loadYaml()) ? 0 : 1);
   // A name or reason never breaks the line protocol: control characters become a space.
   const oneLine = (s) => s.replace(/[\x00-\x1f\x7f]+/g, " ");
   const out = hardeningRefusals(text, loadYaml()).map(({ service, why }) => `${oneLine(service)}\x1f${oneLine(why)}\n`);

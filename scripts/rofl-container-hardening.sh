@@ -9,7 +9,7 @@
 # image's own user is `node`; its entrypoint starts as root only to reach the key service socket
 # and drops to `node`), `cap_drop: [ALL]`, at most
 # CHOWN, SETUID, SETGID and SETPCAP added back, `security_opt: [no-new-privileges:true]`,
-# `read_only: true`, no volume but the socket, tmpfs only `rw,noexec,nosuid,nodev,mode=1777`, and no
+# `read_only: true`, no volume but the socket, tmpfs only at /tmp and /app/oracle/.eliza as `rw,noexec,nosuid,nodev,mode=1777`, and no
 # other key (`privileged`, `pid`, `network_mode`, `devices`, `extends`, `<<`, ... are refused).
 # The recorded root fallback (`# oracle-runs-as-root: <reason>`) is held to exactly
 # `user: "0:0"`, `entrypoint: ["node", "src/index.js"]` and no `cap_add`. Its header says the rest.
