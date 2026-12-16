@@ -6,12 +6,14 @@ services:
     image: ghcr.io/tradableapp/tokenized-ai-agent@sha256:f53ae7597d3ba463163beeac6ce45ea695df760006acffb328c73236a33d671e
     platform: linux/amd64
     restart: on-failure
-    # The image's entrypoint (oracle/container-entrypoint.sh) starts as root only so that the
-    # oracle's own user can reach the key service socket below, then drops to that user for good,
-    # with no capability and no new privileges. So no user: and no entrypoint: here. Root's reach
-    # before the drop is the four capabilities it uses: CHOWN to give the socket the oracle's
-    # group, SETUID, SETGID and SETPCAP to change user and empty every capability set.
-    # scripts/rofl-preflight.sh refuses a file without these lines (rofl-container-hardening.sh).
+    # The image's own user is node, which the key service socket below refuses. So the image's
+    # entrypoint (oracle/container-entrypoint.sh) is started as root here, lets node reach the
+    # socket, then drops to node for good, with no capability and no new privileges; there is no
+    # entrypoint: here, which would skip that. Root's reach before the drop is the four
+    # capabilities it uses: CHOWN to give the socket node's group, SETUID, SETGID and SETPCAP to
+    # change user and empty every capability set. scripts/rofl-preflight.sh refuses a file that
+    # differs from these lines (scripts/lib/composeHardening.js).
+    user: "0:0"
     cap_drop:
       - ALL
     cap_add:
@@ -23,7 +25,11 @@ services:
       - no-new-privileges:true
     # Nothing in the image is written at run time. /tmp takes the database client's certificates
     # (oracle/src/postgresBootstrap.js); .eliza the framework's local database, which it uses only
-    # without Postgres, and the oracle does not start without Postgres here.
+    # without Postgres, and the oracle does not start without Postgres here. Both are mode 1777 so
+    # that node can write them after the drop (Podman's uid=/gid= tmpfs options are not relied
+    # on); no other process runs in the container to share them, and the client key is written
+    # 0600. noexec: nothing is run from either. A dependency that unpacked a native binary into
+    # /tmp and ran it would fail here; none is known (runbook section 5.2).
     read_only: true
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,mode=1777

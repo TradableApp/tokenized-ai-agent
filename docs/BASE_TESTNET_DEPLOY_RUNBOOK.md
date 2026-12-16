@@ -665,9 +665,10 @@ checklist and readings are kept in `sense-ai-e2e` (`docs/BASE_SEPOLIA_VERIFICATI
 
 ### 5.2 The container's user and flags (what only a boot proves)
 
-The image starts as root and its entrypoint (`oracle/container-entrypoint.sh`) drops to `node`
-before the oracle runs; the compose file drops every capability but four, sets
-no-new-privileges and makes the root filesystem read-only (CLAUDE.md, Docker section). The tests
+The compose file starts the image as root (`user: "0:0"`; the image's own default user is `node`)
+and its entrypoint (`oracle/container-entrypoint.sh`) drops to `node` before the oracle runs; the
+compose file drops every capability but four, sets no-new-privileges and makes the root filesystem
+read-only (CLAUDE.md, Docker section). The tests
 cover each decision with stubbed commands. Three things are known only on a machine:
 
 1. **The socket's real owner, group and mode.** The `[entrypoint]` line gives them as numbers in
@@ -692,12 +693,19 @@ cover each decision with stubbed commands. Three things are known only on a mach
 When the line is `[entrypoint] could not drop to uid 1000 gid 1000: …; the oracle is not started`
 or `[entrypoint] could not give the key service socket …; not started`, or `[OracleKeys]` is
 missing with `connect EACCES /run/rofl-appd.sock`, the oracle did not run. Read the reason, then
-use the agreed fallback, a compose-only change: under the service add
-`# oracle-runs-as-root: <the reason from the log>`, `user: "0:0"` and
-`entrypoint: ["node", "src/index.js"]`, remove `cap_add:` and keep every other flag. The preflight
-accepts it and says so on its ✅ line; rebuild, update and restart as for any compose change.
+use the agreed fallback, a compose-only change: under the service add one line
+`# oracle-runs-as-root: <the reason from the log>` and exactly
+`entrypoint: ["node", "src/index.js"]`, remove `cap_add:`, and keep `user: "0:0"` and every other
+flag. The preflight accepts only that shape, in a file with one service, and says so on its ✅ line; rebuild, update and restart as for any compose change.
 A write refused by the read-only root (`EROFS`) is fixed by a tmpfs for that path in the compose
 file, named with the path the log gives; not by removing `read_only`.
+
+**A note for any later service on the machine.** When the entrypoint gives the socket `node`'s
+group (`group set to 1000 …` on its line), every process on the machine running with gid 1000
+can connect to the key service, and the key service hands out the app's keys. Today the oracle
+is the only container. A sidecar added later must not run with gid 1000 (or join group 1000)
+while it mounts `/run/rofl-appd.sock`, or it gets the oracle's keys; the preflight refuses any
+volume but the socket and any `group_add`, but it does not know which gid another image runs as.
 
 ---
 

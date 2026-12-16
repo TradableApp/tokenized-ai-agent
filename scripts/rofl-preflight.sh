@@ -123,12 +123,13 @@ if [ -n "$built_from_refusal" ]; then
   exit 1
 fi
 
-# THE ORACLE RUNS HARDENED. The image's entrypoint starts as root only to reach the key service
-# socket and drops to the oracle's user for good; the compose file must not bypass it (`user:`,
-# `entrypoint:`) and must keep root's reach small before the drop: every capability dropped but
-# the four the entrypoint uses, no new privileges, a read-only root filesystem, not privileged.
-# The recorded root fallback is allowed and named on the ✅ line (rofl-container-hardening.sh).
-# A file the rule cannot read is a refusal, never a pass.
+# THE ORACLE RUNS HARDENED. The image's own user is `node`; its entrypoint starts as root only to
+# reach the key service socket and drops to `node` for good. The compose file starts it as root
+# (`user: "0:0"`), must not bypass it (`entrypoint:`), and must keep root's reach small before the
+# drop: every capability dropped but the four the entrypoint uses, no new privileges, a read-only
+# root filesystem, nothing of the machine mounted but the socket, and no key outside the rule's
+# allow-list. The file is read as YAML (scripts/lib/composeHardening.js). The recorded root
+# fallback is allowed and named on the ✅ line. A file the rule cannot read is a refusal, never a pass.
 hardening=""
 if ! hardening="$(rofl_hardening_refusals "$COMPOSE_FILE")"; then
   hardening=$'\037could not read the services and their settings'
@@ -142,9 +143,10 @@ if [ -n "$hardening" ]; then
       echo "  ✗ $why"
     fi
   done <<< "$hardening"
-  echo "   Each service sets no user: or entrypoint:, and has cap_drop [ALL], at most cap_add CHOWN,"
-  echo "   SETUID, SETGID, SETPCAP, security_opt no-new-privileges:true and read_only: true (see the"
-  echo "   Docker section of CLAUDE.md). This file is not regenerated: edit it, then commit it. No bundle was built."
+  echo "   Each service sets user: \"0:0\" and no entrypoint:, cap_drop [ALL], at most cap_add CHOWN, SETUID,"
+  echo "   SETGID, SETPCAP, security_opt [no-new-privileges:true], read_only: true, and no key outside the"
+  echo "   allow-list in scripts/lib/composeHardening.js (see the Docker section of CLAUDE.md). This file"
+  echo "   is not regenerated: edit it, then commit it. No bundle was built."
   exit 1
 fi
 runs_as_root_note=""
