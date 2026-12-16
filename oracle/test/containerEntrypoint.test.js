@@ -75,7 +75,7 @@ echo "oracle $* HOME=$HOME" >> "$STUB_LOG"
 };
 
 /** Runs the entrypoint in a fresh directory with stubbed commands; `socket` is "socket", "dir" or null. */
-async function run({ shell, euid = "0", socket = "socket", stat = "0 0 755", status = DROPPED_STATUS, env = {} } = {}) {
+async function run({ shell, euid = "0", socket = "socket", stat = "0 0 755", status = DROPPED_STATUS, startStatus = DROPPED_STATUS, env = {} } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ta-entry-"));
   const bin = path.join(dir, "bin");
   fs.mkdirSync(bin);
@@ -86,6 +86,8 @@ async function run({ shell, euid = "0", socket = "socket", stat = "0 0 755", sta
   fs.writeFileSync(log, "");
   const statusFile = path.join(dir, "status");
   fs.writeFileSync(statusFile, status);
+  const startStatusFile = path.join(dir, "start-status");
+  fs.writeFileSync(startStatusFile, startStatus);
 
   const socketPath = path.join(dir, "s.sock");
   let server = null;
@@ -107,6 +109,7 @@ async function run({ shell, euid = "0", socket = "socket", stat = "0 0 755", sta
       STUB_STAT: stat,
       ROFL_APPD_SOCKET: socketPath,
       ENTRYPOINT_PROC_STATUS: statusFile,
+      ENTRYPOINT_START_STATUS: startStatusFile,
       ...env,
     },
   });
@@ -166,6 +169,16 @@ for (const shell of SHELLS) {
       expect(lines[0]).to.include("owner 0 group 0 mode 0600");
       expect(lines[0]).to.include(`group set to ${ORACLE_GID}`);
       expect(lines[0]).to.include("mode now 0620");
+    });
+
+    it("says on its line which capability bounding set and no_new_privs the engine started it with", async function () {
+      // What proves on a machine that the engine honoured cap_drop, cap_add and
+      // no-new-privileges: CHOWN, SETGID, SETUID and SETPCAP are bits 0, 6, 7 and 8.
+      const startStatus = DROPPED_STATUS.replace("CapBnd:\t0000000000000000", "CapBnd:\t00000000000001c1");
+      const { code, stdout } = await run({ shell, startStatus });
+
+      expect(code, stdout).to.equal(0);
+      expect(stdout).to.include("started with capability bounding set 00000000000001c1 and no_new_privs 1");
     });
 
     it("treats a root group that can write the socket as not enough: it never joins group 0", async function () {
