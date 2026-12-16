@@ -78,6 +78,13 @@ COPY --from=builder --chown=node:node /app/oracle/package.json ./package.json
 # the agent EACCES's on `mkdir ./.eliza/.elizadb` at first boot.
 RUN chown node:node /app/oracle
 
-USER node
+# The image starts as root and its entrypoint drops to `node` for good before the oracle runs:
+# the ROFL key service socket, bind-mounted from the machine, is root's and refuses `node`, so
+# the entrypoint first lets `node` reach it (oracle/container-entrypoint.sh says how), then runs
+# the command through setpriv with no capability in any set and no new privileges. Started as
+# another user (a compose `user:`), it runs the command as it is. No `USER node` here: the drop
+# is the entrypoint's, and the compose files may not set `user:` (scripts/rofl-preflight.sh).
+COPY --chmod=0755 ./oracle/container-entrypoint.sh /usr/local/bin/oracle-entrypoint
 
+ENTRYPOINT ["/usr/local/bin/oracle-entrypoint"]
 CMD ["node", "src/index.js"]

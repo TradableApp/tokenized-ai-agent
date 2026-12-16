@@ -261,6 +261,17 @@ describe("container-entrypoint.sh as a file", function () {
     expect(fs.statSync(SCRIPT).mode & 0o111).to.not.equal(0);
   });
 
+  it("is the runner image's entrypoint, with the oracle as its command and no USER that would skip it", function () {
+    const dockerfile = fs.readFileSync(path.join(__dirname, "..", "..", "Dockerfile.oracle"), "utf8").split(/\r?\n/);
+    const runnerFrom = dockerfile.map((l) => /^FROM\s/i.test(l)).lastIndexOf(true);
+    const runner = dockerfile.slice(runnerFrom).map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
+
+    expect(runner).to.include("COPY --chmod=0755 ./oracle/container-entrypoint.sh /usr/local/bin/oracle-entrypoint");
+    expect(runner.filter((l) => /^ENTRYPOINT\s/i.test(l))).to.deep.equal(['ENTRYPOINT ["/usr/local/bin/oracle-entrypoint"]']);
+    expect(runner.filter((l) => /^CMD\s/i.test(l))).to.deep.equal(['CMD ["node", "src/index.js"]']);
+    expect(runner.filter((l) => /^USER\s/i.test(l))).to.deep.equal([]);
+  });
+
   it("passes shellcheck as POSIX sh", function () {
     const probe = spawnSync("shellcheck", ["--version"], { encoding: "utf8" });
     if (probe.error) this.skip();

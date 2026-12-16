@@ -6,11 +6,29 @@ services:
     # pinned from :base-testnet
     image: ghcr.io/tradableapp/tokenized-ai-agent@sha256:cf2fbc4360cbac817082096102121207846ee8c54c29849996de161f0fa80ccf
     platform: linux/amd64
-    entrypoint: /bin/sh -c 'node src/index.js'
     restart: on-failure
-    # The ROFL key service socket is root's on the machine, and the image's own user (node) is
-    # refused on it (connect EACCES), so the oracle would never get its keys.
-    user: "0:0"
+    # The image's entrypoint (oracle/container-entrypoint.sh) starts as root only so that the
+    # oracle's own user can reach the key service socket below, then drops to that user for good,
+    # with no capability and no new privileges. So no user: and no entrypoint: here. Root's reach
+    # before the drop is the four capabilities it uses: CHOWN to give the socket the oracle's
+    # group, SETUID, SETGID and SETPCAP to change user and empty every capability set.
+    # scripts/rofl-preflight.sh refuses a file without these lines (rofl-container-hardening.sh).
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - SETUID
+      - SETGID
+      - SETPCAP
+    security_opt:
+      - no-new-privileges:true
+    # Nothing in the image is written at run time. /tmp takes the database client's certificates
+    # (oracle/src/postgresBootstrap.js); .eliza the framework's local database, which it uses only
+    # without Postgres, and the oracle does not start without Postgres here.
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,mode=1777
+      - /app/oracle/.eliza:rw,noexec,nosuid,nodev,mode=1777
     volumes:
       - /run/rofl-appd.sock:/run/rofl-appd.sock
     # The live reasoning stream (oracle/src/stream/streamServer.js), the only port this
