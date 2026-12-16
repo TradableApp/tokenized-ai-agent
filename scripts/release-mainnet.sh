@@ -57,7 +57,7 @@ rm "${COMPOSE_FILE}.bak"
 # Build and push the version-tagged Docker image
 IMAGE_FULL_NAME="${IMAGE_BASE_NAME}:${NEW_VERSION}"
 echo "Building mainnet image: $IMAGE_FULL_NAME..."
-docker build --platform linux/amd64 -t "$IMAGE_FULL_NAME" -f Dockerfile.oracle .
+docker build --platform linux/amd64 --build-arg ORACLE_COMMIT="$(git rev-parse HEAD)" -t "$IMAGE_FULL_NAME" -f Dockerfile.oracle .
 
 echo "Pushing mainnet image..."
 docker push "$IMAGE_FULL_NAME"

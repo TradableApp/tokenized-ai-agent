@@ -542,7 +542,11 @@ describe("release-mainnet.sh", function () {
     expect(code, out).to.equal(0);
     expect(read(t)).to.equal(mainnetCompose(pinned("0.2.0", HEX_A, t.sha)));
     expect(fs.readFileSync(path.join(t.dir, "rofl.yaml"), "utf8")).to.include("version: 0.2.0");
-    expect(docker).to.deep.equal([`build --platform linux/amd64 -t ${IMAGE}:0.2.0 -f Dockerfile.oracle .`, `push ${IMAGE}:0.2.0`]);
+    // The image is built with the commit the pin records, which the oracle names its Sentry release after.
+    expect(docker).to.deep.equal([
+      `build --platform linux/amd64 --build-arg ORACLE_COMMIT=${t.sha} -t ${IMAGE}:0.2.0 -f Dockerfile.oracle .`,
+      `push ${IMAGE}:0.2.0`,
+    ]);
     expect(lookedUp(t)).to.deep.equal([`${IMAGE}:0.2.0`]);
     expect(out).to.include("compose.base-mainnet.yaml");
   });
@@ -564,7 +568,11 @@ describe("release-mainnet.sh", function () {
 
     expect(code, out).to.equal(0);
     expect(read(t)).to.equal(mainnetCompose(pinned("0.2.0", HEX_A, t.sha)));
-    expect(docker).to.deep.equal([`build --platform linux/amd64 -t ${IMAGE}:0.2.0 -f Dockerfile.oracle .`, `push ${IMAGE}:0.2.0`]);
+    // The image is built with the commit the pin records, which the oracle names its Sentry release after.
+    expect(docker).to.deep.equal([
+      `build --platform linux/amd64 --build-arg ORACLE_COMMIT=${t.sha} -t ${IMAGE}:0.2.0 -f Dockerfile.oracle .`,
+      `push ${IMAGE}:0.2.0`,
+    ]);
     expect(lookedUp(t)).to.deep.equal([`${IMAGE}:0.2.0`]);
   });
 

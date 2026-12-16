@@ -56,6 +56,13 @@ FROM node:24-slim
 
 WORKDIR /app
 
+# The commit the image is built from. Every image build passes `git rev-parse HEAD` (the
+# image:build:* scripts and release-mainnet.sh), and the oracle names its Sentry release after it
+# (oracle/src/sentryInit.js). A build without it carries an empty value, and the oracle then sends
+# its reports with no release and says so once at start-up.
+ARG ORACLE_COMMIT=""
+ENV ORACLE_COMMIT=${ORACLE_COMMIT}
+
 COPY --from=builder --chown=node:node /app/artifacts ./artifacts
 COPY --from=builder --chown=node:node /app/packages/shared-schema ./packages/shared-schema
 

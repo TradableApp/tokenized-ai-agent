@@ -574,7 +574,8 @@ describe("rofl-preflight.sh", function () {
     }
 
     // The image carries the commit it is built from (Dockerfile.oracle's ORACLE_COMMIT), and the
-    // oracle names its Sentry release after it. Every way the image is built passes it.
+    // oracle names its Sentry release after it. Every way the image is built passes it
+    // (release-mainnet.sh's build is run and its arguments read in pinImageDigest.test.js).
     const COMMIT_ARG = "--build-arg ORACLE_COMMIT=$(git rev-parse HEAD)";
 
     it("every image:build script passes the commit it is built from", function () {
@@ -583,13 +584,6 @@ describe("rofl-preflight.sh", function () {
       for (const name of builds) {
         expect(scripts[name], name).to.include(` ${COMMIT_ARG} `);
       }
-    });
-
-    it("release-mainnet.sh passes the commit its image is built from", function () {
-      const release = fs.readFileSync(path.join(REPO_ROOT, "scripts", "release-mainnet.sh"), "utf8");
-      const builds = release.split("\n").filter((line) => /^\s*docker build\b/.test(line));
-      expect(builds, "docker build lines").to.have.length(1);
-      expect(builds[0]).to.include(` --build-arg ORACLE_COMMIT="$(git rev-parse HEAD)" `);
     });
 
     it("Dockerfile.oracle puts the commit into the runner's environment", function () {

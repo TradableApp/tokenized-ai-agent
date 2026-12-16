@@ -297,6 +297,22 @@ function outgoingRequestIntegrations() {
 }
 
 /**
+ * The release the oracle reports to Sentry under, named after the commit its image was built from
+ * (`ORACLE_COMMIT`, which Dockerfile.oracle bakes into the image from the build argument every
+ * image build passes). Sentry groups errors by release, so an error is tied to the image that
+ * raised it. The value comes from the image, never from the env files.
+ */
+const SENTRY_RELEASE_PREFIX = "tokenized-ai-agent-oracle@";
+
+const FULL_COMMIT = /^[0-9a-f]{40}$/;
+
+/** The release for a commit, or none for anything that is not a full lower-case commit id. */
+function sentryReleaseFor(commit) {
+  const id = typeof commit === "string" ? commit.trim() : undefined;
+  return id !== undefined && FULL_COMMIT.test(id) ? `${SENTRY_RELEASE_PREFIX}${id}` : undefined;
+}
+
+/**
  * @param {{ transport?: Function }} [options] `transport` replaces the network, for tests that
  *        read what would have been sent.
  */
@@ -309,11 +325,18 @@ function initSentry({ transport } = {}) {
 
   const environment = process.env.SENTRY_ENVIRONMENT || "production";
   const tracesSampleRate = TRACE_RATES[environment] ?? 0.1;
+  const release = sentryReleaseFor(process.env.ORACLE_COMMIT);
+  if (!release) {
+    console.warn(
+      "[Sentry] The image carries no commit it was built from (ORACLE_COMMIT); reports will name no release.",
+    );
+  }
 
   Sentry.init({
     dsn,
     environment,
     tracesSampleRate,
+    ...(release ? { release } : {}),
     // Sentry's default prints an unhandled rejection's stack itself, as it is. The process's
     // own handler (index.js) prints the described error; Sentry still reports the rejection.
     integrations: [
@@ -345,4 +368,4 @@ function initSentry({ transport } = {}) {
   console.log(`[Sentry] Initialized for environment: ${environment}`);
 }
 
-module.exports = { initSentry, scrubSensitiveData, scrubbedEvent, redactedStandIn };
+module.exports = { initSentry, scrubSensitiveData, scrubbedEvent, redactedStandIn, sentryReleaseFor };
