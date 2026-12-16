@@ -594,6 +594,13 @@ describe("rofl-preflight.sh", function () {
       refused([...without("tmpfs"), "tmpfs: /tmp"], "tmpfs");
     });
 
+    it("refuses a tmpfs anywhere but the two places the oracle writes: one over the image's own files would hide them", function () {
+      for (const target of ["/etc", "/usr", "/app/oracle/src", "/app/oracle/node_modules", "/app/oracle", "/tmp/sub", "/home/node"]) {
+        refused([...without("tmpfs"), "tmpfs:", "  - /tmp:rw,noexec,nosuid,nodev,mode=1777", `  - ${target}:rw,noexec,nosuid,nodev,mode=1777`], "tmpfs");
+      }
+      rulePasses(service([...without("tmpfs"), "tmpfs:", "  - /tmp:rw,noexec,nosuid,nodev,mode=1777", "  - /app/oracle/.eliza:rw,noexec,nosuid,nodev,mode=1777"]));
+    });
+
     it("reads flow lists and quoted items as well as block lists", function () {
       const { code, out } = runPreflight(
         composeFixture(["- LOG_LEVEL=warn"], {
@@ -769,6 +776,14 @@ describe("rofl-preflight.sh", function () {
 
       it("refuses a record with no reason", function () {
         refused(["# oracle-runs-as-root:", ...FALLBACK.slice(1)], "entrypoint");
+      });
+
+      it("refuses a record that is text inside a value, not a comment line", function () {
+        // The same words as content of a block scalar and of a quoted value: the file has no
+        // comment that records the fallback, so the fallback's entrypoint is not allowed.
+        for (const carrier of [["restart: |", `  ${RECORD}`], [`restart: "on-failure`, `  ${RECORD}"`]]) {
+          ruleRefuses(service([...carrier, 'entrypoint: ["node", "src/index.js"]', ...without("cap_add")]), "oracle-runs-as-root");
+        }
       });
 
       it("refuses a record in a file with more than one service", function () {
