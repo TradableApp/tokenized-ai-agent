@@ -394,6 +394,11 @@ describe("pin-image-digest.sh", function () {
         "services:",
         "  oracle:",
         ...[].concat(imageLines).map((l) => `    ${l}`),
+        // The hardening every bundled oracle service carries (scripts/rofl-container-hardening.sh).
+        "    cap_drop: [ALL]",
+        "    cap_add: [CHOWN, SETUID, SETGID, SETPCAP]",
+        "    security_opt: [no-new-privileges:true]",
+        "    read_only: true",
         "    environment:",
         "      - PRIVATE_KEY=${PRIVATE_KEY:-}",
         `      ${MARKER}`,
