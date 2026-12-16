@@ -27,13 +27,18 @@
 # it is. One line on stdout says which way was taken; it carries ids, a mode and the socket's
 # path, nothing else.
 #
-# ROFL_APPD_SOCKET and ENTRYPOINT_PROC_STATUS are for the tests (oracle/test/containerEntrypoint.test.js);
+# The line also gives the capability bounding set and no_new_privs the engine started this script
+# with, before the drop: on a machine, that is what shows the compose file's cap_drop, cap_add and
+# no-new-privileges were honoured (the probe shows only the state after the drop).
+#
+# ROFL_APPD_SOCKET, ENTRYPOINT_PROC_STATUS and ENTRYPOINT_START_STATUS are for the tests (oracle/test/containerEntrypoint.test.js);
 # a deployment sets neither.
 set -eu
 
 ORACLE_USER=node
 SOCKET="${ROFL_APPD_SOCKET:-/run/rofl-appd.sock}"
 PROC_STATUS="${ENTRYPOINT_PROC_STATUS:-/proc/self/status}"
+START_STATUS="${ENTRYPOINT_START_STATUS:-/proc/self/status}"
 
 fail() {
   printf '[entrypoint] %s\n' "$*" >&2
@@ -69,6 +74,9 @@ uid="$(id -u "$ORACLE_USER")" || fail "no user '$ORACLE_USER' in the image; not 
 gid="$(id -g "$ORACLE_USER")" || fail "no group for '$ORACLE_USER' in the image; not started"
 home="$(getent passwd "$ORACLE_USER" | cut -d: -f6)"
 [ -n "$home" ] || home=/
+
+started="$(awk '$1 == "CapBnd:" { b = $2 } $1 == "NoNewPrivs:" { n = $2 } END { printf "%s and no_new_privs %s", (b == "" ? "unread" : b), (n == "" ? "unread" : n) }' "$START_STATUS" 2> /dev/null)" ||
+  started="unread"
 
 groups_flag=--clear-groups
 if [ -L "$SOCKET" ]; then
@@ -111,7 +119,7 @@ if ! probe="$(setpriv --reuid="$uid" --regid="$gid" "$groups_flag" \
   fail "could not drop to uid $uid gid $gid: ${probe:-no reason given}; the oracle is not started"
 fi
 
-printf '[entrypoint] %s; running as uid %s gid %s with no capabilities and no_new_privs\n' "$done_line" "$uid" "$gid"
+printf '[entrypoint] %s; started with capability bounding set %s; running as uid %s gid %s with no capabilities and no_new_privs\n' "$done_line" "$started" "$uid" "$gid"
 
 HOME="$home"
 export HOME
