@@ -18,15 +18,34 @@ describe("stuck submission alert", () => {
     const alert = sinon.stub().resolves();
     const report = sinon.stub();
     const readNonceGap = sinon.stub().resolves(1);
+    // The reminder's timer, run by hand: each entry is { fn, ms, cancelled }.
+    const timers = [];
     const alerter = createStuckSubmissionAlert({
       alert,
       report,
       readNonceGap,
       signerAddress: () => SIGNER,
       now: () => clock.ms,
+      schedule: (fn, ms) => {
+        const timer = { fn, ms, cancelled: false };
+        timers.push(timer);
+        return timer;
+      },
+      cancel: (timer) => {
+        if (timer) timer.cancelled = true;
+      },
       ...overrides,
     });
-    return { alerter, alert, report, readNonceGap, clock };
+    const pending = () => timers.filter((timer) => !timer.cancelled && !timer.ran);
+    /** Runs the reminder timer that is due, as the clock reaching it would. */
+    async function fireReminder() {
+      const [timer] = pending();
+      if (!timer) throw new Error("no reminder is scheduled");
+      timer.ran = true;
+      clock.ms += timer.ms;
+      await timer.fn();
+    }
+    return { alerter, alert, report, readNonceGap, clock, timers, pending, fireReminder };
   }
 
   const titles = (alert) => alert.getCalls().map((call) => call.args[0]);
@@ -74,23 +93,97 @@ describe("stuck submission alert", () => {
     expect(alert.callCount).to.equal(1);
   });
 
-  it("reminds once an hour while the stretch lasts", async () => {
-    const { alerter, alert, clock } = alerterAt();
+  // Later sends can fail before they have a hash (the same stuck nonce taken again), and then
+  // nothing calls noteStuck again: the reminder runs on its own timer while the stretch is open.
+  it("reminds once an hour while the stretch lasts, with no further stuck submission noted", async () => {
+    const { alerter, alert, pending, fireReminder } = alerterAt();
+    await alerter.noteStuck({ call: "submitAnswer", waitedMs: TWO_MINUTES });
     await alerter.noteStuck({ call: "submitAnswer", waitedMs: TWO_MINUTES });
 
-    clock.ms += REMIND_EVERY_MS - 1;
-    await alerter.noteStuck({ call: "submitAnswer", waitedMs: TWO_MINUTES });
-    expect(alert.callCount, "inside the hour").to.equal(1);
+    expect(pending().map((timer) => timer.ms)).to.deep.equal([REMIND_EVERY_MS]);
+    await fireReminder();
+    await fireReminder();
 
-    clock.ms += 1;
-    await alerter.noteStuck({ call: "submitAnswer", waitedMs: TWO_MINUTES });
     expect(titles(alert)).to.deep.equal([
       "CRITICAL: Oracle submission not mined",
       "CRITICAL: Oracle submissions still not mined",
+      "CRITICAL: Oracle submissions still not mined",
     ]);
-    // Three stuck submissions noted, over the hour since the first.
-    expect(alert.secondCall.args[1]).to.include("3 submission(s)");
+    // Two stuck submissions noted; the first reminder an hour after the first, the next at two.
+    expect(alert.secondCall.args[1]).to.include("2 submission(s)");
     expect(alert.secondCall.args[1]).to.include("60 minutes");
+    expect(alert.thirdCall.args[1]).to.include("120 minutes");
+    expect(pending(), "the next reminder is scheduled").to.have.lengthOf(1);
+  });
+
+  it("cancels the reminder when the stretch ends", async () => {
+    const { alerter, alert, pending, timers } = alerterAt();
+    await alerter.noteStuck({ call: "submitAnswer", waitedMs: TWO_MINUTES });
+
+    await alerter.noteMined();
+
+    expect(pending()).to.have.lengthOf(0);
+    // A timer that fires anyway (cancelled too late) sends nothing for a stretch that ended.
+    await timers[0].fn();
+    expect(titles(alert)).to.deep.equal([
+      "CRITICAL: Oracle submission not mined",
+      "RESOLVED: Oracle submissions are being mined again",
+    ]);
+  });
+
+  // The first alert waits for the nonce reads; a submission mined meanwhile ends the stretch, and
+  // a CRITICAL sent after that would be the last word the operator sees.
+  it("sends nothing for a stretch that ended while its alert waited for the nonce reads", async () => {
+    let answerGap;
+    const readNonceGap = () =>
+      new Promise((resolve) => {
+        answerGap = resolve;
+      });
+    const { alerter, alert, report } = alerterAt(1, { readNonceGap });
+
+    const stuck = alerter.noteStuck({ call: "submitAnswer", waitedMs: TWO_MINUTES });
+    await alerter.noteMined();
+    answerGap(1);
+    await stuck;
+
+    expect(titles(alert)).to.deep.equal([]);
+    sinon.assert.notCalled(report);
+    expect(alerter.isStuck()).to.equal(false);
+  });
+
+  it("sends no reminder for a stretch that ended while the reminder waited for the nonce reads", async () => {
+    let calls = 0;
+    let answerGap;
+    const readNonceGap = () => {
+      calls += 1;
+      if (calls === 1) return Promise.resolve(1);
+      return new Promise((resolve) => {
+        answerGap = resolve;
+      });
+    };
+    const { alerter, alert, fireReminder } = alerterAt(1, { readNonceGap });
+    await alerter.noteStuck({ call: "submitAnswer", waitedMs: TWO_MINUTES });
+
+    const reminder = fireReminder();
+    await alerter.noteMined();
+    answerGap(1);
+    await reminder;
+
+    expect(titles(alert)).to.deep.equal([
+      "CRITICAL: Oracle submission not mined",
+      "RESOLVED: Oracle submissions are being mined again",
+    ]);
+  });
+
+  it("says a refund can be claimed after an hour, not that the escrow refunds on its own", async () => {
+    const { alerter, alert, fireReminder } = alerterAt();
+    await alerter.noteStuck({ call: "submitAnswer", waitedMs: TWO_MINUTES });
+    await fireReminder();
+
+    for (const [, message] of alert.getCalls().map((call) => call.args)) {
+      expect(message).to.include("can claim a refund once it is an hour old");
+      expect(message).not.to.include("are refunded by the escrow");
+    }
   });
 
   it("ends the stretch, with one notice, when a submission is mined", async () => {
@@ -132,12 +225,16 @@ describe("stuck submission alert", () => {
   });
 
   describe("the nonce gap", () => {
-    it("says no transaction is waiting when pending equals latest", async () => {
+    // Some providers do not count transactions waiting in the pool in "pending", so a gap of 0
+    // says nothing either way.
+    it("calls a gap of 0 inconclusive, never a dropped transaction", async () => {
       const { alerter, alert } = alerterAt(1, { readNonceGap: sinon.stub().resolves(0) });
 
       await alerter.noteStuck({ call: "submitAnswer", waitedMs: TWO_MINUTES });
 
-      expect(alert.firstCall.args[1]).to.include("no transaction from this signer waiting");
+      const message = alert.firstCall.args[1];
+      expect(message).to.include("inconclusive");
+      expect(message).not.to.include("dropped");
     });
 
     for (const [name, readNonceGap] of [

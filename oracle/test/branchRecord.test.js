@@ -474,6 +474,47 @@ describe("branchRecord", () => {
       expect(slept).to.deep.equal([1000, 1000, 1000, 1000]);
     });
 
+    // A head read that throws is no progress, not the end of the lookup: only a head that cannot
+    // be read, or does not move, for the whole stall window fails it.
+    it("rides out a head read that throws, while it waits or at the start", async () => {
+      const answers = [new Error("503"), 500, 501, new Error("reset"), 502, 503];
+      let asked = 0;
+      const getHead = async () => {
+        const answer = answers[Math.min(asked++, answers.length - 1)];
+        if (answer instanceof Error) throw answer;
+        return answer;
+      };
+
+      // Depth 3: the first head read is 500; 503 settles it (503 - 3 = 500).
+      expect(await settledLookupEnd({ getHead, confirmationBlocks: 3, sleep: noSleep })).to.equal(
+        500,
+      );
+      expect(asked).to.equal(6);
+    });
+
+    it("fails as a read when the head cannot be read for the whole stall window", async () => {
+      let asked = 0;
+      const getHead = async () => {
+        asked += 1;
+        throw new Error("https://rpc.example/v2/SECRETKEY refused");
+      };
+
+      const error = await settledLookupEnd({
+        getHead,
+        confirmationBlocks: 3,
+        sleep: noSleep,
+        stallPolls: 4,
+      }).then(
+        () => undefined,
+        (e) => e,
+      );
+
+      expect(error).to.be.instanceOf(Error);
+      expect(error.message).not.to.include("SECRETKEY");
+      // The first ask and four more, each failed: five asks.
+      expect(asked).to.equal(5);
+    });
+
     it("fails as a read when the head is not a whole number", async () => {
       for (const value of [undefined, null, "lots", -1, 1.5]) {
         const error = await settledLookupEnd({
