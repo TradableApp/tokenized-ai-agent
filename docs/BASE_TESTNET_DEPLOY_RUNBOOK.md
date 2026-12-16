@@ -668,8 +668,8 @@ checklist and readings are kept in `sense-ai-e2e` (`docs/BASE_SEPOLIA_VERIFICATI
 The compose file starts the image as root (`user: "0:0"`; the image's own default user is `node`)
 and its entrypoint (`oracle/container-entrypoint.sh`) drops to `node` before the oracle runs; the
 compose file drops every capability but four, sets no-new-privileges and makes the root filesystem
-read-only (CLAUDE.md, Docker section). The tests
-cover each decision with stubbed commands. Three things are known only on a machine:
+read-only (CLAUDE.md, Docker section). The tests cover each decision with stubbed commands; what
+only a machine shows is below.
 
 1. **The socket's real owner, group and mode.** The `[entrypoint]` line gives them as numbers in
    `(owner U group G mode M)`, and what was done: `is the oracle user's`, `is writable by all`,
@@ -685,18 +685,42 @@ cover each decision with stubbed commands. Three things are known only on a mach
    (`00000000800405fb` for the eleven in its default list), and `no_new_privs 0` means no-new-privileges was dropped.
    The end of the line (`running as uid 1000 gid 1000 with no capabilities and no_new_privs`) is
    printed only after a probe through the same drop read `/proc/self/status` and found every id
-   `node`'s, every capability set empty and no_new_privs on.
+   `node`'s, the supplementary groups exactly the one joined (or none), every capability set empty
+   and no_new_privs on. A line that starts `[entrypoint] started as uid 1000, not root` means
+   `user: "0:0"` was not applied: the oracle runs as `node` and will be refused on the socket.
 3. **That nothing writes outside the two tmpfs.** Search the log from boot through the first
    answered prompt (a full smoke, §6) for `EROFS` and `read-only file system`: there must be none.
    Then `[OracleKeys] mode=rofl …` shows the socket answered `node`.
+4. **The commands the entrypoint names.** It calls each by absolute path (`/usr/bin/id`,
+   `/usr/bin/stat`, `/usr/bin/getent`, `/usr/bin/cut`, `/usr/bin/awk`, `/bin/chgrp`, `/bin/chmod`,
+   `/usr/bin/setpriv`, `/bin/sleep`), the paths Debian bookworm's packages install them at; the
+   image was not built for this check. A wrong path is a stop with a clear line, never a silent
+   start: any line naming one of these paths with `not found` means the image differs.
+5. **The chgrp and chmod without CAP_DAC_OVERRIDE or CAP_FOWNER.** Root changes the socket's
+   group with CAP_CHOWN and its mode as the socket's owner. If the socket is not root's
+   (`owner U` other than 0) and its group must change, the chmod is refused and the line is
+   `could not give the key service socket group write`: take the fallback.
+6. **No tight restart loop.** Podman restarts an `on-failure` container at once and without limit
+   (podman v5.4.1, `shouldRestart` and `handleRestartPolicy` in `libpod/container_internal.go`).
+   The entrypoint pauses 30 s before each failing exit, so a lasting fault shows one failure line
+   every 30 s or so in the log, not hundreds. Nothing alerts: the oracle never started, so its own
+   Slack and e-mail alerts and its heartbeat do not run; a stale heartbeat is the only outside sign.
+7. **Podman's own tmpfs.** Under `--read-only`, Podman v5.4.1 skips its default tmpfs for a path
+   the compose file already mounts (`addReadWriteTmpfsMounts` in `pkg/specgen/generate/storage.go`),
+   so `/tmp` keeps the compose file's options, and mounts are sorted by depth (`sortMounts` in
+   `libpod/util.go`), so the socket's bind mount lands on top of the `/run` tmpfs. Read from the
+   source, not seen: a boot that reaches `[OracleKeys]` with no mount error confirms both.
 
-When the line is `[entrypoint] could not drop to uid 1000 gid 1000: …; the oracle is not started`
-or `[entrypoint] could not give the key service socket …; not started`, or `[OracleKeys]` is
+When the line is `[entrypoint] could not drop to uid 1000 gid 1000: …; the oracle is not started`,
+`[entrypoint] could not give the key service socket …; not started`, `[entrypoint] could not read
+the key service socket's owner and mode; not started` or `[entrypoint] could not read the user it
+was started as; not started`, or `[OracleKeys]` is
 missing with `connect EACCES /run/rofl-appd.sock`, the oracle did not run. Read the reason, then
 use the agreed fallback, a compose-only change: under the service add one line
 `# oracle-runs-as-root: <the reason from the log>` and exactly
 `entrypoint: ["node", "src/index.js"]`, remove `cap_add:`, and keep `user: "0:0"` and every other
-flag. The preflight accepts only that shape, in a file with one service, and says so on its ✅ line; rebuild, update and restart as for any compose change.
+flag. The preflight accepts only that shape, in a file with one service, and says so on its ✅
+line; rebuild, update and restart as for any compose change.
 A write refused by the read-only root (`EROFS`) is fixed by a tmpfs for that path in the compose
 file, named with the path the log gives; not by removing `read_only`.
 
