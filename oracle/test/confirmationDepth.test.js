@@ -17,10 +17,10 @@ const { SUPPORTED_NETWORKS } = require("../src/contractUtility");
 
 describe("confirmationDepth — how far below the head the oracle reads", () => {
   describe("the default for each network", () => {
-    // 3 blocks on Base mainnet, about 2 s of chain on Base Sepolia, one block (the least) on
-    // Sapphire, and 0 where blocks are mined only on demand.
-    it("holds back 3 blocks on Base mainnet (2 s blocks: 3 x 2 s = 6 s)", () => {
-      expect(defaultConfirmationBlocks("base")).to.equal(3);
+    // About 2 s of chain on the Base networks, one block (the least) on Sapphire, and 0 where
+    // blocks are mined only on demand.
+    it("holds back 10 blocks on Base mainnet (200 ms blocks, measured 2026-12-16: 10 x 0.2 s = 2 s)", () => {
+      expect(defaultConfirmationBlocks("base")).to.equal(10);
     });
 
     it("holds back 10 blocks on Base Sepolia (200 ms blocks: 10 x 0.2 s = 2 s)", () => {
@@ -50,7 +50,7 @@ describe("confirmationDepth — how far below the head the oracle reads", () => 
       expect(confirmationBlocksFromEnv({ NETWORK_NAME: "baseSepolia" })).to.equal(10);
       expect(
         confirmationBlocksFromEnv({ NETWORK_NAME: "base", EVENT_CONFIRMATION_BLOCKS: "  " }),
-      ).to.equal(3);
+      ).to.equal(10);
     });
 
     it("takes a set whole number, 0 and the cap included", () => {

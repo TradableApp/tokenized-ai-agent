@@ -163,7 +163,7 @@ describe("rerun-dropped-request script", () => {
       expect(
         settingsFromEnv({ ...base, NETWORK_NAME: "base", BASE_MAINNET_RPC: "https://rpc.example/k" })
           .confirmationBlocks,
-      ).to.equal(3);
+      ).to.equal(10);
       expect(settingsFromEnv({ ...base, EVENT_CONFIRMATION_BLOCKS: "0" }).confirmationBlocks).to.equal(0);
     });
 
