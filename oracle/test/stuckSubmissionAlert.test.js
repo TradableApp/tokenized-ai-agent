@@ -202,6 +202,45 @@ describe("stuck submission alert", () => {
     expect(alerter.isStuck()).to.equal(false);
   });
 
+  it("sends its alerts one at a time, in the order they were raised, so a notice never overtakes the alert it ends", async () => {
+    // The alert channel is slow for the first alert only: its send is held open by hand.
+    let release;
+    const alert = sinon.stub().resolves();
+    alert.onFirstCall().returns(new Promise((resolve) => (release = resolve)));
+    const { alerter } = alerterAt(1_000_000, { alert });
+
+    const stuck = alerter.noteStuck({ call: "submitAnswer", waitedMs: TWO_MINUTES });
+    // Let the nonce read settle, so the first alert is on its way and not yet delivered.
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(titles(alert)).to.deep.equal(["CRITICAL: Oracle submission not mined"]);
+
+    const mined = alerter.noteMined();
+    await new Promise((resolve) => setImmediate(resolve));
+    // The notice waits for the alert before it: only one send is under way.
+    expect(titles(alert)).to.deep.equal(["CRITICAL: Oracle submission not mined"]);
+
+    release();
+    await Promise.all([stuck, mined]);
+    expect(titles(alert)).to.deep.equal([
+      "CRITICAL: Oracle submission not mined",
+      "RESOLVED: Oracle submissions are being mined again",
+    ]);
+  });
+
+  it("keeps sending after an alert that failed: the next one is not held behind it", async () => {
+    const alert = sinon.stub().resolves();
+    alert.onFirstCall().rejects(new Error("the alert channel is down"));
+    const { alerter } = alerterAt(1_000_000, { alert });
+
+    await alerter.noteStuck({ call: "submitAnswer", waitedMs: TWO_MINUTES });
+    await alerter.noteMined();
+
+    expect(titles(alert)).to.deep.equal([
+      "CRITICAL: Oracle submission not mined",
+      "RESOLVED: Oracle submissions are being mined again",
+    ]);
+  });
+
   it("starts a new stretch, with a new alert, after one ended", async () => {
     const { alerter, alert } = alerterAt();
     await alerter.noteStuck({ call: "submitAnswer", waitedMs: TWO_MINUTES });
