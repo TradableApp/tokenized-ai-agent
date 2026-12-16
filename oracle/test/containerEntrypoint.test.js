@@ -237,6 +237,41 @@ for (const shell of SHELLS) {
       expect(stdout).to.include("started with capability bounding set 00000000000001c1 and no_new_privs 1");
     });
 
+    it("changes nothing on a socket that anyone can write, and clears supplementary groups", async function () {
+      const { code, stdout, calls } = await run({ shell, stat: "0 0 777" });
+
+      expect(code, stdout).to.equal(0);
+      expect(named(calls, "chgrp")).to.deep.equal([]);
+      expect(named(calls, "chmod")).to.deep.equal([]);
+      const drops = named(calls, "setpriv");
+      expect(drops).to.have.length(2);
+      for (const drop of drops) {
+        for (const flag of DROP_FLAGS) expect(drop).to.include(` ${flag}`);
+        expect(drop).to.include(" --clear-groups ");
+      }
+      expect(named(calls, "oracle")).to.have.length(1);
+      const lines = stdout.split("\n").filter(Boolean);
+      expect(lines).to.have.length(1);
+      expect(lines[0]).to.include("owner 0 group 0 mode 0777");
+      expect(lines[0]).to.include("writable by all; nothing changed");
+    });
+
+    it("stops, touching nothing, at a socket it would have to change that root does not own: it holds no capability to change another owner's mode", async function () {
+      // The oracle's own socket without owner write, and another user's socket: both would need a
+      // chmod, which root can do here only on a file it owns (CAP_FOWNER is not among the four).
+      for (const stat of [`${ORACLE_UID} ${ORACLE_GID} 400`, "500 500 600", `500 ${ORACLE_GID} 640`]) {
+        const { code, stderr, calls } = await run({ shell, stat });
+
+        expect(code, stat).to.not.equal(0);
+        expect(named(calls, "chgrp"), stat).to.deep.equal([]);
+        expect(named(calls, "chmod"), stat).to.deep.equal([]);
+        expect(named(calls, "setpriv"), stat).to.deep.equal([]);
+        expect(named(calls, "oracle"), stat).to.deep.equal([]);
+        expect(stderr, stat).to.include("key service socket");
+        expect(stderr, stat).to.include("not root's");
+      }
+    });
+
     it("treats a root group that can write the socket as not enough: it never joins group 0", async function () {
       const { code, calls } = await run({ shell, stat: "0 0 770" });
 
