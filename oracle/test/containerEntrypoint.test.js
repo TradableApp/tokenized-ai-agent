@@ -274,7 +274,7 @@ describe("container-entrypoint.sh as a file", function () {
     expect(fs.statSync(SCRIPT).mode & 0o111).to.not.equal(0);
   });
 
-  it("is the runner image's entrypoint, with the oracle as its command and no USER that would skip it", function () {
+  it("is the runner image's entrypoint, with the oracle as its command, in an image whose default user is not root", function () {
     const dockerfile = fs.readFileSync(path.join(__dirname, "..", "..", "Dockerfile.oracle"), "utf8").split(/\r?\n/);
     const runnerFrom = dockerfile.map((l) => /^FROM\s/i.test(l)).lastIndexOf(true);
     const runner = dockerfile.slice(runnerFrom).map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
@@ -282,7 +282,11 @@ describe("container-entrypoint.sh as a file", function () {
     expect(runner).to.include("COPY --chmod=0755 ./oracle/container-entrypoint.sh /usr/local/bin/oracle-entrypoint");
     expect(runner.filter((l) => /^ENTRYPOINT\s/i.test(l))).to.deep.equal(['ENTRYPOINT ["/usr/local/bin/oracle-entrypoint"]']);
     expect(runner.filter((l) => /^CMD\s/i.test(l))).to.deep.equal(['CMD ["node", "src/index.js"]']);
-    expect(runner.filter((l) => /^USER\s/i.test(l))).to.deep.equal([]);
+    // A run that skips the compose file (`docker run`, an old compose with its own entrypoint) is
+    // the image's own user, never root: it fails closed on the socket. The compose files start the
+    // entrypoint as root with `user: "0:0"`.
+    expect(runner.filter((l) => /^USER\s/i.test(l))).to.deep.equal(["USER node"]);
+    expect(runner.indexOf("USER node")).to.be.below(runner.indexOf('ENTRYPOINT ["/usr/local/bin/oracle-entrypoint"]'));
   });
 
   it("passes shellcheck as POSIX sh", function () {

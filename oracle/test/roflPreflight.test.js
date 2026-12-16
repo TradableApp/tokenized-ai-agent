@@ -39,9 +39,11 @@ const HEAD = "__HEAD__";
 const builtFromLine = (sha) => `# image-built-from: ${sha}`;
 
 // What every deployed oracle service carries (scripts/rofl-container-hardening.sh): the image's
-// entrypoint drops root itself, so no `user:` or `entrypoint:`; every capability dropped but the
+// entrypoint drops root itself, so the service starts it as root (`user: "0:0"`; the image's own
+// default is its unprivileged user) and sets no `entrypoint:`; every capability dropped but the
 // four the entrypoint needs before the drop; no new privileges; a read-only root filesystem.
 const HARDENING = [
+  'user: "0:0"',
   "cap_drop:",
   "  - ALL",
   "cap_add:",
@@ -466,8 +468,10 @@ describe("rofl-preflight.sh", function () {
 
   describe("the oracle service runs hardened", function () {
     // The image's entrypoint starts as root only to reach the key service socket, then drops to
-    // the oracle's user for good. A compose file that runs the service as root, replaces that
-    // entrypoint, or leaves out the flags that limit what root can do before the drop is refused.
+    // the oracle's user for good. The image itself defaults to that user, so the compose file says
+    // `user: "0:0"` to start the entrypoint as root, and sets no `entrypoint:` that would skip it.
+    // A file that replaces that entrypoint, adds a key a deployed service has no use for, or leaves
+    // out the flags that limit what root can do before the drop is refused.
     const without = (...keys) => {
       const lines = [];
       let skipping = false;
@@ -486,18 +490,48 @@ describe("rofl-preflight.sh", function () {
       return out;
     };
 
+    // The rule alone, on a whole file: the bypasses below are written in shapes the preflight's
+    // other, line-based checks do not read, so they are tested on the rule the preflight sources.
+    const HARDENING_RULES = path.join(REPO_ROOT, "scripts", "rofl-container-hardening.sh");
+    const rule = (text) => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ta-hardening-"));
+      const file = path.join(dir, "compose.yaml");
+      fs.writeFileSync(file, text);
+      const result = require("node:child_process").spawnSync(
+        "bash",
+        ["-c", '. "$1"; rofl_hardening_refusals "$2"', "_", HARDENING_RULES, file],
+        { encoding: "utf8" },
+      );
+      return { code: result.status, out: result.stdout, err: result.stderr };
+    };
+    /** Refused by the rule: it exits non-zero or prints a refusal, and never passes in silence. */
+    const ruleRefuses = (text, why) => {
+      const { code, out, err } = rule(text);
+      expect(code !== 0 || out.trim() !== "", `passed:\n${text}`).to.equal(true);
+      if (why) expect(`${out}${err}`, text).to.include(why);
+    };
+    const rulePasses = (text) => {
+      const { code, out, err } = rule(text);
+      expect(code, err).to.equal(0);
+      expect(out, text).to.equal("");
+    };
+    const service = (lines, name = "oracle") =>
+      ["services:", `  ${name}:`, `    image: ${PINNED_IMAGE}`, ...lines.map((l) => `    ${l}`), ""].join("\n");
+
     it("passes the hardened service", function () {
       const { code, out } = runPreflight(composeFixture(["- LOG_LEVEL=warn"]));
       expect(code, out).to.equal(0);
       expect(out).to.not.include("runs as root");
     });
 
-    it('refuses a service that sets `user:` (the Base Sepolia `user: "0:0"`)', function () {
-      refused([...HARDENING, 'user: "0:0"'], "user:");
+    it('refuses a service without `user: "0:0"`: the image defaults to its own user, which cannot open the socket', function () {
+      refused(without("user"), 'user: "0:0"');
     });
 
-    it("refuses a service that sets `user:` to the image's own user too: the entrypoint must start as root to reach the socket", function () {
-      refused([...HARDENING, "user: node"], "user:");
+    it("refuses a service that sets `user:` to anything but root by id", function () {
+      for (const user of ["user: node", 'user: "1000:1000"', 'user: "0"', "user: root"]) {
+        refused([...without("user"), user], 'user: "0:0"');
+      }
     });
 
     it("refuses an entrypoint other than the image's", function () {
@@ -507,31 +541,59 @@ describe("rofl-preflight.sh", function () {
     it("refuses a service that does not drop every capability", function () {
       refused(without("cap_drop"), "cap_drop");
       refused([...without("cap_drop"), "cap_drop:", "  - NET_RAW"], "cap_drop");
+      refused([...without("cap_drop"), "cap_drop: []"], "cap_drop");
     });
 
     it("refuses a capability added back beyond the four the entrypoint needs", function () {
-      const out = refused([...HARDENING.slice(0, 7), "  - DAC_OVERRIDE", ...HARDENING.slice(7)], "DAC_OVERRIDE");
+      const out = refused([...HARDENING.slice(0, 8), "  - DAC_OVERRIDE", ...HARDENING.slice(8)], "DAC_OVERRIDE");
       expect(out).to.include("cap_add");
     });
 
-    it("refuses a service without no-new-privileges", function () {
+    it("refuses a service without no-new-privileges, or with any other security option", function () {
       refused(without("security_opt"), "no-new-privileges");
       refused([...without("security_opt"), "security_opt:", "  - no-new-privileges:false"], "no-new-privileges");
+      refused([...without("security_opt"), "security_opt:", "  - no-new-privileges:true", "  - seccomp=unconfined"], "security_opt");
+      refused([...without("security_opt"), "security_opt:", "  - no-new-privileges:true", "  - apparmor=unconfined"], "security_opt");
+      refused([...without("security_opt"), "security_opt:", "  - no-new-privileges:true", "  - no-new-privileges:false"], "security_opt");
     });
 
     it("refuses a service whose root filesystem is writable", function () {
       refused(without("read_only"), "read_only");
       refused([...without("read_only"), "read_only: false"], "read_only");
+      refused([...without("read_only"), 'read_only: "true"'], "read_only");
     });
 
-    it("refuses a privileged service", function () {
+    it("refuses a privileged service, however `true` is spelled", function () {
       refused([...HARDENING, "privileged: true"], "privileged");
+      refused([...HARDENING, "privileged: True"], "privileged");
+      refused([...HARDENING, "privileged: yes"], "privileged");
+    });
+
+    it("refuses the keys that reach the host: pid, network mode, devices, and any volume but the key service socket", function () {
+      refused([...HARDENING, "pid: host"], "pid");
+      refused([...HARDENING, "network_mode: host"], "network_mode");
+      refused([...HARDENING, "devices:", "  - /dev/sda:/dev/sda"], "devices");
+      refused([...HARDENING, "ipc: host"], "ipc");
+      refused([...HARDENING, "userns_mode: host"], "userns_mode");
+      refused([...HARDENING, "group_add:", "  - \"0\""], "group_add");
+      refused([...HARDENING, "command: [\"sh\", \"-c\", \"id\"]"], "command");
+      refused([...HARDENING, "env_file: oracle/.env.oracle"], "env_file");
+      // The fixture's own volume, plus one more, is refused for the extra one.
+      const out = runPreflight(composeFixture(["- LOG_LEVEL=warn"]).replace("      - /run/rofl-appd.sock:/run/rofl-appd.sock", "      - /run/rofl-appd.sock:/run/rofl-appd.sock\n      - /:/host")).out;
+      expect(out).to.include("volumes");
+    });
+
+    it("refuses a tmpfs that may run what is written to it, or that covers the socket's directory", function () {
+      refused([...without("tmpfs"), "tmpfs:", "  - /tmp:rw,exec,nosuid,nodev,mode=1777"], "tmpfs");
+      refused([...without("tmpfs"), "tmpfs:", "  - /run:rw,noexec,nosuid,nodev,mode=1777"], "tmpfs");
+      refused([...without("tmpfs"), "tmpfs: /tmp"], "tmpfs");
     });
 
     it("reads flow lists and quoted items as well as block lists", function () {
       const { code, out } = runPreflight(
         composeFixture(["- LOG_LEVEL=warn"], {
           hardening: [
+            "user: '0:0'",
             'cap_drop: ["ALL"]',
             "cap_add: [CHOWN, SETUID, 'SETGID', SETPCAP]",
             'security_opt: ["no-new-privileges:true"]',
@@ -553,16 +615,106 @@ describe("rofl-preflight.sh", function () {
       expect(out).to.not.include("service 'oracle'");
     });
 
+    describe("read as YAML, so no layout gets past it", function () {
+      const GOOD = ['user: "0:0"', "cap_drop: [ALL]", "cap_add: [CHOWN, SETUID, SETGID, SETPCAP]", "security_opt: [no-new-privileges:true]", "read_only: true"];
+
+      it("passes the hardened service written as a flow mapping, with comments and in any key order", function () {
+        rulePasses(
+          [
+            "services:",
+            "  # the oracle",
+            `  oracle: {read_only: true, security_opt: ["no-new-privileges:true"], cap_add: [SETPCAP, CHOWN, SETGID, SETUID], cap_drop: [ALL], user: "0:0", image: "${PINNED_IMAGE}"}`,
+            "",
+          ].join("\n"),
+        );
+      });
+
+      it("passes list items written at the key's own indent, and four-space indents", function () {
+        rulePasses(
+          [
+            "services:",
+            "    oracle:",
+            `        image: ${PINNED_IMAGE}`,
+            '        user: "0:0"',
+            "        cap_drop:",
+            "        - ALL",
+            "        cap_add:",
+            "        - CHOWN   # for the socket's group",
+            "        - SETUID",
+            "        - SETGID",
+            "        - SETPCAP",
+            "        security_opt:",
+            "        - no-new-privileges:true",
+            "        read_only: true",
+            "",
+          ].join("\n"),
+        );
+      });
+
+      it("refuses a privileged service written as a flow mapping", function () {
+        ruleRefuses(
+          [
+            "services:",
+            `  oracle: {image: "${PINNED_IMAGE}", user: "0:0", cap_drop: [ALL], cap_add: [CHOWN, SETUID, SETGID, SETPCAP], security_opt: ["no-new-privileges:true"], read_only: true, privileged: true}`,
+            "",
+          ].join("\n"),
+          "privileged",
+        );
+      });
+
+      it("refuses SYS_ADMIN added back in list items at the key's own indent", function () {
+        ruleRefuses(service(['user: "0:0"', "cap_drop: [ALL]", "cap_add:", "- CHOWN", "- SYS_ADMIN", "security_opt: [no-new-privileges:true]", "read_only: true"]), "SYS_ADMIN");
+      });
+
+      it("refuses `privileged: True` placed after the good lines", function () {
+        ruleRefuses(service([...GOOD, "privileged: True"]), "privileged");
+      });
+
+      it("refuses a service the old reader never saw: four-space indents, a quoted name", function () {
+        ruleRefuses(["services:", "    oracle:", `        image: ${PINNED_IMAGE}`, ""].join("\n"), "oracle");
+        ruleRefuses(["services:", '  "oracle":', `    image: ${PINNED_IMAGE}`, ""].join("\n"), "oracle");
+      });
+
+      it("refuses a key given twice, so a good first value cannot hide a bad second one", function () {
+        ruleRefuses(service([...GOOD, "read_only: false"]));
+        ruleRefuses(service([...GOOD, "cap_drop: []"]));
+      });
+
+      it("refuses settings merged in from an anchor, and a service that extends another", function () {
+        ruleRefuses(
+          ["x-base: &base", "  privileged: true", "services:", "  oracle:", "    <<: *base", `    image: ${PINNED_IMAGE}`, ...GOOD.map((l) => `    ${l}`), ""].join("\n"),
+          "<<",
+        );
+        ruleRefuses(service([...GOOD, "extends:", "  file: other.yaml", "  service: oracle"]), "extends");
+      });
+
+      it("refuses a file with no service, an empty services map, or anything but services at the top", function () {
+        ruleRefuses(["version: '3'", "volumes:", "  data: {}", ""].join("\n"), "no service");
+        ruleRefuses("services: {}\n", "no service");
+        ruleRefuses(["services:", "  oracle:", `    image: ${PINNED_IMAGE}`, ...GOOD.map((l) => `    ${l}`), "networks:", "  default: {}", ""].join("\n"), "networks");
+      });
+
+      it("refuses a file that is not YAML it can read, and one it cannot open", function () {
+        ruleRefuses("services:\n  oracle: {image: [\n");
+        const { code } = (() => {
+          const result = require("node:child_process").spawnSync(
+            "bash",
+            ["-c", '. "$1"; rofl_hardening_refusals "$2"', "_", HARDENING_RULES, path.join(os.tmpdir(), "ta-hardening-absent", "compose.yaml")],
+            { encoding: "utf8" },
+          );
+          return { code: result.status };
+        })();
+        expect(code).to.not.equal(0);
+      });
+    });
+
     describe("the recorded fallback: root with the flags only", function () {
       // Agreed in advance for the case the drop cannot work on the machine: the service runs as
       // root, the image's entrypoint is bypassed, and every flag above still holds. It is a
-      // compose-only change, written down in the file itself so the bundle shows it.
-      const FALLBACK = [
-        "# oracle-runs-as-root: the key service socket could not be reached after the drop",
-        'user: "0:0"',
-        'entrypoint: ["node", "src/index.js"]',
-        ...without("cap_add"),
-      ];
+      // compose-only change, written down in the file itself so the bundle shows it, and held to
+      // exactly these lines.
+      const RECORD = "# oracle-runs-as-root: the key service socket could not be reached after the drop";
+      const FALLBACK = [RECORD, 'entrypoint: ["node", "src/index.js"]', ...without("cap_add")];
 
       it("passes it and says so on the ✅ line", function () {
         const { code, out } = runPreflight(composeFixture(["- LOG_LEVEL=warn"], { hardening: FALLBACK }));
@@ -578,8 +730,34 @@ describe("rofl-preflight.sh", function () {
         refused(FALLBACK.filter((l) => l !== "read_only: true"), "read_only");
       });
 
+      it("refuses it with any other entrypoint", function () {
+        for (const entrypoint of ["entrypoint: node src/index.js", 'entrypoint: ["/bin/sh", "-c", "node src/index.js"]', 'entrypoint: ["node", "src/index.js", "--inspect"]']) {
+          refused([RECORD, entrypoint, ...without("cap_add")], "entrypoint");
+        }
+      });
+
+      it('refuses it with any user but "0:0"', function () {
+        refused([RECORD, 'entrypoint: ["node", "src/index.js"]', ...without("cap_add", "user"), "user: node"], 'user: "0:0"');
+      });
+
       it("refuses a record with no reason", function () {
-        refused(["# oracle-runs-as-root:", ...FALLBACK.slice(1)], "user:");
+        refused(["# oracle-runs-as-root:", ...FALLBACK.slice(1)], "entrypoint");
+      });
+
+      it("refuses a record in a file with more than one service", function () {
+        ruleRefuses(
+          [
+            "services:",
+            "  oracle:",
+            `    image: ${PINNED_IMAGE}`,
+            ...FALLBACK.map((l) => `    ${l}`),
+            "  helper:",
+            `    image: ${PINNED_IMAGE}`,
+            ...FALLBACK.slice(1).map((l) => `    ${l}`),
+            "",
+          ].join("\n"),
+          "oracle-runs-as-root",
+        );
       });
     });
   });
@@ -839,7 +1017,7 @@ describe("rofl-preflight.sh", function () {
 
     it("compares only the environment list: a KEY=value entry under a later key is not config", function () {
       const compose = composeFixture(MATCHING, {
-        moreServices: ["    labels:", "      - INVENTED_LABEL=invented-label-7702"],
+        moreServices: ["    annotations:", "      - INVENTED_LABEL=invented-label-7702"],
       });
       const { code, out } = runPreflight(compose, undefined, { envFiles: { specific: SPECIFIC, base: BASE } });
 
