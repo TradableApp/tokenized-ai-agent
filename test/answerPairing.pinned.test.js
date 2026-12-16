@@ -26,6 +26,10 @@ describe("submitAnswer — which pairings of prompt id and answer id the agent a
   const BRANCH_FEE = ethers.parseEther("2");
   const MOCK_CID = "QmXg9j4f8zYf8t7f8zYf8t7f8zYf8t7f8zYf8t7f8zYf8t7";
 
+  // Message ids are handed out in order from the first prompt, two per prompt, so this one is far
+  // past any id these tests reserve.
+  const UNKNOWN_MESSAGE_ID = 999_999_999n;
+
   // The escrow's EscrowStatus enum, in declaration order.
   const PENDING = 0n;
   const COMPLETE = 1n;
@@ -132,6 +136,8 @@ describe("submitAnswer — which pairings of prompt id and answer id the agent a
       .and.to.emit(escrow, "PaymentFinalized")
       .withArgs(ofUserTwo.answerMessageId);
 
+    expect(await aiAgent.isJobFinalized(ofUserTwo.answerMessageId)).to.equal(true);
+    expect(await aiAgent.isJobFinalized(ofUserOne.answerMessageId)).to.equal(false);
     const settled = await escrow.escrows(ofUserTwo.answerMessageId);
     expect(settled.user).to.equal(userTwo.address);
     expect(settled.status).to.equal(COMPLETE);
@@ -162,15 +168,22 @@ describe("submitAnswer — which pairings of prompt id and answer id the agent a
         .connect(oracle)
         .submitAnswer(first.promptMessageId, first.answerMessageId, FIRST_ANSWER_CIDS),
     )
-      .to.emit(escrow, "PaymentFinalized")
+      .to.emit(aiAgent, "AnswerMessageAdded")
+      .withArgs(first.conversationId, first.answerMessageId, MOCK_CID)
+      .and.to.emit(escrow, "PaymentFinalized")
       .withArgs(first.answerMessageId);
+
+    expect(await aiAgent.isJobFinalized(first.answerMessageId)).to.equal(true);
+    expect((await escrow.escrows(first.answerMessageId)).status).to.equal(COMPLETE);
+    expect(await aiAgent.messageToConversation(first.answerMessageId)).to.equal(
+      first.conversationId,
+    );
   });
 
   it("refuses a first answer whose prompt id belongs to no conversation, whatever answer id comes with it", async function () {
     const { aiAgent, escrow, userOne, oracle } = await loadFixture(deployWithTwoUsers);
     const sent = await sendFirstPrompt(aiAgent, escrow, userOne);
-    // Message ids are handed out in order, so one far past the two just reserved is unknown.
-    const unknownPromptId = sent.answerMessageId + 1000n;
+    const unknownPromptId = UNKNOWN_MESSAGE_ID;
     expect(await aiAgent.messageToConversation(unknownPromptId)).to.equal(0n);
 
     await expect(
