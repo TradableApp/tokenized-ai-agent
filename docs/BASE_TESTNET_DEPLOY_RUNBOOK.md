@@ -703,9 +703,11 @@ file, named with the path the log gives; not by removing `read_only`.
 **A note for any later service on the machine.** When the entrypoint gives the socket `node`'s
 group (`group set to 1000 …` on its line), every process on the machine running with gid 1000
 can connect to the key service, and the key service hands out the app's keys. Today the oracle
-is the only container. A sidecar added later must not run with gid 1000 (or join group 1000)
-while it mounts `/run/rofl-appd.sock`, or it gets the oracle's keys; the preflight refuses any
-volume but the socket and any `group_add`, but it does not know which gid another image runs as.
+is the only container, and the preflight allows only one service, running the oracle's image. A
+sidecar therefore needs that rule changed first; when it is, the sidecar must not run with gid
+1000 (or join group 1000) while it mounts `/run/rofl-appd.sock`, or it gets the oracle's keys, and
+it must not start as root (`user: "0:0"` is safe only for the oracle's image, whose entrypoint
+drops root).
 
 ---
 

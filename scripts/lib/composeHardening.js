@@ -12,6 +12,8 @@
  *   - sets `security_opt: [no-new-privileges:true]` and nothing else there, and `read_only: true`;
  *   - mounts nothing from the machine but the key service socket, and tmpfs only as
  *     `rw,noexec,nosuid,nodev,mode=1777`;
+ *   - is the only service in the file, and runs the oracle's image (ghcr.io/tradableapp/
+ *     tokenized-ai-agent): `user: "0:0"` is safe only for an image whose entrypoint drops root;
  *   - sets no other key: only the ones in ALLOWED_KEYS, each held to its shape below. Anything
  *     else (`privileged`, `pid`, `network_mode`, `devices`, `extends`, a merge key `<<`, ...) is
  *     refused by name.
@@ -37,6 +39,9 @@ const TMPFS_OPTIONS = "rw,noexec,nosuid,nodev,mode=1777";
 // A tmpfs here would hide what the container needs from the machine or the kernel.
 const TMPFS_FORBIDDEN = ["/proc", "/sys", "/dev", "/run"];
 const FALLBACK_RECORD = /^\s*# oracle-runs-as-root:(.*)$/;
+// The only image whose entrypoint drops root, by tag or digest; rofl-image-refs.sh separately
+// requires the digest before a bundle is built.
+const ORACLE_IMAGE = /^ghcr\.io\/tradableapp\/tokenized-ai-agent[@:]/;
 
 const ALLOWED_KEYS = [
   "build",
@@ -172,7 +177,10 @@ function serviceRefusals(svc, fallback) {
     why.push("environment must be a list or a map");
   }
   if ("build" in svc && !isPlainObject(svc.build)) why.push("build must be a map");
-  for (const key of ["image", "platform", "restart"]) {
+  if (typeof svc.image !== "string" || !ORACLE_IMAGE.test(svc.image)) {
+    why.push(`runs ${"image" in svc ? `the image ${show(svc.image)}` : "no image"} — user "0:0" is safe only for the oracle's image (ghcr.io/tradableapp/tokenized-ai-agent), whose entrypoint drops root`);
+  }
+  for (const key of ["platform", "restart"]) {
     if (key in svc && typeof svc[key] !== "string") why.push(`${key} must be a string`);
   }
   return why;
@@ -206,6 +214,12 @@ function hardeningRefusals(text, yaml) {
 
   const { withReason, empty } = fallbackRecords(text);
   const names = Object.keys(services);
+  if (names.length > 1) {
+    refusals.push({
+      service: "",
+      why: `has ${names.length} services — the rule allows one service, the oracle: every service starts as root (user "0:0"), which is safe only for the oracle's image`,
+    });
+  }
   let fallback = withReason.length > 0;
   if (fallback && (withReason.length > 1 || empty > 0 || names.length > 1)) {
     refusals.push({

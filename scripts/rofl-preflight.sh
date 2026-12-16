@@ -127,8 +127,9 @@ fi
 # reach the key service socket and drops to `node` for good. The compose file starts it as root
 # (`user: "0:0"`), must not bypass it (`entrypoint:`), and must keep root's reach small before the
 # drop: every capability dropped but the four the entrypoint uses, no new privileges, a read-only
-# root filesystem, nothing of the machine mounted but the socket, and no key outside the rule's
-# allow-list. The file is read as YAML (scripts/lib/composeHardening.js). The recorded root
+# root filesystem, nothing of the machine mounted but the socket, no key outside the rule's
+# allow-list, and no service but the oracle's image (the only one whose entrypoint drops root).
+# The file is read as YAML (scripts/lib/composeHardening.js). The recorded root
 # fallback is allowed and named on the ✅ line. A file the rule cannot read is a refusal, never a pass.
 hardening=""
 if ! hardening="$(rofl_hardening_refusals "$COMPOSE_FILE")"; then

@@ -242,11 +242,16 @@ describe("rofl-preflight.sh", function () {
     });
 
     it("accepts a quoted reference, and a registry host with a port", function () {
-      for (const imageLine of [`image: "${PINNED_IMAGE}"`, `image: localhost:5000/tokenized-ai-agent@${DIGEST}`]) {
-        const { code, out } = runPreflight(composeFixture(["- LOG_LEVEL=warn"], { imageLine }));
+      const quoted = runPreflight(composeFixture(["- LOG_LEVEL=warn"], { imageLine: `image: "${PINNED_IMAGE}"` }));
+      expect(quoted.code, quoted.out).to.equal(0);
 
-        expect(code, `${imageLine}\n${out}`).to.equal(0);
-      }
+      // The digest rule reads the host and port; the hardening rule then refuses the image, since
+      // `user: "0:0"` is safe only for the oracle's own image (scripts/lib/composeHardening.js).
+      const imageLine = `image: localhost:5000/tokenized-ai-agent@${DIGEST}`;
+      const { code, out } = runPreflight(composeFixture(["- LOG_LEVEL=warn"], { imageLine }));
+      expect(out, out).to.not.include("not pinned by digest");
+      expect(code, out).to.equal(1);
+      expect(out).to.include("safe only for the oracle's image");
     });
 
     it("refuses an image named by tag and digest", function () {

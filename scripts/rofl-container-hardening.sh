@@ -4,9 +4,10 @@
 # oracle/test/roflPreflight.test.js.
 #
 # The rule itself is scripts/lib/composeHardening.js, which reads the file as YAML (js-yaml, a
-# dependency of the repository root) and holds each service to an allow-list of keys with exact
-# values: `user: "0:0"` and no `entrypoint:` (the image's own user is `node`; its entrypoint starts
-# as root only to reach the key service socket and drops to `node`), `cap_drop: [ALL]`, at most
+# dependency of the repository root), allows one service only, running the oracle's image, and
+# holds it to an allow-list of keys with exact values: `user: "0:0"` and no `entrypoint:` (the
+# image's own user is `node`; its entrypoint starts as root only to reach the key service socket
+# and drops to `node`), `cap_drop: [ALL]`, at most
 # CHOWN, SETUID, SETGID and SETPCAP added back, `security_opt: [no-new-privileges:true]`,
 # `read_only: true`, no volume but the socket, tmpfs only `rw,noexec,nosuid,nodev,mode=1777`, and no
 # other key (`privileged`, `pid`, `network_mode`, `devices`, `extends`, `<<`, ... are refused).
