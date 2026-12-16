@@ -216,8 +216,8 @@ async function anyLogInRange({
  * on its own, so a reorg within the depth cannot make a branch look done that is not.
  *
  * The wait follows the head as long as it keeps moving; asked `stallPolls` times in a row with no
- * higher head, it fails as a read (never "not found"). A head that is not a whole number fails
- * the same way. At the defaults the wait is the depth in time: about 2 s on both Base networks
+ * higher head, or no head at all (a read that throws counts as no progress, at the start too),
+ * it fails as a read (never "not found"). A head that is not a whole number fails at once. At the defaults the wait is the depth in time: about 2 s on both Base networks
  * (10 blocks of 200 ms) and 6 s on Sapphire (1 block).
  *
  * @param {{ getHead: () => Promise<number|bigint>, confirmationBlocks: number,
@@ -234,34 +234,46 @@ async function settledLookupEnd({
   if (!Number.isSafeInteger(confirmationBlocks) || confirmationBlocks < 0) {
     throw new TypeError("A log lookup needs a whole confirmation depth.");
   }
+  // A head read that throws counts as no progress, like a head that did not move: one failed
+  // read does not end the lookup. An answer that is not a whole number is not a failed read but
+  // a wrong one, and fails the lookup at once.
   const readHead = async () => {
-    const answer = await getHead();
+    let answer;
+    try {
+      answer = await getHead();
+    } catch {
+      return null;
+    }
     const head = typeof answer === "number" || typeof answer === "bigint" ? Number(answer) : NaN;
     if (!Number.isSafeInteger(head) || head < 0) {
       throw new TypeError("The node gave back no usable head block.");
     }
     return head;
   };
-  const firstHead = await readHead();
+  // The first head read: every block up to it must be read, each once settled.
+  let firstHead = null;
   // The highest head seen: a backend behind answers a lower one, which is no progress.
-  let highest = firstHead;
+  let highest = null;
   let stillFor = 0;
-  while (settledHead(highest, confirmationBlocks) < firstHead) {
-    if (stillFor >= stallPolls) {
-      throw new Error(
-        `The chain head did not move in ${stallPolls} asks while the lookup waited for the newest blocks to settle.`,
-      );
-    }
-    await sleep(pollMs);
+  for (;;) {
     const head = await readHead();
-    if (head > highest) {
+    if (head !== null && (highest === null || head > highest)) {
       highest = head;
+      firstHead ??= head;
       stillFor = 0;
     } else {
       stillFor += 1;
     }
+    if (firstHead !== null && settledHead(highest, confirmationBlocks) >= firstHead) {
+      return settledHead(highest, confirmationBlocks);
+    }
+    if (stillFor >= stallPolls) {
+      throw new Error(
+        `The chain head could not be read, or did not move, in ${stallPolls} asks while the lookup waited for the newest blocks to settle.`,
+      );
+    }
+    await sleep(pollMs);
   }
-  return settledHead(highest, confirmationBlocks);
 }
 
 /**

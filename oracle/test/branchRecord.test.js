@@ -511,8 +511,9 @@ describe("branchRecord", () => {
 
       expect(error).to.be.instanceOf(Error);
       expect(error.message).not.to.include("SECRETKEY");
-      // The first ask and four more, each failed: five asks.
-      expect(asked).to.equal(5);
+      // Every ask fails, so every ask is one without progress: stallPolls (4) asks in all. (A
+      // first ask that reads a head is progress, so a head that never moves takes one ask more.)
+      expect(asked).to.equal(4);
     });
 
     it("fails as a read when the head is not a whole number", async () => {

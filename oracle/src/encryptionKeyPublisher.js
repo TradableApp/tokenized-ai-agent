@@ -25,8 +25,8 @@ const { describeError } = require("./errorDescription");
 /** How often the key on the agent is checked again. A check that finds the key is one read. */
 const CHECK_EVERY_MS = 5 * 60 * 1000;
 /**
- * Two minutes: about 600 blocks at the 200 ms measured on Base Sepolia, and 60 at a 2 s block
- * time. A receipt not in by then is stuck either way.
+ * Two minutes: about 600 blocks on either Base network, both of which make a block every 200 ms
+ * (Base mainnet measured on 2026-12-16). A receipt not in by then is stuck.
  */
 const RECEIPT_TIMEOUT_MS = 2 * 60 * 1000;
 const REMIND_EVERY_MS = 60 * 60 * 1000;

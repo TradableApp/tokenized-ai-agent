@@ -18,7 +18,14 @@
  * One alert per stretch: a stretch starts with the first stuck submission and ends when any
  * submission is next mined. A stuck nonce makes every submission and every retry in the stretch
  * stuck too, so those are counted and not alerted, with one reminder an hour while it lasts and
- * one notice when it ends. The alert carries what kind of submission it was, how long it was
+ * one notice when it ends. The reminder runs on its own timer (unref'd, cancelled when the
+ * stretch ends), not on further stuck submissions: a later send can fail before it has a hash
+ * (the stuck nonce taken again), and then nothing would note it.
+ *
+ * Every send is tied to its stretch. The alert and the reminder each wait up to 5 s for the
+ * nonce reads, and a submission mined meanwhile ends the stretch: then the alert or reminder is
+ * not sent. The ending notice goes only for a stretch whose alert was sent, so a stretch that
+ * ends while its alert waits sends nothing at all, and a CRITICAL never follows its RESOLVED. The alert carries what kind of submission it was, how long it was
  * waited for, the signer's public address and the gap between its pending and latest nonce as the
  * provider reports them; never a transaction hash, an RPC address, a payload or a prompt.
  *
@@ -42,6 +49,17 @@ const CALLS = new Set(["submitAnswer", "submitBranch", "submitConversationMetada
 
 const minutes = (ms) => Math.max(1, Math.round(ms / 60000));
 
+// What happens to a prompt left unanswered: the escrow does not pay it back by itself.
+const REFUND_TEXT =
+  "A user whose prompt goes unanswered can claim a refund once it is an hour old.";
+
+/** A timer that does not keep the process alive. */
+function unrefTimeout(fn, ms) {
+  const timer = setTimeout(fn, ms);
+  timer.unref?.();
+  return timer;
+}
+
 function plural(n, unit) {
   return `${n} ${unit}${n === 1 ? "" : "s"}`;
 }
@@ -52,7 +70,7 @@ function gapText(gap) {
     return "The signer's pending and latest nonces could not be read.";
   }
   if (gap === 0) {
-    return "The provider reports no transaction from this signer waiting (its pending nonce equals its latest): the transaction may have been dropped, and the retry sends a new one.";
+    return "The provider reports the signer's pending nonce equal to its latest. That is inconclusive: some providers do not count transactions waiting in the pool.";
   }
   return `The provider reports ${gap} transaction(s) from this signer sent and not mined (its pending nonce is ahead of its latest by ${gap}).`;
 }
@@ -66,6 +84,8 @@ function gapText(gap) {
  *   now?: () => number,
  *   remindEveryMs?: number,
  *   nonceReadTimeoutMs?: number,
+ *   schedule?: (fn: () => any, ms: number) => any,
+ *   cancel?: (timer: any) => void,
  * }} options
  */
 function createStuckSubmissionAlert({
@@ -76,8 +96,11 @@ function createStuckSubmissionAlert({
   now = monotonicNow,
   remindEveryMs = REMIND_EVERY_MS,
   nonceReadTimeoutMs = NONCE_READ_TIMEOUT_MS,
+  schedule = unrefTimeout,
+  cancel = clearTimeout,
 }) {
-  // { since, remindedAt, stuck } while submissions are stuck; null otherwise.
+  // { since, stuck, alerted, timer } while submissions are stuck; null otherwise. Each stretch is
+  // its own object, so a send can tell whether the stretch it was raised for is still open.
   let stretch = null;
 
   async function nonceGap() {
@@ -109,43 +132,63 @@ function createStuckSubmissionAlert({
     return typeof address === "string" && address !== "" ? `oracle ${address}` : "the oracle";
   }
 
+  function scheduleReminder(mine) {
+    mine.timer = schedule(
+      () =>
+        remind(mine).catch((error) => {
+          console.error(`[StuckSubmission] ${describeError(error)}`);
+        }),
+      remindEveryMs,
+    );
+  }
+
+  async function remind(mine) {
+    if (stretch !== mine) return;
+    const gap = await nonceGap();
+    // Ended while the nonce reads were made: its notice is sent, and nothing more is.
+    if (stretch !== mine) return;
+    scheduleReminder(mine);
+    await send(
+      "CRITICAL: Oracle submissions still not mined",
+      `${mine.stuck} submission(s) from ${signer()} have been sent and not mined over ${minutes(now() - mine.since)} minutes. ${gapText(gap)} Answers stay stalled until the stuck transaction is mined or replaced. ${REFUND_TEXT}`,
+    );
+  }
+
   async function noteStuck({ call, waitedMs }) {
     const kind = CALLS.has(call) ? call : "unknown";
-    const at = now();
     if (stretch !== null) {
       stretch.stuck += 1;
-      if (at - stretch.remindedAt < remindEveryMs) return;
-      // Taken before the await below, so a reminder is sent once however many arrive meanwhile.
-      stretch.remindedAt = at;
-      const { since, stuck } = stretch;
-      const gap = await nonceGap();
-      await send(
-        "CRITICAL: Oracle submissions still not mined",
-        `${stuck} submission(s) from ${signer()} have been sent and not mined over ${minutes(at - since)} minutes; the last was a ${kind} transaction. ${gapText(gap)} Answers stay stalled until the stuck transaction is mined or replaced, and unanswered prompts are refunded by the escrow after one hour.`,
-      );
       return;
     }
     // Taken before any await, so submissions stuck at the same moment send one alert.
-    stretch = { since: at, remindedAt: at, stuck: 1 };
+    const mine = { since: now(), stuck: 1, alerted: false, timer: null };
+    stretch = mine;
+    const gap = await nonceGap();
+    // A submission mined while the nonce reads were made ended the stretch: nothing is sent.
+    if (stretch !== mine) return;
+    mine.alerted = true;
+    scheduleReminder(mine);
     try {
       report(kind);
     } catch (error) {
       console.error(`[StuckSubmission] The report was not sent: ${describeError(error)}`);
     }
-    const gap = await nonceGap();
     await send(
       "CRITICAL: Oracle submission not mined",
-      `A ${kind} transaction from ${signer()} was sent and is still not mined after ${plural(minutes(waitedMs), "minute")} of waiting for its receipt. ${gapText(gap)} The event goes to the retry queue as usual. While submissions are not mined, answers stall and unanswered prompts are refunded by the escrow after one hour. Look at the signer's pending transactions on a block explorer: a transaction stuck at a low fee holds every later one behind it until it is mined or replaced at the same nonce with a higher fee. No further alert is sent for stuck submissions until one is mined, apart from a reminder each hour.`,
+      `A ${kind} transaction from ${signer()} was sent and is still not mined after ${plural(minutes(waitedMs), "minute")} of waiting for its receipt. ${gapText(gap)} The event goes to the retry queue as usual. While submissions are not mined, answers stall. ${REFUND_TEXT} Look at the signer's pending transactions on a block explorer: a transaction stuck at a low fee holds every later one behind it until it is mined or replaced at the same nonce with a higher fee. No further alert is sent for stuck submissions until one is mined, apart from a reminder each hour.`,
     );
   }
 
   async function noteMined() {
     if (stretch === null) return;
-    const { since, stuck } = stretch;
+    const mine = stretch;
     stretch = null;
+    cancel(mine.timer);
+    // Its alert was never sent (the stretch ended while the alert waited): nothing to resolve.
+    if (!mine.alerted) return;
     await send(
       "RESOLVED: Oracle submissions are being mined again",
-      `A submission from ${signer()} was mined after ${minutes(now() - since)} minutes in which ${stuck} submission(s) were not mined.`,
+      `A submission from ${signer()} was mined after ${minutes(now() - mine.since)} minutes in which ${mine.stuck} submission(s) were not mined.`,
     );
   }
 

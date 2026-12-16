@@ -43,7 +43,9 @@ const DEFAULT_CONFIRMATION_BLOCKS = Object.freeze({
 const UNKNOWN_NETWORK_CONFIRMATION_BLOCKS = Math.max(...Object.values(DEFAULT_CONFIRMATION_BLOCKS));
 
 // 300 blocks of Sapphire's ~6 s is ~30 min, half the escrow's one-hour refund window; on the
-// Base networks (200 ms blocks), 60 s. A deeper setting would leave most prompts to the refund, so it stops start-up.
+// Base networks (200 ms blocks), 60 s. A deeper setting would leave most prompts to the refund,
+// so it stops start-up. A branch lookup waits the depth in time too (settledLookupEnd), holding
+// a work slot meanwhile: at the cap, up to 60 s on Base and about 30 min on Sapphire.
 const MAX_CONFIRMATION_BLOCKS = 300;
 
 /** The depth a network holds back when EVENT_CONFIRMATION_BLOCKS is not set. */
