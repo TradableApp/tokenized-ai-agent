@@ -516,6 +516,7 @@ notes that used to sit on A.8/A.9 predate it. Read-only commands (`rofl trust-ro
 ---
 
 ## 5. Phase C — Boot verification (`oasis rofl machine logs --deployment base-testnet` → tmp file; passphrase)
+- [ ] The container's own line, first: `[entrypoint] key service socket /run/rofl-appd.sock (…): …; started with capability bounding set 00000000000001c1 and no_new_privs 1; running as uid 1000 gid 1000 with no capabilities and no_new_privs`, then `[OracleKeys] mode=rofl app=… signer=0x…`. What each part proves, and what to do when either is missing, is in [§5.2](#52-the-containers-user-and-flags-what-only-a-boot-proves).
 - [ ] `✓ Project built successfully` (multi-stage re-bundle in the TEE).
 - [ ] Trust root verified — **no light-block loop** (confirms A.1).
 - [ ] `[BrainContext]` — **NOT** `market context disabled`; Cloud SQL mTLS connects to the Cloud SQL instance (name and address are in the operator's private notes).
@@ -661,6 +662,42 @@ the proxy's own limits, answer times and `blockLag` under load) is part of the r
 checklist and readings are kept in `sense-ai-e2e` (`docs/BASE_SEPOLIA_VERIFICATION.md`). If
 `ulimit -n` inside the oracle's container is below 1024, or far above it, change
 `ASSUMED_DESCRIPTOR_LIMIT` in `streamConfig.js` to match.
+
+### 5.2 The container's user and flags (what only a boot proves)
+
+The image starts as root and its entrypoint (`oracle/container-entrypoint.sh`) drops to `node`
+before the oracle runs; the compose file drops every capability but four, sets
+no-new-privileges and makes the root filesystem read-only (CLAUDE.md, Docker section). The tests
+cover each decision with stubbed commands. Three things are known only on a machine:
+
+1. **The socket's real owner, group and mode.** The `[entrypoint]` line gives them as numbers in
+   `(owner U group G mode M)`, and what was done: `is the oracle user's`, `is writable by all`,
+   `is writable by the oracle's group` or `joining group G` (nothing changed on the socket), or
+   `group set to 1000 and group write added, mode now M` (the socket's group and mode were
+   changed on the machine). Record the numbers in the boot lessons below the first time.
+   `absent` or `not a socket` on a ROFL machine means the bind mount is missing: the oracle will
+   have no keys.
+2. **That the engine honoured the flags.** `started with capability bounding set
+   00000000000001c1 and no_new_privs 1` is the compose file's set (CHOWN, SETGID, SETUID and
+   SETPCAP: bits 0, 6, 7 and 8) and no-new-privileges, read by the entrypoint before the drop.
+   Any other value means a flag was not applied: Podman's default set is wider
+   (`00000000800405fb` for the eleven in its default list), and `no_new_privs 0` means no-new-privileges was dropped.
+   The end of the line (`running as uid 1000 gid 1000 with no capabilities and no_new_privs`) is
+   printed only after a probe through the same drop read `/proc/self/status` and found every id
+   `node`'s, every capability set empty and no_new_privs on.
+3. **That nothing writes outside the two tmpfs.** Search the log from boot through the first
+   answered prompt (a full smoke, §6) for `EROFS` and `read-only file system`: there must be none.
+   Then `[OracleKeys] mode=rofl …` shows the socket answered `node`.
+
+When the line is `[entrypoint] could not drop to uid 1000 gid 1000: …; the oracle is not started`
+or `[entrypoint] could not give the key service socket …; not started`, or `[OracleKeys]` is
+missing with `connect EACCES /run/rofl-appd.sock`, the oracle did not run. Read the reason, then
+use the agreed fallback, a compose-only change: under the service add
+`# oracle-runs-as-root: <the reason from the log>`, `user: "0:0"` and
+`entrypoint: ["node", "src/index.js"]`, remove `cap_add:` and keep every other flag. The preflight
+accepts it and says so on its ✅ line; rebuild, update and restart as for any compose change.
+A write refused by the read-only root (`EROFS`) is fixed by a tmpfs for that path in the compose
+file, named with the path the log gives; not by removing `read_only`.
 
 ---
 
@@ -1383,7 +1420,7 @@ mainnet run can check for it up front instead of rediscovering it.
 | A testnet machine stopped with `oasis rofl machine stop` never serves again after `machine restart`: `machine show` still says `accepted` with the same proxy URL and `Paid until`, the URL fails the TLS handshake and `machine logs` returns **404** (seen 2026-11-25, 18 min waited) | The stop command sent is a terminate: the rented machine is gone | Do not stop a testnet machine you still need. For a fresh machine remove the deployment's `machines:` block from `rofl.yaml` and deploy again |
 | A one-off test needs a ROFL app of its own | `oasis rofl create` stakes 100 TEST (100 ROSE on mainnet) | The stake comes back in full on `oasis rofl remove` (measured 2026-11-25: 157.998 TEST before, 152.954 after one 5 TEST hour and gas). Reusing an existing app instead overwrites that app's enclave policy on chain, which then needs a `rofl update` to put back |
 | A long-lived response through the ROFL proxy ends after about 30 s (`UND_ERR_SOCKET`, curl exit 18) | The proxy on the testnet provider closes every connection 30.3 to 30.5 s after it opens, with frames every 0.5 s or with none; the same server held 75 s locally (measured 2026-11-25; not yet measured on a mainnet machine) | The stream server must end each connection itself in under 30 s and the reader reconnect from its cursor: set `STREAM_MAX_CONN_MS` below 30000 wherever its default is higher (the settings list in section 5.1 gives the default of the code you deploy). The proxy speaks HTTP/1.1 and does not buffer or compress |
-| The oracle logs `connect EACCES /run/rofl-appd.sock` at boot and no `[OracleKeys]` line; it never has a signer (seen 2026-12-06 on a mainnet medium machine) | The key service socket on the machine belongs to root, and the image's own user (`node`) is refused on it | The Base Sepolia compose files run the oracle as `user: "0:0"`. Check the first boot's log for the `[OracleKeys]` line before anything else, and settle the same for `compose.base-mainnet.yaml` before the first mainnet deploy |
+| The oracle logs `connect EACCES /run/rofl-appd.sock` at boot and no `[OracleKeys]` line; it never has a signer (seen 2026-12-06 on a mainnet medium machine) | The key service socket on the machine belongs to root, and the image's own user (`node`) is refused on it | Until the image's entrypoint dropped root itself, the Base Sepolia compose files ran the oracle as `user: "0:0"`. Now the entrypoint makes the socket reachable by `node` and drops to it; check the `[entrypoint]` line and then the `[OracleKeys]` line on the first boot ([§5.2](#52-the-containers-user-and-flags-what-only-a-boot-proves)) |
 | The stream's custom name fails the TLS handshake although its DNS records are right | The proxy read the records at boot, when they were missing or wrong (section 5.1) | Restart the machine once both records resolve; do not keep retrying, each failure counts against the certificate authority's limit |
 | The first prompt after the oracle role is granted takes minutes (252 s on 2026-12-06) | The oracle only starts answering once it holds the role, and it first scans from its start block in the provider's log range (10 blocks a request on the free tier: about 21,000 blocks took 4.5 minutes) | Expected. Give the first smoke a long timeout and time the oracle on a later prompt (49 to 70 s in the run that followed) |
 | After a new machine and new DNS records, a restart still leaves the stream's custom name with no certificate (2026-12-08: about 8 h lost, no run that night) | Each new machine prints a new `oasis-rofl-verification` value. The proxy checks the TXT record only when the machine is set up (deploy or restart), for about a minute, through public resolvers (Google, Cloudflare, Quad9). The first boot, before the record was changed, made those resolvers keep the old value for the record's TTL (4 h then), and a restart inside that time read the old value again | Keep the A and TXT records at the DNS host's shortest TTL (300 s). After the deploy: read the new values from `machine show`, publish them, check the three resolvers answer with the new value, wait one more TTL, then restart once. On 2026-12-09 this gave stream health `200` 70 s after the restart |
@@ -1478,7 +1515,7 @@ and waits for its one-hour refund.
 - [ ] Before the ownership handover, the oracle role is moved to the oracle's own address and the deploy wallet's removed, in the order in §1.1 (never the removal first).
 - [ ] Safe threshold and signer set confirmed; Tenderly simulation green before any batch is sent.
 - [ ] Wait one heartbeat interval before judging boot; read `machine show` → `net.oasis.error` before reading logs.
-- [ ] **The service's user is settled in `compose.base-mainnet.yaml`.** The key service socket refused the image's own user on the machine image of 2026-12-06 (boot lessons above). Either the mainnet file runs the service as on Base Sepolia, or a narrower way in (the socket's group, or an entrypoint that opens the socket and drops to the image's user) has been proven on a Base Sepolia machine first. The first boot's log must show the `[OracleKeys]` line.
+- [ ] **The drop from root is proven on a Base Sepolia machine before the mainnet deploy.** The key service socket refused the image's own user on the machine image of 2026-12-06 (boot lessons above). The image's entrypoint now makes the socket reachable and drops to that user, and the compose files are hardened; a Base Sepolia boot of the same image must have shown every check in [§5.2](#52-the-containers-user-and-flags-what-only-a-boot-proves) (the `[entrypoint]` line with the expected bounding set and no_new_privs, `[OracleKeys]`, no `EROFS` through an answered prompt). If it needed the root fallback, `compose.base-mainnet.yaml` takes the same lines, with the same reason. The mainnet first boot's log must show the same.
 - [ ] Payload mirror: the production `<bucket>` applied via Cloud Build on promotion to `prod`; writer key minted and pasted single-line (§9); `payloadMirror.failed` stays 0 across the first heartbeat after the first answered prompt.
 
 ## Footguns
