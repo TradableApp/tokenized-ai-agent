@@ -210,7 +210,7 @@ function createStuckSubmissionAlert({
     }
     await send(
       "CRITICAL: Oracle submission not mined",
-      `A ${kind} transaction from ${signer()} was sent and is still not mined after ${plural(minutes(waitedMs), "minute")} of waiting for its receipt. ${gapText(gap)} The event goes to the retry queue as usual. While submissions are not mined, answers stall. ${REFUND_TEXT} Look at the signer's pending transactions on a block explorer: a transaction stuck at a low fee holds every later one behind it until it is mined or replaced at the same nonce with a higher fee. No further alert is sent for stuck submissions until one is mined, apart from a reminder each hour.`,
+      `A ${kind} transaction from ${signer()} was sent and is still not mined after ${plural(minutes(waitedMs), "minute")} of waiting for its receipt. ${gapText(gap)} The event goes to the retry queue as usual. While submissions are not mined, answers stall. ${REFUND_TEXT} Look at the signer's pending transactions on a block explorer: a transaction stuck at a low fee holds every later one behind it until it is mined or replaced at the same nonce with a higher fee. Once it is, this alert ends with the next submission the oracle has mined, not with the replacement itself, so a reminder can still come before the notice. No further alert is sent for stuck submissions until one is mined, apart from a reminder each hour.`,
     );
   }
 

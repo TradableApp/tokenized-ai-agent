@@ -666,7 +666,13 @@ async function signerNonceGap() {
   return Number(pending) - Number(latest);
 }
 
-/** Wait for one confirmation of `tx`, for at most RECEIPT_WAIT_TIMEOUT_MS. */
+/**
+ * Wait for one confirmation of `tx`, for at most RECEIPT_WAIT_TIMEOUT_MS. A receipt here also
+ * ends a stretch of stuck submissions (stuckSubmissionAlert.js), so this is for the oracle's own
+ * submissions. Its one other caller, the localnet `addOracle` at start-up, runs before any
+ * submission can be stuck, when there is no stretch to end; a new caller that is not a
+ * submission should wait on `tx.wait` itself.
+ */
 async function waitForReceipt(tx) {
   const receipt = await tx.wait(1, RECEIPT_WAIT_TIMEOUT_MS);
   void stuckSubmissions.noteMined();

@@ -122,7 +122,10 @@ const BRANCH_LOOKUP_RETRY_BASE_MS = 1000;
 // While a lookup waits for the newest blocks to settle (settledLookupEnd): how often it asks the
 // head, and how many asks in a row may find the head no higher before the wait fails as a read.
 // 30 asks 1 s apart is 30 s with no new block: five Sapphire blocks (~6 s), 150 on the Base
-// networks (200 ms). Expressed in time, so it holds whatever the block time.
+// networks (200 ms). Expressed in time, so it holds whatever the block time. It tells a chain
+// that has stopped; it does not bound the whole wait, which lasts the depth in time. So with a
+// large configured depth on a slow chain, a pause of 30 s during the wait fails the lookup as a
+// read and it is tried again, rather than waited through.
 const SETTLE_POLL_MS = 1000;
 const SETTLE_STALL_POLLS = 30;
 
