@@ -257,6 +257,16 @@ describe("stuck submission alert", () => {
     ]);
   });
 
+  it("says when its ending notice comes: with the oracle's next mined submission, not with the replacement itself", async () => {
+    const { alerter, alert } = alerterAt();
+
+    await alerter.noteStuck({ call: "submitAnswer", waitedMs: TWO_MINUTES });
+
+    const message = alert.firstCall.args[1];
+    expect(message).to.include("replaced at the same nonce with a higher fee");
+    expect(message).to.include("ends with the next submission the oracle has mined");
+  });
+
   it("starts a new stretch, with a new alert, after one ended", async () => {
     const { alerter, alert } = alerterAt();
     await alerter.noteStuck({ call: "submitAnswer", waitedMs: TWO_MINUTES });
