@@ -104,6 +104,7 @@ const {
   branchRecordKey,
   branchStanding,
   metadataStanding,
+  settledLookupEnd,
 } = require("./oracleState/branchRecord");
 const {
   payloadText,
@@ -129,6 +130,7 @@ const {
 const { describeError, describedError, errorKind } = require("./errorDescription");
 const { refundWindowBlocks, resumeFrom } = require("./catchUpWindow");
 const {
+  confirmationBlocksFromEnv,
   confirmationDepthLine,
   isMinedOnDemand,
   resolveConfirmationDepth,
@@ -164,6 +166,7 @@ const {
 const { createOutageTracker } = require("./oracleState/outageTracker");
 const { createRoleGate } = require("./oracleRoleGate");
 const { createKeyPublisher } = require("./encryptionKeyPublisher");
+const { createStuckSubmissionAlert } = require("./stuckSubmissionAlert");
 
 const NAMESPACE_UUID = "f7e8a6a0-8d5d-4f7d-8f8a-8c7d6e5f4a3b";
 const STATE_FILE_PATH = path.resolve(__dirname, "../oracle-state.json");
@@ -571,6 +574,9 @@ function initForTest(testComponents) {
   if (testComponents.monotonicNow) buildAlertThrottles(testComponents.monotonicNow);
   catchUpSleep = testComponents.catchUpSleep ?? sleepMs;
   lookupSleep = testComponents.lookupSleep ?? sleepMs;
+  // 0 unless a test asks for a depth: the stubbed head of most tests never moves, and a lookup
+  // with a depth waits for it to move (settledLookupEnd).
+  confirmationBlocksInForce = testComponents.confirmationBlocks ?? 0;
   pollSleep = testComponents.pollSleep ?? sleepMs;
   metadataInProcessLimit = testComponents.metadataInProcessLimit ?? METADATA_IN_PROCESS_LIMIT;
   if (testComponents.stateStore) {
@@ -623,16 +629,54 @@ async function requireLockBeforeSend() {
 const txMutex = guardMutex(new Mutex(), confirmLockHeld);
 
 // How long a transaction's receipt is waited for, inside the lock above, before the wait gives
-// up. Base makes a block every 2 s (Base Sepolia was measured at 200 ms), so a healthy network
-// includes a transaction within a few seconds; two minutes is 60 Base blocks and 600 on Base
-// Sepolia, which a healthy network never reaches. When it is reached ethers v6 rejects with code
+// up. Both Base networks make a block every 200 ms (Base mainnet measured on 2026-12-16), so a
+// healthy network includes a transaction within a few seconds; two minutes is 600 blocks, which
+// a healthy network never reaches. When it is reached ethers v6 rejects with code
 // TIMEOUT, the lock is released, and the caller settles the submission by its hash
 // (minedDespiteFailedWait) or hands it to the retry handling.
 const RECEIPT_WAIT_TIMEOUT_MS = 2 * 60 * 1000;
 
-/** Wait for one confirmation of `tx`, for at most RECEIPT_WAIT_TIMEOUT_MS. */
-function waitForReceipt(tx) {
-  return tx.wait(1, RECEIPT_WAIT_TIMEOUT_MS);
+/**
+ * Tells an operator when submissions stop being mined (stuckSubmissionAlert.js): one alert per
+ * stretch, a reminder each hour, a notice when one is mined again. It never changes what happens
+ * to the submission. Raised from minedDespiteFailedWait; ended by any submission mined.
+ */
+const stuckSubmissions = createStuckSubmissionAlert({
+  alert: sendAlert,
+  report: (call) =>
+    Sentry.captureMessage("Oracle submission not mined", {
+      level: "error",
+      tags: { site: "submission_stuck", call },
+    }),
+  readNonceGap: signerNonceGap,
+  signerAddress: () => signer?.address,
+});
+
+/**
+ * How many transactions from the signer the provider holds as sent and not mined: its pending
+ * nonce less its latest. Two reads of one cheap call, made only when an alert is sent. A
+ * load-balanced provider can answer the two from different backends, so the alert says the gap is
+ * as the provider reports it.
+ */
+async function signerNonceGap() {
+  const [pending, latest] = await Promise.all([
+    provider.getTransactionCount(signer?.address, "pending"),
+    provider.getTransactionCount(signer?.address, "latest"),
+  ]);
+  return Number(pending) - Number(latest);
+}
+
+/**
+ * Wait for one confirmation of `tx`, for at most RECEIPT_WAIT_TIMEOUT_MS. A receipt here also
+ * ends a stretch of stuck submissions (stuckSubmissionAlert.js), so this is for the oracle's own
+ * submissions. Its one other caller, the localnet `addOracle` at start-up, runs before any
+ * submission can be stuck, when there is no stretch to end; a new caller that is not a
+ * submission should wait on `tx.wait` itself.
+ */
+async function waitForReceipt(tx) {
+  const receipt = await tx.wait(1, RECEIPT_WAIT_TIMEOUT_MS);
+  void stuckSubmissions.noteMined();
+  return receipt;
 }
 
 // Job Queue: Limits concurrency to 5.
@@ -2071,15 +2115,31 @@ function storedExtrasFrom({ reasoning, sources, answerAttempt }, reasoningDurati
  * under it. Never asked for a `JobAlreadyFinalized` revert, which the handler's
  * own branch keeps. Never throws: a receipt that cannot be read counts as not mined.
  */
-async function minedDespiteFailedWait(error, txHash) {
+async function minedDespiteFailedWait(error, txHash, call) {
   if (typeof txHash !== "string" || txHash === "") return false;
   if (isContractError(error, "JobAlreadyFinalized")) return false;
+  let receipt;
   try {
-    const receipt = await provider.getTransactionReceipt(txHash);
-    return receipt?.status === 1;
+    receipt = await provider.getTransactionReceipt(txHash);
   } catch {
     return false;
   }
+  if (receipt) {
+    // Mined, succeeded or reverted: the signer's nonce moved on, so submissions are not stuck.
+    void stuckSubmissions.noteMined();
+    return receipt.status === 1;
+  }
+  // The stuck-submission trigger. Only here is a submission known to be sent and still not mined
+  // after the whole wait: the wait reached its time limit (ethers' TIMEOUT) and the read by hash
+  // found no receipt. A read that threw (above) says nothing either way, and a wait that failed
+  // for another reason (a dropped connection) did not wait the whole time. Every submission
+  // passes through here, so this one place covers answers, branches and metadata updates, on the
+  // first run and on every retry. Never awaited: it only tells, and the caller hands the
+  // submission to the retry exactly as before.
+  if (error?.code === "TIMEOUT") {
+    void stuckSubmissions.noteStuck({ call, waitedMs: RECEIPT_WAIT_TIMEOUT_MS });
+  }
+  return false;
 }
 
 /**
@@ -2709,7 +2769,9 @@ async function handlePrompt(
       // The wait threw, but this run's own transaction may have landed: its receipt, read by
       // hash, confirms it, and it is then this run's answer like any other. Otherwise the error
       // goes on to the handler's catch unchanged (a cancellation, another replica, a failure).
-      if (!(await minedDespiteFailedWait(submitError, sentTxHash))) throw submitError;
+      if (!(await minedDespiteFailedWait(submitError, sentTxHash, "submitAnswer"))) {
+        throw submitError;
+      }
       submitted = true;
       console.log(
         `  ✅ Answer for prompt ${promptMessageId} was mined, though waiting for its receipt failed. Tx: ${sentTxHash}`,
@@ -2997,7 +3059,9 @@ async function handleRegeneration(
       // The wait threw, but this run's own transaction may have landed: its receipt, read by
       // hash, confirms it, and it is then this run's answer like any other. Otherwise the error
       // goes on to the handler's catch unchanged (a cancellation, another replica, a failure).
-      if (!(await minedDespiteFailedWait(submitError, sentTxHash))) throw submitError;
+      if (!(await minedDespiteFailedWait(submitError, sentTxHash, "submitAnswer"))) {
+        throw submitError;
+      }
       submitted = true;
       console.log(
         `  ✅ Regeneration for prompt ${promptMessageId} was mined, though waiting for its receipt failed. Tx: ${sentTxHash}`,
@@ -3219,7 +3283,9 @@ async function handleBranch(
         );
       } catch (submitError) {
         // A branch that was mined is done: retrying it would submit the same branch again.
-        if (!(await minedDespiteFailedWait(submitError, sentTxHash))) throw submitError;
+        if (!(await minedDespiteFailedWait(submitError, sentTxHash, "submitBranch"))) {
+          throw submitError;
+        }
         console.log(
           `  ✅ Branch ${newConversationId} was mined, though waiting for its receipt failed. Tx: ${sentTxHash}`,
         );
@@ -3359,19 +3425,28 @@ async function isAppliedBranch(
 
 /**
  * Is there a ConversationBranched event for this new conversation from `fromBlock` to the head?
- * Read EVENT_BATCH_SIZE blocks at a time, as the scan reads, paced and bounded by anyLogInRange,
- * and stops at the first one. The new conversation id is indexed, so each query is filtered by
- * the node. Throws a RetryableError when the chain cannot be read (a head below `fromBlock`
- * included): the branch is then neither submitted nor dropped. A range over the lookup's cap is
- * let through as BranchLookupTooLongError, which is not retried.
+ * Only settled blocks are read (head less the confirmation depth, as the scan reads), once every
+ * block up to the head seen at the start is settled (settledLookupEnd). Read EVENT_BATCH_SIZE
+ * blocks at a time, paced and bounded by anyLogInRange, and stops at the first one. The new
+ * conversation id is indexed, so each query is filtered by the node. Throws a RetryableError when
+ * the chain cannot be read (a head below `fromBlock`, or a head that stops moving before the
+ * newest blocks settle, included): the branch is then neither submitted nor dropped. A range over
+ * the lookup's cap is let through as BranchLookupTooLongError, which is not retried.
  */
 async function branchMinedSince(newConversationKey, fromBlock) {
   try {
-    const head = Number(await provider.getBlockNumber());
+    // Only settled blocks, as the scan reads, and not before every block up to the head seen now
+    // is settled: a branch mined in the newest blocks is then read, not missed and sent twice
+    // (settledLookupEnd in oracleState/branchRecord.js).
+    const toBlock = await settledLookupEnd({
+      getHead: () => provider.getBlockNumber(),
+      confirmationBlocks: confirmationBlocksInForce ?? confirmationBlocksFromEnv(),
+      sleep: lookupSleep,
+    });
     const filter = contract.filters.ConversationBranched(null, BigInt(newConversationKey));
     return await anyLogInRange({
       fromBlock,
-      toBlock: head,
+      toBlock,
       batchSize: positiveIntFromEnv("EVENT_BATCH_SIZE", DEFAULT_EVENT_BATCH_SIZE),
       readLogs: (from, to) => contract.queryFilter(filter, from, to),
       sleep: lookupSleep,
@@ -3484,7 +3559,11 @@ async function handleMetadataUpdate(user, conversationId, payload, roflEncrypted
         );
       } catch (submitError) {
         // An update that was mined is done: retrying it would submit the same update again.
-        if (!(await minedDespiteFailedWait(submitError, sentTxHash))) throw submitError;
+        if (
+          !(await minedDespiteFailedWait(submitError, sentTxHash, "submitConversationMetadata"))
+        ) {
+          throw submitError;
+        }
         console.log(
           `  ✅ Metadata update for conversation ${conversationId} was mined, though waiting for its receipt failed. Tx: ${sentTxHash}`,
         );
@@ -4384,6 +4463,10 @@ function sleepMs(ms) {
 let catchUpSleep = sleepMs;
 // The pause the branch lookup takes between its queries and before a retry (branchMinedSince).
 let lookupSleep = sleepMs;
+// The confirmation depth start() resolved, which the branch lookup reads to as the scan does
+// (branchMinedSince). Null before start(), when the lookup resolves it from the environment the
+// same way; a test sets its own (initForTest).
+let confirmationBlocksInForce = null;
 // The poll loop's wait between passes. A test hands in its own to run each pass when it says.
 let pollSleep = sleepMs;
 
@@ -4708,6 +4791,7 @@ async function start() {
     networkName: NETWORK_NAME,
   });
   const confirmationBlocks = confirmationDepth.blocks;
+  confirmationBlocksInForce = confirmationBlocks;
   console.log(confirmationDepthLine(confirmationDepth, NETWORK_NAME));
 
   // Liveness beat. Standalone and entirely off the prompt path — core reads the newest
