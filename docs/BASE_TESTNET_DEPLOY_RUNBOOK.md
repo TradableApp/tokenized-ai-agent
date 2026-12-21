@@ -391,10 +391,10 @@ transfer or whose balances rebase is not supported.
      has no switch document, which the dApp reads as open, so before the build is published the
      owner closes the new agent's switch with the harness repository's script, in `sense-ai-e2e`:
      `scripts/prompts-switch.sh close --project <production Firebase project id> --chain 8453 --agent <new agent> --reason maintenance --yes`.
-     Then the owner publishes the build; then, once the mainnet stack check is merged in
-     `sense-ai-e2e`, runs `scripts/testnet/verify-stack.sh --network mainnet` there and goes on
-     only when it exits 0; and only then opens the switch (`scripts/prompts-switch.sh open` with
-     the same `--project`, `--chain` and `--agent`, and `--yes`).
+     Then the owner publishes the build, runs `scripts/testnet/verify-stack.sh --network mainnet`
+     there (its `docs/MAINNET_CHECK.md` says what it reads) and goes on only when it exits 0; and
+     only then opens the switch (`scripts/prompts-switch.sh open` with the same `--project`,
+     `--chain` and `--agent`, and `--yes`).
    - **The testnet faucet** (test networks only): `requestTestTokens` in the `Tradable`
      repository's functions, deployed to the sandbox project only, sends the token its functions
      environment names in `ABLE_TOKEN_ADDRESS`. Set that to the new token, fund the faucet wallet
