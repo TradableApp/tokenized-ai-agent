@@ -45,10 +45,13 @@ const promptLog = (options) =>
   encodedLog("PromptSubmitted", [USER, 12n, 40n, 41n, "0x1234", "0x5678"], options);
 
 function providerWith(logs, { status = 1, branchedLogs = [], getLogs } = {}) {
+  // The head is 9000 when first asked and one block more on each read after it, as a live chain
+  // moves on while a lookup waits for its newest blocks to settle.
+  let head = 9000;
   return {
     getTransactionReceipt: async (hash) =>
       hash.toLowerCase() === TX ? { status, blockNumber: 500, logs } : null,
-    getBlockNumber: async () => 9000,
+    getBlockNumber: async () => head++,
     // The agent's ConversationBranched logs, for the one case the script asks the chain.
     getLogs: getLogs ?? (async () => branchedLogs),
   };
@@ -153,6 +156,27 @@ describe("rerun-dropped-request script", () => {
         expect(error.message).to.not.include("SECRET");
         expect(error.message).to.not.include("https://");
       }
+    });
+
+    it("reads the confirmation depth as the oracle does: the network's default, or the setting", () => {
+      expect(settingsFromEnv(base).confirmationBlocks).to.equal(10);
+      expect(
+        settingsFromEnv({ ...base, NETWORK_NAME: "base", BASE_MAINNET_RPC: "https://rpc.example/k" })
+          .confirmationBlocks,
+      ).to.equal(10);
+      expect(settingsFromEnv({ ...base, EVENT_CONFIRMATION_BLOCKS: "0" }).confirmationBlocks).to.equal(0);
+    });
+
+    it("refuses a confirmation depth the oracle would refuse, naming the setting, never the value", () => {
+      let error;
+      try {
+        settingsFromEnv({ ...base, EVENT_CONFIRMATION_BLOCKS: "SECRETKEY" });
+      } catch (e) {
+        error = e;
+      }
+      expect(error).to.be.instanceOf(RerunRefusedError);
+      expect(error.message).to.include("EVENT_CONFIRMATION_BLOCKS");
+      expect(error.message).to.not.include("SECRET");
     });
 
     it("refuses a Sapphire network: the remedy is for the EVM agent", () => {
@@ -340,6 +364,67 @@ describe("rerun-dropped-request script", () => {
       });
 
       expect((await run(provider)).outcome).to.equal("already-done");
+    });
+
+    // As the oracle's own lookup: only settled blocks (head less the confirmation depth) are
+    // read, and a branch mined in the blocks unsettled when the lookup began is still found.
+    describe("with a confirmation depth: only settled blocks are read", () => {
+      const DEPTH = 3;
+
+      function recordingProvider(minedAt) {
+        const heads = [];
+        const ranges = [];
+        let head = 9000;
+        const provider = {
+          ...providerWith([branchLog()]),
+          getBlockNumber: async () => {
+            heads.push(head);
+            return head++;
+          },
+          getLogs: async ({ fromBlock, toBlock }) => {
+            ranges.push({ fromBlock, toBlock, newestHead: heads[heads.length - 1] });
+            return minedAt !== undefined && fromBlock <= minedAt && minedAt <= toBlock ? [{}] : [];
+          },
+        };
+        return { provider, heads, ranges };
+      }
+
+      it("finds a branch mined inside the depth of the first head seen, so queues nothing", async () => {
+        // 8,999 is above the first settled head (9,000 - 3 = 8,997).
+        const { provider, heads, ranges } = recordingProvider(8_999);
+
+        const result = await run(provider, { batchSize: 5000, confirmationBlocks: DEPTH });
+
+        expect(result.outcome).to.equal("already-done");
+        // 9,000 first, then three more blocks until the settled head (9,003 - 3) reaches 9,000.
+        expect(heads).to.deep.equal([9000, 9001, 9002, 9003]);
+        for (const { toBlock, newestHead } of ranges) {
+          expect(toBlock).to.be.at.most(newestHead - DEPTH);
+        }
+        expect(ranges[ranges.length - 1].toBlock).to.equal(9000);
+        expect(await store.countFailedJobs()).to.deep.equal({ pending: 0, exhausted: 0 });
+      });
+
+      it("queues a branch not found once every block up to the first head seen is settled", async () => {
+        const { provider, ranges } = recordingProvider();
+
+        const result = await run(provider, { batchSize: 5000, confirmationBlocks: DEPTH });
+
+        expect(result.outcome).to.equal("queued");
+        expect(ranges.map(({ fromBlock, toBlock }) => [fromBlock, toBlock])).to.deep.equal([
+          [500, 5499],
+          [5500, 9000],
+        ]);
+      });
+
+      it("fails as a read, queuing nothing, when the head stops moving before it settles", async () => {
+        const provider = { ...providerWith([branchLog()]), getBlockNumber: async () => 9000 };
+
+        const error = await refusal(run(provider, { confirmationBlocks: DEPTH }));
+
+        expect(exitCodeFor(error)).to.equal(1);
+        expect(await store.countFailedJobs()).to.deep.equal({ pending: 0, exhausted: 0 });
+      });
     });
 
     it("fails as a read when the node's head is below the request's block", async () => {
@@ -664,6 +749,33 @@ describe("rerun-dropped-request script", () => {
         contractAddress: AGENT,
       });
       expect(calls.createProvider[0][0]).to.equal("https://rpc.example/v2/SECRETKEY");
+    });
+
+    it("reads the branch lookup only to the settled head, by the network's confirmation depth", async () => {
+      // Base Sepolia's default depth is 10 blocks.
+      const heads = [];
+      const ranges = [];
+      let head = 9000;
+      const provider = {
+        ...providerWith([branchLog()]),
+        getBlockNumber: async () => {
+          heads.push(head);
+          return head++;
+        },
+        getLogs: async ({ toBlock }) => {
+          ranges.push({ toBlock, newestHead: heads[heads.length - 1] });
+          return [];
+        },
+      };
+      const { runMain } = harness({ provider });
+
+      expect(await runMain()).to.equal(0);
+
+      // Heads 9,000 to 9,010: the settled head (9,010 - 10) reaches the first head seen.
+      expect(heads).to.have.lengthOf(11);
+      for (const { toBlock, newestHead } of ranges) {
+        expect(toBlock).to.be.at.most(newestHead - 10);
+      }
     });
 
     it("uses POSTGRES_URL as given, trimmed, when no agent database is named", async () => {

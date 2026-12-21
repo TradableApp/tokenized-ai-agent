@@ -19,8 +19,8 @@ describe("confirmationDepth — how far below the head the oracle reads", () => 
   describe("the default for each network", () => {
     // About 2 s of chain on the Base networks, one block (the least) on Sapphire, and 0 where
     // blocks are mined only on demand.
-    it("holds back 1 block on Base mainnet (2 s blocks: 2 s)", () => {
-      expect(defaultConfirmationBlocks("base")).to.equal(1);
+    it("holds back 10 blocks on Base mainnet (200 ms blocks, measured 2026-12-16: 10 x 0.2 s = 2 s)", () => {
+      expect(defaultConfirmationBlocks("base")).to.equal(10);
     });
 
     it("holds back 10 blocks on Base Sepolia (200 ms blocks: 10 x 0.2 s = 2 s)", () => {
@@ -50,7 +50,7 @@ describe("confirmationDepth — how far below the head the oracle reads", () => 
       expect(confirmationBlocksFromEnv({ NETWORK_NAME: "baseSepolia" })).to.equal(10);
       expect(
         confirmationBlocksFromEnv({ NETWORK_NAME: "base", EVENT_CONFIRMATION_BLOCKS: "  " }),
-      ).to.equal(1);
+      ).to.equal(10);
     });
 
     it("takes a set whole number, 0 and the cap included", () => {
@@ -155,8 +155,8 @@ describe("confirmationDepth — how far below the head the oracle reads", () => 
     });
 
     it("says 1 block, not 1 blocks", () => {
-      expect(confirmationDepthLine({ blocks: 1, fromSetting: false }, "base")).to.equal(
-        "[Poll] Confirmation depth: 1 block (default for base)",
+      expect(confirmationDepthLine({ blocks: 1, fromSetting: false }, "sapphire")).to.equal(
+        "[Poll] Confirmation depth: 1 block (default for sapphire)",
       );
     });
   });

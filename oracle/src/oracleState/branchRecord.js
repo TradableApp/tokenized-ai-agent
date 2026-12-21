@@ -35,6 +35,7 @@
  * and for a rename or delete (`metadataStanding`).
  */
 
+const { settledHead } = require("../confirmationDepth");
 const { isLaterPosition } = require("./store");
 
 const UINT256_LIMIT = 2n ** 256n;
@@ -118,6 +119,16 @@ const BRANCH_LOOKUP_GAP_MS = 100;
 const BRANCH_LOOKUP_RETRIES = 4;
 const BRANCH_LOOKUP_RETRY_BASE_MS = 1000;
 
+// While a lookup waits for the newest blocks to settle (settledLookupEnd): how often it asks the
+// head, and how many asks in a row may find the head no higher before the wait fails as a read.
+// 30 asks 1 s apart is 30 s with no new block: five Sapphire blocks (~6 s), 150 on the Base
+// networks (200 ms). Expressed in time, so it holds whatever the block time. It tells a chain
+// that has stopped; it does not bound the whole wait, which lasts the depth in time. So with a
+// large configured depth on a slow chain, a pause of 30 s during the wait fails the lookup as a
+// read and it is tried again, rather than waited through.
+const SETTLE_POLL_MS = 1000;
+const SETTLE_STALL_POLLS = 30;
+
 /** The range is too long to look up within MAX_BRANCH_LOOKUP_CALLS queries: cannot tell. */
 class BranchLookupTooLongError extends Error {
   constructor(calls) {
@@ -194,6 +205,81 @@ async function anyLogInRange({
 }
 
 /**
+ * The newest block a branch lookup reads: the settled head (`head - confirmationBlocks`, the
+ * helper the poller and the catch-up use), once it has reached the head first seen.
+ *
+ * The lookup reads only settled blocks, as the scan does: a backend behind the one that answered
+ * the head answers a log query for a block it has not seen with an empty list, which would read
+ * as "not mined" and send the branch a second time. But a branch can be mined in the newest
+ * blocks too (this oracle's own submission, mined just before its record could be written), and
+ * reading only up to the settled head of the moment would miss it the same way. So "not found"
+ * must cover every block up to the head seen when the lookup began, each read once it is settled:
+ * this waits for the head to move `confirmationBlocks` past it (no wait at depth 0, the local
+ * networks), and gives back the settled head then. A hit in the unsettled blocks is never taken
+ * on its own, so a reorg within the depth cannot make a branch look done that is not.
+ *
+ * The wait follows the head as long as it keeps moving; asked `stallPolls` times in a row with no
+ * higher head, or no head at all (a read that throws counts as no progress, at the start too),
+ * it fails as a read (never "not found"). A head that is not a whole number fails at once. At the defaults the wait is the depth in time: about 2 s on both Base networks
+ * (10 blocks of 200 ms) and 6 s on Sapphire (1 block).
+ *
+ * @param {{ getHead: () => Promise<number|bigint>, confirmationBlocks: number,
+ *   sleep?: (ms: number) => Promise<void>, pollMs?: number, stallPolls?: number }} options
+ * @returns {Promise<number>}
+ */
+async function settledLookupEnd({
+  getHead,
+  confirmationBlocks,
+  sleep = defaultSleep,
+  pollMs = SETTLE_POLL_MS,
+  stallPolls = SETTLE_STALL_POLLS,
+}) {
+  if (!Number.isSafeInteger(confirmationBlocks) || confirmationBlocks < 0) {
+    throw new TypeError("A log lookup needs a whole confirmation depth.");
+  }
+  // A head read that throws counts as no progress, like a head that did not move: one failed
+  // read does not end the lookup. An answer that is not a whole number is not a failed read but
+  // a wrong one, and fails the lookup at once.
+  const readHead = async () => {
+    let answer;
+    try {
+      answer = await getHead();
+    } catch {
+      return null;
+    }
+    const head = typeof answer === "number" || typeof answer === "bigint" ? Number(answer) : NaN;
+    if (!Number.isSafeInteger(head) || head < 0) {
+      throw new TypeError("The node gave back no usable head block.");
+    }
+    return head;
+  };
+  // The first head read: every block up to it must be read, each once settled.
+  let firstHead = null;
+  // The highest head seen: a backend behind answers a lower one, which is no progress.
+  let highest = null;
+  let stillFor = 0;
+  for (;;) {
+    const head = await readHead();
+    if (head !== null && (highest === null || head > highest)) {
+      highest = head;
+      firstHead ??= head;
+      stillFor = 0;
+    } else {
+      stillFor += 1;
+    }
+    if (firstHead !== null && settledHead(highest, confirmationBlocks) >= firstHead) {
+      return settledHead(highest, confirmationBlocks);
+    }
+    if (stillFor >= stallPolls) {
+      throw new Error(
+        `The chain head could not be read, or did not move, in ${stallPolls} asks while the lookup waited for the newest blocks to settle.`,
+      );
+    }
+    await sleep(pollMs);
+  }
+}
+
+/**
  * A rename or delete against the newest update applied for its conversation: false when it is
  * after that one (or none is applied), "already-applied" at the same position, "superseded" when
  * a later one was applied.
@@ -214,4 +300,5 @@ module.exports = {
   branchStanding,
   isBranchRecorded,
   metadataStanding,
+  settledLookupEnd,
 };

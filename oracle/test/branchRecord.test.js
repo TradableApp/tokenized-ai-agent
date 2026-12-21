@@ -9,6 +9,7 @@ const {
   branchStanding,
   isBranchRecorded,
   metadataStanding,
+  settledLookupEnd,
 } = require("../src/oracleState/branchRecord");
 
 // A branch is done only on evidence of the branch itself: its own record, or, from before it had
@@ -396,6 +397,151 @@ describe("branchRecord", () => {
       expect(metadataStanding(at(10, 3), at(10, 3))).to.equal("already-applied");
       expect(metadataStanding(at(10, 4), at(10, 3))).to.equal("superseded");
       expect(metadataStanding(at(11, 0), at(10, 3))).to.equal("superseded");
+    });
+  });
+
+  // Where a branch lookup stops: the settled head, once it has reached the head first seen.
+  describe("settledLookupEnd", () => {
+    const noSleep = async () => {};
+
+    /** A head that answers each value in turn, then the last one for ever. */
+    function headsOf(...values) {
+      const asked = [];
+      return {
+        asked,
+        getHead: async () => {
+          const value = values[Math.min(asked.length, values.length - 1)];
+          asked.push(value);
+          return value;
+        },
+      };
+    }
+
+    it("asks the head once and waits for nothing at depth 0", async () => {
+      const { asked, getHead } = headsOf(500);
+
+      expect(await settledLookupEnd({ getHead, confirmationBlocks: 0, sleep: noSleep })).to.equal(
+        500,
+      );
+      expect(asked).to.deep.equal([500]);
+    });
+
+    it("waits for the head to move the depth past the first head seen, then gives the settled head", async () => {
+      const { asked, getHead } = headsOf(500, 501, 502, 503, 504);
+
+      // Depth 3: settled 497 at 500; 503 is the first head whose settled head (503 - 3) is 500.
+      expect(await settledLookupEnd({ getHead, confirmationBlocks: 3, sleep: noSleep })).to.equal(
+        500,
+      );
+      expect(asked).to.deep.equal([500, 501, 502, 503]);
+    });
+
+    it("takes a lower head, from a backend behind, as no progress", async () => {
+      const { asked, getHead } = headsOf(500, 498, 499, 501, 502, 503);
+
+      expect(await settledLookupEnd({ getHead, confirmationBlocks: 3, sleep: noSleep })).to.equal(
+        500,
+      );
+      expect(asked).to.have.lengthOf(6);
+    });
+
+    it("reads a bigint head as a number", async () => {
+      const { getHead } = headsOf(500n);
+
+      expect(await settledLookupEnd({ getHead, confirmationBlocks: 0, sleep: noSleep })).to.equal(
+        500,
+      );
+    });
+
+    it("fails as a read, never an answer, when the head stops moving", async () => {
+      const { asked, getHead } = headsOf(500);
+      const slept = [];
+
+      const error = await settledLookupEnd({
+        getHead,
+        confirmationBlocks: 3,
+        sleep: async (ms) => slept.push(ms),
+        stallPolls: 4,
+      }).then(
+        () => undefined,
+        (e) => e,
+      );
+
+      expect(error).to.be.instanceOf(Error);
+      expect(error.message).to.match(/did not move/);
+      // The first ask, then four asks with no higher head, each after a 1 s pause.
+      expect(asked).to.have.lengthOf(5);
+      expect(slept).to.deep.equal([1000, 1000, 1000, 1000]);
+    });
+
+    // A head read that throws is no progress, not the end of the lookup: only a head that cannot
+    // be read, or does not move, for the whole stall window fails it.
+    it("rides out a head read that throws, while it waits or at the start", async () => {
+      const answers = [new Error("503"), 500, 501, new Error("reset"), 502, 503];
+      let asked = 0;
+      const getHead = async () => {
+        const answer = answers[Math.min(asked++, answers.length - 1)];
+        if (answer instanceof Error) throw answer;
+        return answer;
+      };
+
+      // Depth 3: the first head read is 500; 503 settles it (503 - 3 = 500).
+      expect(await settledLookupEnd({ getHead, confirmationBlocks: 3, sleep: noSleep })).to.equal(
+        500,
+      );
+      expect(asked).to.equal(6);
+    });
+
+    it("fails as a read when the head cannot be read for the whole stall window", async () => {
+      let asked = 0;
+      const getHead = async () => {
+        asked += 1;
+        throw new Error("https://rpc.example/v2/SECRETKEY refused");
+      };
+
+      const error = await settledLookupEnd({
+        getHead,
+        confirmationBlocks: 3,
+        sleep: noSleep,
+        stallPolls: 4,
+      }).then(
+        () => undefined,
+        (e) => e,
+      );
+
+      expect(error).to.be.instanceOf(Error);
+      expect(error.message).not.to.include("SECRETKEY");
+      // Every ask fails, so every ask is one without progress: stallPolls (4) asks in all. (A
+      // first ask that reads a head is progress, so a head that never moves takes one ask more.)
+      expect(asked).to.equal(4);
+    });
+
+    it("fails as a read when the head is not a whole number", async () => {
+      for (const value of [undefined, null, "lots", -1, 1.5]) {
+        const error = await settledLookupEnd({
+          getHead: async () => value,
+          confirmationBlocks: 0,
+          sleep: noSleep,
+        }).then(
+          () => undefined,
+          (e) => e,
+        );
+        expect(error, String(value)).to.be.instanceOf(TypeError);
+      }
+    });
+
+    it("refuses a depth that is not a whole number of 0 or more", async () => {
+      for (const depth of [-1, 1.5, "3", undefined]) {
+        const error = await settledLookupEnd({
+          getHead: async () => 500,
+          confirmationBlocks: depth,
+          sleep: noSleep,
+        }).then(
+          () => undefined,
+          (e) => e,
+        );
+        expect(error, String(depth)).to.be.instanceOf(TypeError);
+      }
     });
   });
 });

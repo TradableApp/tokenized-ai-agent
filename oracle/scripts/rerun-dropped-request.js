@@ -78,10 +78,15 @@ const {
 } = require("../src/contractUtility");
 const { describeError } = require("../src/errorDescription");
 const {
+  confirmationBlocksProblem,
+  resolveConfirmationDepth,
+} = require("../src/confirmationDepth");
+const {
   BranchLookupTooLongError,
   anyLogInRange,
   branchStanding,
   metadataStanding,
+  settledLookupEnd,
 } = require("../src/oracleState/branchRecord");
 const { CERT_KEY_PAIRS, REQUIRED_BASE_KEYS } = require("../src/postgresBootstrap");
 
@@ -171,7 +176,7 @@ function missingPostgresSettings(env) {
  * refused by its name, never its value.
  *
  * @returns {{ networkName: string, rpcUrl: string, agentAddress: string, batchSize: number,
- *   postgresUrl?: string, agentDatabase?: string }}
+ *   confirmationBlocks: number, postgresUrl?: string, agentDatabase?: string }}
  */
 function settingsFromEnv(env) {
   const networkName = env.NETWORK_NAME;
@@ -191,11 +196,19 @@ function settingsFromEnv(env) {
   if (!present(agentAddress) || !ADDRESS.test(agentAddress.trim())) {
     throw new RerunRefusedError("AI_AGENT_CONTRACT_ADDRESS is missing or is not an address.");
   }
+  // The oracle's own depth for this network, read the oracle's way (confirmationDepth.js), so the
+  // branch lookup reads the blocks the oracle would. A value the oracle refuses is refused here.
+  const depthProblem = confirmationBlocksProblem(env.EVENT_CONFIRMATION_BLOCKS);
+  if (depthProblem !== null) throw new RerunRefusedError(`${depthProblem}.`);
   const settings = {
     networkName,
     rpcUrl: env[rpcSetting].trim(),
     agentAddress: agentAddress.trim(),
     batchSize: batchSizeFrom(env.EVENT_BATCH_SIZE),
+    confirmationBlocks: resolveConfirmationDepth({
+      value: env.EVENT_CONFIRMATION_BLOCKS,
+      networkName,
+    }).blocks,
   };
   if (present(env.POSTGRES_AGENT_DATABASE)) {
     const missing = missingPostgresSettings(env);
@@ -238,6 +251,8 @@ async function rerunDroppedRequest({
   agentInterface,
   store,
   batchSize = DEFAULT_EVENT_BATCH_SIZE,
+  // How far below the head the branch lookup reads; main passes the network's (settingsFromEnv).
+  confirmationBlocks = 0,
   branchNotSubmitted = false,
   sleep,
 }) {
@@ -316,6 +331,7 @@ async function rerunDroppedRequest({
             newConversation,
             fromBlock,
             batchSize,
+            confirmationBlocks,
             sleep,
           }),
       }));
@@ -369,7 +385,10 @@ function branchUnclearText(newConversation) {
 
 /**
  * Is there a ConversationBranched event of this agent for the new conversation, from `fromBlock`
- * to the head? A read that fails is an Error (exit 1), described with no address.
+ * to the head? Read as the oracle reads it: only settled blocks, once every block up to the head
+ * seen at the start is settled (settledLookupEnd), so a branch mined in the newest blocks is not
+ * missed. A read that fails, or a head that stops moving meanwhile, is an Error (exit 1),
+ * described with no address.
  */
 async function branchMinedSince({
   provider,
@@ -378,17 +397,22 @@ async function branchMinedSince({
   newConversation,
   fromBlock,
   batchSize,
+  confirmationBlocks,
   sleep,
 }) {
   try {
-    const head = Number(await provider.getBlockNumber());
+    const toBlock = await settledLookupEnd({
+      getHead: () => provider.getBlockNumber(),
+      confirmationBlocks,
+      ...(sleep ? { sleep } : {}),
+    });
     const topics = agentInterface.encodeFilterTopics("ConversationBranched", [
       null,
       BigInt(newConversation),
     ]);
     return await anyLogInRange({
       fromBlock,
-      toBlock: head,
+      toBlock,
       batchSize,
       ...(sleep ? { sleep } : {}),
       readLogs: (from, to) =>
@@ -635,6 +659,7 @@ async function main({
       agentInterface,
       store,
       batchSize: settings.batchSize,
+      confirmationBlocks: settings.confirmationBlocks,
       sleep: deps.sleep,
     });
     out(formatOutcome(result));

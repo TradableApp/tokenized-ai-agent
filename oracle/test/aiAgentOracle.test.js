@@ -3812,6 +3812,98 @@ describe("aiAgentOracle", function () {
         expect(await stateStore.countFailedJobs()).to.deep.equal({ pending: 1, exhausted: 0 });
       });
 
+      // The lookup reads only settled blocks (head less the confirmation depth), as the poller
+      // does. A branch mined in the newest, unsettled blocks must still be found, not taken as
+      // never submitted and sent twice: the lookup waits for the head to settle past every block
+      // up to the head it first saw, then reads them.
+      describe("with a confirmation depth: only settled blocks are read", () => {
+        const DEPTH = 3;
+        let provider;
+        let heads;
+        let batchBefore;
+
+        afterEach(() => {
+          if (batchBefore === undefined) delete process.env.EVENT_BATCH_SIZE;
+          else process.env.EVENT_BATCH_SIZE = batchBefore;
+        });
+
+        beforeEach(() => {
+          // The oracle's default batch, whatever the example env file says.
+          batchBefore = process.env.EVENT_BATCH_SIZE;
+          process.env.EVENT_BATCH_SIZE = "2000";
+          ({ provider } = stubs["./contractUtility"].initializeOracle());
+          aiAgentOracle.initForTest({
+            ...stubs["./contractUtility"].initializeOracle(),
+            stateStore,
+            confirmationBlocks: DEPTH,
+          });
+          // The head the lookup sees first, then one block more on each read after it.
+          heads = [];
+          let head = 10_000;
+          provider.getBlockNumber.callsFake(async () => {
+            heads.push(head);
+            return head++;
+          });
+        });
+
+        /** Every query read only blocks settled when it was made: none past head - DEPTH. */
+        function everyRangeWasSettled() {
+          const newestHeadSeen = () => heads[heads.length - 1];
+          for (const call of contract.queryFilter.getCalls()) {
+            expect(call.args[2]).to.be.at.most(newestHeadSeen() - DEPTH);
+          }
+        }
+
+        it("finds a branch mined in the blocks that were unsettled when the lookup began", async () => {
+          // Mined at block 9,999: inside the depth of the first head seen (10,000 - 3 = 9,997).
+          contract.queryFilter.callsFake(async (_filter, from, to) =>
+            from <= 9_999 && 9_999 <= to ? [{ blockNumber: 9_999 }] : [],
+          );
+
+          expect(await branch(aiAgentOracle, branchEvent(10))).to.equal("already-applied");
+
+          sinon.assert.notCalled(contract.submitBranch);
+          everyRangeWasSettled();
+          // Heads 10,000 (first), then 10,001, 10,002, 10,003: the settled head reaches 10,000 at
+          // the fourth read (10,003 - 3), so every block up to the first head is read.
+          expect(heads).to.deep.equal([10_000, 10_001, 10_002, 10_003]);
+          const last = contract.queryFilter.lastCall.args;
+          expect(last[2], "read up to the first head seen").to.equal(10_000);
+        });
+
+        it("submits a branch not found once every block up to the first head seen is settled", async () => {
+          contract.queryFilter.resolves([]);
+
+          expect(await branch(aiAgentOracle, branchEvent(10))).to.equal("applied");
+
+          sinon.assert.calledOnce(contract.submitBranch);
+          everyRangeWasSettled();
+          expect(contract.queryFilter.lastCall.args[2]).to.equal(10_000);
+        });
+
+        it("is retried, never taken as not found, when the head stops moving before it settles", async () => {
+          contract.isOracle.resolves(true);
+          provider.getBlockNumber.resolves(10_000);
+          contract.queryFilter.resolves([]);
+
+          await aiAgentOracle.handleAndRecord(
+            "BranchRequested",
+            aiAgentOracle.handleBranch,
+            USER,
+            123,
+            457,
+            NEW_CONVERSATION,
+            encrypted({ originalTitle: "My Conversation" }),
+            "0x6b6579",
+            branchEvent(10),
+          );
+
+          sinon.assert.notCalled(contract.submitBranch);
+          sinon.assert.notCalled(contract.queryFilter);
+          expect(await stateStore.countFailedJobs()).to.deep.equal({ pending: 1, exhausted: 0 });
+        });
+      });
+
       it("reads a chunk that failed again, and goes on from there", async () => {
         contract.queryFilter.resolves([]);
         contract.queryFilter.onCall(1).rejects(new Error("429 Too Many Requests"));
@@ -5292,8 +5384,120 @@ describe("aiAgentOracle", function () {
       });
     }
 
+    // A submission still not mined after the wait is queued for retry as before; an operator is
+    // told once per stretch (stuckSubmissionAlert.js), by kind: which call, how long, the nonce gap.
+    describe("a submission still not mined after the wait", () => {
+      const STUCK_TITLE = "CRITICAL: Oracle submission not mined";
+      const alerts = () => stubs["./alerting"].sendAlert.getCalls().map((call) => call.args);
+      const stuckAlerts = () => alerts().filter(([title]) => title === STUCK_TITLE);
+
+      /** The alert is sent without being awaited; give its promise chain a few turns. */
+      async function settle() {
+        for (let i = 0; i < 20; i++) await new Promise((resolve) => setImmediate(resolve));
+      }
+
+      beforeEach(() => {
+        const { provider } = components();
+        // Pending 7, latest 5: two transactions from the signer sent and not mined.
+        provider.getTransactionCount = sinon.stub();
+        provider.getTransactionCount.withArgs("0xOracleAddress", "pending").resolves(7);
+        provider.getTransactionCount.withArgs("0xOracleAddress", "latest").resolves(5);
+      });
+
+      const calls = ["submitAnswer", "submitAnswer", "submitBranch", "submitConversationMetadata"];
+      submissions.forEach(({ name, send, run }, i) => {
+        it(`alerts once, by kind, when ${name} is still not mined, and still hands it to the retry`, async () => {
+          const { contract, provider } = components();
+          send(contract, txWithNoReceipt());
+          provider.getTransactionReceipt.withArgs(OWN_TX).resolves(null);
+
+          const outcome = await settledWithin(run());
+          await settle();
+
+          expect(outcome.state).to.equal("rejected");
+          expect(outcome.error.code, "the retry handling is unchanged").to.equal("TIMEOUT");
+          expect(stuckAlerts()).to.have.lengthOf(1);
+          const message = stuckAlerts()[0][1];
+          expect(message).to.include(calls[i]);
+          expect(message).to.include("2 minutes");
+          expect(message).to.include("2 transaction(s)");
+          expect(message, "by kind only: no transaction hash").not.to.include(OWN_TX);
+          sinon.assert.calledWithMatch(stubs["@sentry/node"].captureMessage, "Oracle submission not mined", {
+            tags: { site: "submission_stuck", call: calls[i] },
+          });
+        });
+      });
+
+      it("alerts once for a stretch of stuck submissions, and says when one is mined again", async () => {
+        const { contract, provider } = components();
+        provider.getTransactionReceipt.withArgs(OWN_TX).resolves(null);
+        for (let i = 0; i < 3; i++) {
+          contract.submitConversationMetadata.resolves(txWithNoReceipt());
+          await settledWithin(
+            aiAgentOracle.handleMetadataUpdate(
+              "0xUser",
+              200 + i,
+              encrypted({ title: "T", isDeleted: false }),
+              "0x6b6579",
+              event(),
+            ),
+          );
+        }
+        await settle();
+        expect(stuckAlerts(), "three stuck submissions, one alert").to.have.lengthOf(1);
+
+        await nextSubmissionGoesThrough();
+        await settle();
+
+        expect(alerts().map(([title]) => title)).to.include(
+          "RESOLVED: Oracle submissions are being mined again",
+        );
+      });
+
+      it("does not alert when the read by hash fails: whether it was mined is not known", async () => {
+        const { contract, provider } = components();
+        contract.submitConversationMetadata.resolves(txWithNoReceipt());
+        provider.getTransactionReceipt.withArgs(OWN_TX).rejects(new Error("RPC down"));
+
+        await settledWithin(
+          aiAgentOracle.handleMetadataUpdate(
+            "0xUser",
+            300,
+            encrypted({ title: "T", isDeleted: false }),
+            "0x6b6579",
+            event(),
+          ),
+        );
+        await settle();
+
+        expect(stuckAlerts()).to.have.lengthOf(0);
+      });
+
+      it("does not alert for a wait that failed for another reason than its time limit", async () => {
+        const { contract, provider } = components();
+        contract.submitConversationMetadata.resolves({
+          hash: OWN_TX,
+          wait: () => Promise.reject(ethers.makeError("connection reset", "NETWORK_ERROR")),
+        });
+        provider.getTransactionReceipt.withArgs(OWN_TX).resolves(null);
+
+        await settledWithin(
+          aiAgentOracle.handleMetadataUpdate(
+            "0xUser",
+            301,
+            encrypted({ title: "T", isDeleted: false }),
+            "0x6b6579",
+            event(),
+          ),
+        );
+        await settle();
+
+        expect(stuckAlerts()).to.have.lengthOf(0);
+      });
+    });
+
     it("sets a limit a healthy network never reaches", () => {
-      // Base makes a block every 2 s; a healthy network includes a transaction within a few.
+      // Base makes a block every 200 ms; a healthy network includes a transaction within seconds.
       expect(aiAgentOracle.RECEIPT_WAIT_TIMEOUT_MS).to.be.at.least(60 * 1000);
       expect(aiAgentOracle.RECEIPT_WAIT_TIMEOUT_MS).to.be.at.most(10 * 60 * 1000);
     });
