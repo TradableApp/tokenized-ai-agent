@@ -362,11 +362,17 @@ transfer or whose balances rebase is not supported.
      them cannot save or read a rating. They come from the `Tradable` repository, not from the
      dApp's `firebase.json`, which deploys hosting only: the `submitAiFeedback` callable
      (`firebase deploy --only functions:default:submitAiFeedback`) and `firestore.rules`
-     (`firebase deploy --only firestore:rules`). The testnet build's project (`--project local`)
-     is deployed from the `dev` branch, the mainnet build's (`--project prod`) from the `prod`
-     branch, once the change has been promoted to it. Pull that branch first and deploy from a
-     clean checkout of it: `firebase deploy` publishes the rules file as it is on disk, so a
-     checkout that is behind publishes old rules. Read
+     (`firebase deploy --only firestore:rules`). Both projects are deployed from the `dev`
+     branch, which is that repository's default branch and the only one that carries the SenseAI
+     rules and callable (its `prod` and `staging` branches do not; it has no `main`): the testnet
+     build's project (`--project local`) from its head, the mainnet build's (`--project prod`)
+     from one named commit of it, checked out on its own, with only the two targets above and
+     nothing else in the command. Deploy from a clean checkout: `firebase deploy` publishes the
+     rules file as it is on disk, so a checkout that is behind publishes old rules. The rules
+     file is published whole, so before the production deploy read the rules released on the
+     production project and compare them with the commit's `firestore.rules`: every difference
+     is then published, the ones that have nothing to do with SenseAI included, and each must be
+     one that is meant. Record the commit with the deploy. Read
      the deployed rules back before publishing a build.
    - **The testnet faucet** (test networks only): `requestTestTokens` in the `Tradable`
      repository's functions, deployed to the sandbox project only, sends the token its functions
@@ -1465,8 +1471,9 @@ and waits for its one-hour refund.
 ### Mainnet pre-flight additions (do before the first mainnet `rofl deploy`)
 
 - [ ] **The wallet provider's client id is restricted to the app's domains.** In the thirdweb dashboard, the client id the mainnet build uses lists only the mainnet site (and no wildcard). An in-app wallet signs the session message with no prompt, so this restriction is what keeps that signature, which is the key to the user's history, to the app's own pages. Check it again whenever a domain is added.
+- [ ] **App Check is set up on the production Firebase project.** The answer-rating callable refuses a request with no valid App Check token, so before the mainnet build is published: the dApp's web app is registered for App Check on the production project with a reCAPTCHA Enterprise key, that key lists the mainnet site's domain, and the mainnet build sets `VITE_RECAPTCHA_SITE_KEY` to it (left blank, the build only warns and App Check is off, and every rating is refused). If App Check is enforced for Firestore on that project, the prompts switch read needs the same token: open the published site once and confirm that a rating saves and that the switch document is read.
 - [ ] **Storage mode is chosen on purpose.** `STORAGE_PROVIDER=autonomys-only` in the mainnet env file (below the delimiter) for a deployment that writes and reads Autonomys alone; left unset, the oracle also uses Irys and needs a funded `IRYS_PAYMENT_PRIVATE_KEY`. The start-up line says which mode is in force.
-- [ ] **Order of the first deploy:** contracts, the oracle (its key published on the agent), the subgraph synced to the head, the Firebase functions and rules (from the `Tradable` repository's `main` branch, `--project prod`; read the deployed rules back before publishing a build), then the dApp build (§1.2 step 9).
+- [ ] **Order of the first deploy:** contracts, the oracle (its key published on the agent), the subgraph synced to the head, the Firebase functions and rules (from one named commit of the `Tradable` repository's `dev` branch, `--project prod`, the SenseAI callable and the rules only, after comparing the rules released on production with that commit's file as §1.2 says; read the deployed rules back before publishing a build), then the dApp build (§1.2 step 9).
 - [ ] **Credentials rotated before the launch**, each new value put in only through its env file or secret store and the sync script, never on a command line: the four X API values of the social agent (`sense-ai-core`: `TWITTER_API_KEY`, `TWITTER_API_SECRET_KEY`, `TWITTER_ACCESS_TOKEN`, `TWITTER_ACCESS_TOKEN_SECRET`) and the operator's ClickUp token (`CLICKUP_API_TOKEN`). The mainnet oracle's model key is rotated the same way (a new key in its env file, then the sync script). Its database password is Terraform's and shared with `sense-ai-core`: rotate it through Terraform in the production environment (a pull request that replaces `random_password.sense_ai_app`, applied by the pipeline), never by hand on the user, then in the same window run `rofl:set` and `rofl update` and restart the oracle and every `sense-ai-core` deployment that reads the instance, as in step 2 of "A fresh pair on the `base-mainnet` app".
 - [ ] **Refresh the Sapphire-mainnet trust root** (mainnet counterpart of A.1; read-only, no passphrase):
   `oasis rofl trust-root --network mainnet --paratime sapphire` → set `height` + `hash` under
