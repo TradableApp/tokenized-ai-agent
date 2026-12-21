@@ -9,7 +9,8 @@
  * is quiet: the Brain's reads and the activity writes catch a refusal and go on without it, so
  * market context and the heartbeat would vanish with nothing but a line per prompt. This reads
  * the grants once, after the process lock is held and the agent schema is migrated, and logs one
- * line: the role and "shared grants ok", or one WARNING naming each grant it lacks.
+ * line: the role and "shared grants ok", or one WARNING naming each grant it lacks. The same line
+ * names a shared table that has a trigger, a rule or row security, or is not a plain table.
  *
  * It never throws and never stops the boot: a read that fails is logged by its error's kind only
  * (`errorKind`), since a database error can carry the address it was connecting to. The names it
@@ -71,6 +72,49 @@ const SHARED_GRANTS_SQL = [
   ...SHARED_GRANTS.map((grant, i) => `${grantExpression(grant)} AS grant_${i}`),
 ].join(",\n  ");
 
+/** The shared tables the oracle reads or writes, each once. */
+const SHARED_TABLES = Object.freeze([...new Set(SHARED_GRANTS.map(({ table }) => table))]);
+
+// The oracle's statements on these tables run whatever is attached to them, so the boot line says
+// when something is.
+function tableShapeExpressions(table, i) {
+  const oid = tableOid(table);
+  return [
+    `(SELECT c.relkind::text FROM pg_catalog.pg_class c WHERE c.oid = ${oid}) AS kind_${i}`,
+    `(SELECT c.relrowsecurity FROM pg_catalog.pg_class c WHERE c.oid = ${oid}) AS row_security_${i}`,
+    `EXISTS (SELECT 1 FROM pg_catalog.pg_trigger t WHERE t.tgrelid = ${oid} AND NOT t.tgisinternal) AS trigger_${i}`,
+    `EXISTS (SELECT 1 FROM pg_catalog.pg_rewrite r WHERE r.ev_class = ${oid} AND r.rulename <> '_RETURN') AS rule_${i}`,
+  ];
+}
+
+/** One row: for each of SHARED_TABLES, `kind_i` (null when absent), `row_security_i`, `trigger_i`, `rule_i`. */
+const SHARED_TABLES_SQL = `SELECT ${SHARED_TABLES.flatMap(tableShapeExpressions).join(",\n  ")}`;
+
+/**
+ * Each shared table with something attached, as text ("senseai.daily_activity (trigger)"), in
+ * order. A table that is not there is passed over: the grants already name it. Throws on a row of
+ * another shape.
+ *
+ * @param {Record<string, unknown>} row
+ * @returns {string[]}
+ */
+function changedSharedTables(row) {
+  if (!row || typeof row !== "object") throw new TypeError("no row of shared tables");
+  const changed = [];
+  SHARED_TABLES.forEach((table, i) => {
+    const kind = row[`kind_${i}`];
+    if (kind === null || kind === undefined) return;
+    if (typeof kind !== "string") throw new TypeError("a shared table answer of another shape");
+    const found = [];
+    if (row[`trigger_${i}`] === true) found.push("trigger");
+    if (row[`rule_${i}`] === true) found.push("rule");
+    if (row[`row_security_${i}`] === true) found.push("row security");
+    if (kind !== "r") found.push("not a table");
+    if (found.length > 0) changed.push(`${SHARED_SCHEMA}.${table} (${found.join(", ")})`);
+  });
+  return changed;
+}
+
 const grantLabel = ({ privilege, table, column }) =>
   `${column ? `${privilege} (${column})` : privilege} on ${SHARED_SCHEMA}.${table}`;
 
@@ -122,12 +166,29 @@ function agentPart(agent) {
   }
 }
 
+function tablesPart(tables) {
+  switch (tables?.state) {
+    case "read":
+      return tables.changed.length === 0
+        ? { text: "", warn: false }
+        : { text: `; shared tables changed: ${tables.changed.join(", ")}`, warn: true };
+    case "failed":
+      return { text: `; shared tables not read (${tables.kind ?? "Error"})`, warn: true };
+    default:
+      return { text: "", warn: false };
+  }
+}
+
 function sharedPart(shared) {
   switch (shared?.state) {
-    case "read":
-      return shared.missing.length === 0
-        ? { text: "shared grants ok", warn: false }
-        : { text: `shared grants missing: ${shared.missing.join(", ")}`, warn: true };
+    case "read": {
+      const grants =
+        shared.missing.length === 0
+          ? { text: "shared grants ok", warn: false }
+          : { text: `shared grants missing: ${shared.missing.join(", ")}`, warn: true };
+      const tables = tablesPart(shared.tables);
+      return { text: `${grants.text}${tables.text}`, warn: grants.warn || tables.warn };
+    }
     case "not-configured":
       return { text: "shared database not configured here, grants not checked", warn: false };
     case "unavailable":
@@ -174,10 +235,35 @@ async function readShared(queryShared, sharedConfigured) {
   }
   try {
     const result = await queryShared(SHARED_GRANTS_SQL);
-    return { state: "read", missing: missingSharedGrants(result?.rows?.[0]) };
+    const missing = missingSharedGrants(result?.rows?.[0]);
+    return { state: "read", missing, tables: await readSharedTables(queryShared) };
   } catch (error) {
     return { state: "failed", kind: errorKind(error) };
   }
+}
+
+// Read only once the grants were read, and on its own: a failure here is "not read" for this part.
+async function readSharedTables(queryShared) {
+  try {
+    const result = await queryShared(SHARED_TABLES_SQL);
+    return { state: "read", changed: changedSharedTables(result?.rows?.[0]) };
+  } catch (error) {
+    return { state: "failed", kind: errorKind(error) };
+  }
+}
+
+/**
+ * The query function for the shared database: the Brain's pool, `handles.ctx.db.$client` (the
+ * Brain's ctx.db is drizzle over a pg Pool, which drizzle keeps there). Null when any link is
+ * missing.
+ *
+ * @param {unknown} handles what brainContext's getHandles resolves to
+ * @returns {((text: string) => Promise<{ rows: object[] }>) | null}
+ */
+function sharedQueryFrom(handles) {
+  const client = handles?.ctx?.db?.$client;
+  if (!client || typeof client.query !== "function") return null;
+  return (text) => client.query(text);
 }
 
 /**
@@ -221,17 +307,18 @@ const AGENT_QUERY_TIMEOUT_MS = 5 * 1000;
  * borrow either. pg is loaded only when it is used.
  *
  * @param {string} connectionString
+ * @param {{ timeoutMs?: number }} [options] the connect, query and statement bound (tests shorten it)
  */
-function queryOnceWith(connectionString) {
+function queryOnceWith(connectionString, { timeoutMs = AGENT_QUERY_TIMEOUT_MS } = {}) {
   return async function queryOnce(text) {
     // eslint-disable-next-line global-require
     const { Client } = require("pg");
     const client = new Client({
       connectionString,
       application_name: "senseai-oracle-identity",
-      connectionTimeoutMillis: AGENT_QUERY_TIMEOUT_MS,
-      query_timeout: AGENT_QUERY_TIMEOUT_MS,
-      statement_timeout: AGENT_QUERY_TIMEOUT_MS,
+      connectionTimeoutMillis: timeoutMs,
+      query_timeout: timeoutMs,
+      statement_timeout: timeoutMs,
     });
     // An error before or after the query must not be an unhandled 'error' event.
     client.on("error", () => {});
@@ -249,9 +336,13 @@ module.exports = {
   SHARED_GRANTS,
   SHARED_GRANTS_SQL,
   SHARED_SCHEMA,
+  SHARED_TABLES,
+  SHARED_TABLES_SQL,
+  changedSharedTables,
   checkDatabaseIdentity,
   constantLiteral,
   identityLine,
   missingSharedGrants,
   queryOnceWith,
+  sharedQueryFrom,
 };

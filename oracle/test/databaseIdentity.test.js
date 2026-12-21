@@ -208,7 +208,7 @@ describe("databaseIdentity", () => {
     const NOOP_FUNCTION =
       "CREATE FUNCTION senseai.noop() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$";
 
-    async function setUp(attached = [], tables = TABLES) {
+    async function setUp(attached = [], tables = TABLES, grants = ALL_GRANTS) {
       await db.exec(
         [
           "CREATE SCHEMA senseai",
@@ -216,7 +216,7 @@ describe("databaseIdentity", () => {
           ...attached,
           "CREATE ROLE senseai_oracle_group NOLOGIN",
           `CREATE ROLE ${ROLE} LOGIN IN ROLE senseai_oracle_group`,
-          ...ALL_GRANTS,
+          ...grants,
           `SET ROLE ${ROLE}`,
         ].join(";\n"),
       );
@@ -288,6 +288,7 @@ describe("databaseIdentity", () => {
           "ALTER TABLE senseai.sentiment_history ENABLE ROW LEVEL SECURITY",
         ],
         TABLES.filter((t) => !t.includes("daily_activity")),
+        ALL_GRANTS.filter((g) => !g.includes("daily_activity")),
       );
       expect(await changed()).to.deep.equal(["senseai.sentiment_history (trigger, row security)"]);
     });

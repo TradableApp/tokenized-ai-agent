@@ -402,7 +402,7 @@ const AI_AGENT_CONTRACT_ADDRESS = process.env.AI_AGENT_CONTRACT_ADDRESS;
 
 // --- Mock Flags (for local E2E testing without external dependencies) ---
 const { getHandles: getBrainHandles, isConfigured: isBrainConfigured } = require("./brainContext");
-const { checkDatabaseIdentity, queryOnceWith } = require("./databaseIdentity");
+const { checkDatabaseIdentity, queryOnceWith, sharedQueryFrom } = require("./databaseIdentity");
 const { startOracleHeartbeat } = require("./oracleHeartbeat");
 const { providerTally } = require("./providerTally");
 const { classifyIntent, queryGeminiDirect } = require("./geminiDirect");
@@ -4746,11 +4746,9 @@ async function logDatabaseIdentity() {
   try {
     const sharedConfigured = isBrainConfigured();
     const handles = sharedConfigured ? await getBrainHandles() : null;
-    // The Brain's ctx.db is drizzle over a pg Pool; the Pool answers a plain statement.
-    const sharedPool = handles?.ctx?.db?.$client;
     await checkDatabaseIdentity({
       queryAgent: agentStateDbUrl ? queryOnceWith(agentStateDbUrl) : null,
-      queryShared: typeof sharedPool?.query === "function" ? (text) => sharedPool.query(text) : null,
+      queryShared: sharedQueryFrom(handles),
       sharedConfigured,
     });
   } catch (error) {
