@@ -35,7 +35,12 @@ function withSections(body, ...args) {
  */
 function makeWorkspace(
   gcloudFor,
-  { userLines = ["POSTGRES_USER=senseai_oracle"], secretLines = [] } = {},
+  {
+    userLines = ["POSTGRES_USER=senseai_oracle"],
+    secretLines = [],
+    env = "base-testnet",
+    withDatabase = true,
+  } = {},
 ) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ta-rofl-sm-"));
   fs.mkdirSync(path.join(dir, "oracle"));
@@ -45,22 +50,22 @@ function makeWorkspace(
     ["SLACK_ACCESS_TOKEN=slack-token", MARKER, ""].join("\n"),
   );
   fs.writeFileSync(
-    path.join(dir, "oracle", ".env.oracle.base-testnet"),
+    path.join(dir, "oracle", `.env.oracle.${env}`),
     [
       "PRIVATE_KEY=0xabc",
-      "POSTGRES_PASSWORD=",
-      "POSTGRES_SERVER_CA_CERT=",
-      "POSTGRES_HOST=203.0.113.10",
+      ...(withDatabase
+        ? ["POSTGRES_PASSWORD=", "POSTGRES_SERVER_CA_CERT=", "POSTGRES_HOST=203.0.113.10"]
+        : []),
       ...secretLines,
       MARKER,
-      "POSTGRES_AGENT_DATABASE=oracle_agent",
+      ...(withDatabase ? ["POSTGRES_AGENT_DATABASE=oracle_agent"] : []),
       ...userLines,
       "mcp=",
       "",
     ].join("\n"),
   );
   fs.writeFileSync(
-    path.join(dir, "compose.base-testnet.yaml"),
+    path.join(dir, `compose.${env}.yaml`),
     [
       "services:",
       "  oracle:",
@@ -75,7 +80,7 @@ function makeWorkspace(
     path.join(dir, "rofl.yaml"),
     [
       "deployments:",
-      "  base-testnet:",
+      `  ${env}:`,
       "    app_id: rofl1testnet",
       "    secrets:",
       "      - name: POSTGRES_PASSWORD",
@@ -101,11 +106,11 @@ function makeWorkspace(
       "esac",
     ].join("\n"),
   );
-  return { dir, log };
+  return { dir, log, env };
 }
 
 function run(ws) {
-  const res = spawnSync("bash", [SET_SECRETS, "base-testnet"], {
+  const res = spawnSync("bash", [SET_SECRETS, ws.env], {
     cwd: ws.dir,
     encoding: "utf8",
     env: { ...process.env, PATH: `${path.join(ws.dir, "bin")}:${process.env.PATH}` },
@@ -271,6 +276,56 @@ describe("Secret Manager secrets in rofl-set-secrets.sh", function () {
         );
       });
     }
+
+    describe("a deployment with no database configuration (the Sapphire ones)", function () {
+      it("skips the role check and fetches and pushes neither database secret, saying so once", function () {
+        ws = makeWorkspace(`  *) echo "${FETCHED_VALUE}";;`, {
+          env: "testnet",
+          withDatabase: false,
+          userLines: [],
+        });
+        const { code, out } = run(ws);
+
+        expect(code, out).to.equal(0);
+        const log = readLog(ws);
+        expect(log).to.not.include("secrets versions access");
+        expect(log).to.not.include("secret set POSTGRES_PASSWORD");
+        expect(log).to.not.include("secret rm POSTGRES_PASSWORD");
+        expect(log).to.not.include("secret set POSTGRES_SERVER_CA_CERT");
+        const said = out.split("\n").filter((line) => line.includes("no database configuration"));
+        expect(said, out).to.have.length(1);
+        expect(said[0]).to.include("POSTGRES_PASSWORD");
+        expect(out).to.not.include(FETCHED_VALUE);
+        // The rest of the run still happens: the other secrets are pushed.
+        expect(log).to.include("secret set PRIVATE_KEY --deployment testnet");
+      });
+
+      it("still requires the role when the same deployment has database configuration", function () {
+        ws = makeWorkspace(`  *) echo "${FETCHED_VALUE}";;`, { env: "testnet", userLines: [] });
+        const { code, out } = run(ws);
+
+        expect(code, out).to.not.equal(0);
+        expect(out).to.include("POSTGRES_USER");
+        expect(readLog(ws)).to.not.include("secret set");
+      });
+
+      for (const env of ["base-testnet", "base-mainnet"]) {
+        it(`never skips on ${env}: no database configuration there stops the run`, function () {
+          ws = makeWorkspace(`  *) echo "${FETCHED_VALUE}";;`, {
+            env,
+            withDatabase: false,
+            userLines: [],
+          });
+          const { code, out } = run(ws);
+
+          expect(code, out).to.not.equal(0);
+          expect(out).to.not.include("no database configuration");
+          const log = readLog(ws);
+          expect(log).to.not.include("secret set");
+          expect(log).to.not.include("secrets versions access");
+        });
+      }
+    });
 
     it("stops when a fetch fails, naming the secret and the project, and leaves the ROFL secret alone", function () {
       ws = makeWorkspace(
