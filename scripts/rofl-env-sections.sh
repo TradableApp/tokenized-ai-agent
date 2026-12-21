@@ -59,7 +59,7 @@ rofl_env_reset() {
   DATABASE_URL_IN_CONFIG=""   # "KEY in FILE" lines: a postgres address below the delimiter (refused)
   MALFORMED_KEYS=""           # "LINE SECTION in FILE" lines: a key that is not upper-case snake case (refused)
   HAS_DATABASE_CONFIG=0       # a non-empty POSTGRES_* setting below the delimiter
-  POSTGRES_USER_VALUE=""      # POSTGRES_USER below the delimiter, space around it removed (a role name, not a secret)
+  POSTGRES_USER_VALUE=""      # POSTGRES_USER below the delimiter as written (a role name, not a secret)
 }
 
 is_seen()  { case "$SEEN_KEYS" in *"|$1|"*) return 0;; *) return 1;; esac; }
@@ -144,9 +144,9 @@ process_file() {
         DATABASE_URL_IN_CONFIG+="${key} in ${file}\n"
       elif [ -n "$remainder" ]; then
         [[ "$key" == POSTGRES_* ]] && HAS_DATABASE_CONFIG=1
-        if [ "$key" = "POSTGRES_USER" ]; then
-          POSTGRES_USER_VALUE="${remainder#"${remainder%%[![:space:]]*}"}"
-        fi
+        # Kept as written (only the trailing space every value loses): the compose line keeps a
+        # space after "=" and the oracle would connect with it, so a space is refused, not trimmed.
+        [ "$key" = "POSTGRES_USER" ] && POSTGRES_USER_VALUE="$remainder"
         looks_like_embedded_secret "$remainder" && \
           echo "  ⚠️  '$key' is in the CONFIG section but its value looks like it embeds a credential — move it ABOVE the delimiter."
         CONFIG_YAML+="      - $key=$remainder\n"
