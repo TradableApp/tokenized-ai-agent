@@ -6,8 +6,35 @@ services:
     # the file. The release script pushes a version, names it here by digest and records the version.
     image: ghcr.io/tradableapp/tokenized-ai-agent:mainnet-latest
     platform: linux/amd64
-    entrypoint: /bin/sh -c 'node src/index.js'
     restart: on-failure
+    # The image's own user is node, which the key service socket below refuses. So the image's
+    # entrypoint (oracle/container-entrypoint.sh) is started as root here, lets node reach the
+    # socket, then drops to node for good, with no capability and no new privileges; there is no
+    # entrypoint: here, which would skip that. Root's reach before the drop is the four
+    # capabilities it uses: CHOWN to give the socket node's group, SETUID, SETGID and SETPCAP to
+    # change user and empty every capability set. scripts/rofl-preflight.sh refuses a file that
+    # differs from these lines (scripts/lib/composeHardening.js).
+    user: "0:0"
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - SETUID
+      - SETGID
+      - SETPCAP
+    security_opt:
+      - no-new-privileges:true
+    # Nothing in the image is written at run time. /tmp takes the database client's certificates
+    # (oracle/src/postgresBootstrap.js); .eliza the framework's local database, which it uses only
+    # without Postgres, and the oracle does not start without Postgres here. Both are mode 1777 so
+    # that node can write them after the drop (Podman's uid=/gid= tmpfs options are not relied
+    # on); no other process runs in the container to share them, and the client key is written
+    # 0600. noexec: nothing is run from either. A dependency that unpacked a native binary into
+    # /tmp and ran it would fail here; none is known (runbook section 5.2).
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,mode=1777
+      - /app/oracle/.eliza:rw,noexec,nosuid,nodev,mode=1777
     volumes:
       - /run/rofl-appd.sock:/run/rofl-appd.sock
     # The live reasoning stream (oracle/src/stream/streamServer.js), the only port this
