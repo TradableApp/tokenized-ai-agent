@@ -12,9 +12,10 @@
  * line: the role and "shared grants ok", or one WARNING naming each grant it lacks. The same line
  * names a shared table that has a trigger, a rule or row security, or is not a plain table.
  *
- * It never throws and never stops the boot: a read that fails is logged by its error's kind only
- * (`errorKind`), since a database error can carry the address it was connecting to. The names it
- * prints come from the server and are printed only when they are plain identifiers.
+ * It never throws and never stops the boot: a read that fails, or does not answer in time, is
+ * logged by its error's kind only (`errorKind`), since a database error can carry the address it
+ * was connecting to. The names it prints come from the server and are printed only when they are
+ * plain identifiers.
  *
  * The grants are read from the catalogs by OID, not by name: looking a table up by name needs
  * USAGE on its schema, so a role without it would fail the whole read instead of being told what
@@ -229,23 +230,38 @@ async function readAgent(queryAgent) {
   }
 }
 
-async function readShared(queryShared, sharedConfigured) {
+// The boot waits for this check. The Brain's pool has its own, shorter, timeouts, so in the oracle
+// they answer first; this bound is the check's own and holds whatever query function it is handed.
+const SHARED_READ_TIMEOUT_MS = 10 * 1000;
+
+/** `promise`, or a rejection with code ETIMEDOUT after `ms`. The timer never outlives the answer. */
+function withDeadline(promise, ms) {
+  let timer;
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      reject(Object.assign(new Error("no answer in time"), { code: "ETIMEDOUT" }));
+    }, ms);
+  });
+  return Promise.race([promise, deadline]).finally(() => clearTimeout(timer));
+}
+
+async function readShared(queryShared, sharedConfigured, timeoutMs) {
   if (typeof queryShared !== "function") {
     return { state: sharedConfigured ? "unavailable" : "not-configured" };
   }
   try {
-    const result = await queryShared(SHARED_GRANTS_SQL);
+    const result = await withDeadline(queryShared(SHARED_GRANTS_SQL), timeoutMs);
     const missing = missingSharedGrants(result?.rows?.[0]);
-    return { state: "read", missing, tables: await readSharedTables(queryShared) };
+    return { state: "read", missing, tables: await readSharedTables(queryShared, timeoutMs) };
   } catch (error) {
     return { state: "failed", kind: errorKind(error) };
   }
 }
 
 // Read only once the grants were read, and on its own: a failure here is "not read" for this part.
-async function readSharedTables(queryShared) {
+async function readSharedTables(queryShared, timeoutMs) {
   try {
-    const result = await queryShared(SHARED_TABLES_SQL);
+    const result = await withDeadline(queryShared(SHARED_TABLES_SQL), timeoutMs);
     return { state: "read", changed: changedSharedTables(result?.rows?.[0]) };
   } catch (error) {
     return { state: "failed", kind: errorKind(error) };
@@ -274,6 +290,7 @@ function sharedQueryFrom(handles) {
  *   queryAgent?: ((text: string) => Promise<{ rows: object[] }>) | null,
  *   queryShared?: ((text: string) => Promise<{ rows: object[] }>) | null,
  *   sharedConfigured?: boolean,
+ *   sharedTimeoutMs?: number,
  *   logger?: { log: Function, warn: Function },
  * }} options
  * @returns {Promise<{ level: "info" | "warn", line: string }>}
@@ -282,11 +299,12 @@ async function checkDatabaseIdentity({
   queryAgent = null,
   queryShared = null,
   sharedConfigured = false,
+  sharedTimeoutMs = SHARED_READ_TIMEOUT_MS,
   logger = console,
 } = {}) {
   const [agent, shared] = await Promise.all([
     readAgent(queryAgent),
-    readShared(queryShared, sharedConfigured),
+    readShared(queryShared, sharedConfigured, sharedTimeoutMs),
   ]);
   const result = identityLine({ agent, shared });
   try {
