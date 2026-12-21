@@ -334,6 +334,55 @@ describe("databaseIdentity", () => {
     });
   });
 
+  describe("a shared read that never answers", () => {
+    // The boot waits for this check, so a read that never settles must not hold it. The Brain's
+    // pool has its own timeouts; this bound is the check's own, and holds whatever it is handed.
+    const never = () => new Promise(() => {});
+    const agentAnswers = async () => ({
+      rows: [{ role: "senseai_oracle", database: "oracle_agent" }],
+    });
+
+    it("does not hold the boot: the line says the grants were not read", async function () {
+      this.timeout(3000);
+      const logger = recordingLogger();
+
+      await checkDatabaseIdentity({
+        queryAgent: agentAnswers,
+        queryShared: never,
+        sharedConfigured: true,
+        sharedTimeoutMs: 50,
+        logger,
+      });
+
+      expect(logger.lines.warn).to.deep.equal([
+        "[Postgres] WARNING: agent database oracle_agent as senseai_oracle; shared grants not read (ETIMEDOUT)",
+      ]);
+    });
+
+    it("still reports the grants when only the tables read never answers", async function () {
+      this.timeout(3000);
+      const logger = recordingLogger();
+      const everyGrant = Object.fromEntries([
+        ["schema_usage", true],
+        ...SHARED_GRANTS.map((_, i) => [`grant_${i}`, true]),
+      ]);
+      const tablesNever = (text) =>
+        text === SHARED_TABLES_SQL ? never() : Promise.resolve({ rows: [everyGrant] });
+
+      await checkDatabaseIdentity({
+        queryAgent: agentAnswers,
+        queryShared: tablesNever,
+        sharedConfigured: true,
+        sharedTimeoutMs: 50,
+        logger,
+      });
+
+      expect(logger.lines.warn).to.deep.equal([
+        "[Postgres] WARNING: agent database oracle_agent as senseai_oracle; shared grants ok; shared tables not read (ETIMEDOUT)",
+      ]);
+    });
+  });
+
   describe("sharedQueryFrom", () => {
     it("sends a statement to the Brain's pool, ctx.db.$client", async () => {
       const seen = [];
