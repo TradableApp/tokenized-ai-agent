@@ -9,6 +9,7 @@ const {
   SHARED_GRANTS,
   SHARED_GRANTS_SQL,
   checkDatabaseIdentity,
+  constantLiteral,
   identityLine,
   missingSharedGrants,
 } = require("../src/databaseIdentity");
@@ -128,6 +129,18 @@ describe("databaseIdentity", () => {
       ]);
     });
 
+    it("says a column may be what is missing when the table is there", async () => {
+      await setUp({
+        tables: TABLES.map((t) => t.replace("metrics jsonb", "payload jsonb")),
+        grants: ALL_GRANTS.map((g) => g.replace("INSERT, UPDATE (metrics)", "INSERT")),
+      });
+      const { rows } = await db.query(SHARED_GRANTS_SQL);
+
+      expect(missingSharedGrants(rows[0])).to.deep.equal([
+        "UPDATE (metrics) on senseai.sentiment_history (no such table or column)",
+      ]);
+    });
+
     it("answers when the shared schema does not exist at all", async () => {
       await db.exec(`CREATE ROLE ${ROLE} LOGIN; SET ROLE ${ROLE}`);
       const { rows } = await db.query(SHARED_GRANTS_SQL);
@@ -175,6 +188,18 @@ describe("databaseIdentity", () => {
       expect(logger.lines.warn[0]).to.include(
         "shared grants missing: INSERT on senseai.daily_activity",
       );
+    });
+  });
+
+  describe("constantLiteral", () => {
+    it("quotes a plain name", () => {
+      expect(constantLiteral("senseai")).to.equal("'senseai'");
+    });
+
+    it("refuses anything that is not a plain name, so it is never used as an escaper", () => {
+      for (const text of ["o'clock", "a b", "a;b", "", "a\\b", 7, null, undefined]) {
+        expect(() => constantLiteral(text), JSON.stringify(text)).to.throw(TypeError);
+      }
     });
   });
 
