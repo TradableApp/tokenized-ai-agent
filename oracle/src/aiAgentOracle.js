@@ -3860,6 +3860,10 @@ async function handleAndRecord(eventName, handler, ...args) {
   }
 }
 
+// What the text fallback below leaves out of a message, and how it counts a status number.
+const HEX_DATA = /0x[0-9a-fA-F]+/g;
+const STATUS_502_OR_503 = /\b50[23]\b/;
+
 /**
  * Would a failure of this kind pass if the event were handled again later? By type first (the
  * layer that knows a failure is transient throws RetryableError, and a provider request that got
@@ -3890,9 +3894,6 @@ function isTransientFailure(error) {
     text.includes("ETIMEDOUT")
   );
 }
-const HEX_DATA = /0x[0-9a-fA-F]+/g;
-const STATUS_502_OR_503 = /\b50[23]\b/;
-
 // How long an alert send is waited for. Nothing in the work path waits for one at all (see
 // deliverAlert); this bounds how long a send that hangs is kept track of.
 const ALERT_SEND_TIMEOUT_MS = 15 * 1000;
