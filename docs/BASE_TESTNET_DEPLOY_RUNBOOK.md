@@ -1402,51 +1402,119 @@ GRANT INSERT ON senseai.daily_activity TO senseai_oracle_group;
 
 No default privileges: they would also reach tables the oracle does not use, such as `rate_limits`.
 
-**Step 3, an `oracle_agent` that `senseai` owns today: hand it to the group.** `REASSIGN OWNED`
-reaches further than this database and is not used.
+**Step 3, an `oracle_agent` that `senseai` owns today: hand it to the group.** Four parts, each on
+its own connection. `REASSIGN OWNED` is not used: it would reach `senseai`'s objects in every
+database.
+
+3a, as `postgres`, connected to `postgres`: lend `senseai` the group for the hand-over only.
 
 ```sql
--- as postgres:
-GRANT senseai_oracle_group TO senseai;            -- for this step only
--- as senseai, connected to oracle_agent:
-ALTER DATABASE oracle_agent OWNER TO senseai_oracle_group;
-DO $$ DECLARE r record; BEGIN
-  FOR r IN SELECT nspname FROM pg_namespace
-           WHERE nspname IN ('public','migrations','oracle_state') AND nspowner = 'senseai'::regrole LOOP
-    EXECUTE format('ALTER SCHEMA %I OWNER TO senseai_oracle_group', r.nspname); END LOOP;
-  FOR r IN SELECT c.oid::regclass AS obj FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
-           WHERE n.nspname IN ('public','migrations','oracle_state') AND c.relowner='senseai'::regrole
-             AND c.relkind IN ('r','p','v','m','f')
-             AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid='pg_class'::regclass AND d.objid=c.oid AND d.deptype='e') LOOP
-    EXECUTE format('ALTER TABLE %s OWNER TO senseai_oracle_group', r.obj); END LOOP;
-  FOR r IN SELECT c.oid::regclass AS obj FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
-           WHERE n.nspname IN ('public','migrations','oracle_state') AND c.relkind='S' AND c.relowner='senseai'::regrole
-             AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid='pg_class'::regclass AND d.objid=c.oid AND d.deptype IN ('a','i','e')) LOOP
-    EXECUTE format('ALTER SEQUENCE %s OWNER TO senseai_oracle_group', r.obj); END LOOP;
-  FOR r IN SELECT p.oid::regprocedure AS obj FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
-           WHERE n.nspname IN ('public','migrations','oracle_state') AND p.proowner='senseai'::regrole
-             AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid='pg_proc'::regclass AND d.objid=p.oid AND d.deptype='e') LOOP
-    EXECUTE format('ALTER ROUTINE %s OWNER TO senseai_oracle_group', r.obj); END LOOP;
-  FOR r IN SELECT t.oid::regtype AS obj FROM pg_type t JOIN pg_namespace n ON n.oid=t.typnamespace
-           WHERE n.nspname IN ('public','migrations','oracle_state') AND t.typowner='senseai'::regrole
-             AND t.typtype IN ('e','d')
-             AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid='pg_type'::regclass AND d.objid=t.oid AND d.deptype='e') LOOP
-    EXECUTE format('ALTER TYPE %s OWNER TO senseai_oracle_group', r.obj); END LOOP;
-END $$;
-REVOKE ALL ON DATABASE oracle_agent FROM PUBLIC;
-REVOKE ALL ON SCHEMA public FROM PUBLIC;           -- in oracle_agent only
--- drop any pg_default_acl rows step 0 found
--- as postgres:
-REVOKE senseai_oracle_group FROM senseai;
-REVOKE CONNECT, TEMPORARY ON DATABASE oracle_agent FROM senseai;
-SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname='oracle_agent' AND usename='senseai';
--- check: nothing left owned by senseai there but extension members
-SELECT c.oid::regclass FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
- WHERE n.nspname IN ('public','migrations','oracle_state') AND c.relowner='senseai'::regrole;
+GRANT senseai_oracle_group TO senseai;
 ```
 
-Extensions stay owned by whoever created them (no `ALTER EXTENSION … OWNER`); once `senseai`
+3b, as `senseai`, connected to `oracle_agent`, in one transaction (`psql --single-transaction
+-v ON_ERROR_STOP=1`), so an error leaves everything as it was. The revokes run while `senseai`
+holds the group, so as the database's owner; the check at the end raises if anything outside the
+system schemas is still owned by `senseai` (extension members aside), which rolls the whole
+hand-over back.
+
+```sql
+ALTER DATABASE oracle_agent OWNER TO senseai_oracle_group;
+DO $handover$
+DECLARE r record;
+BEGIN
+  FOR r IN SELECT n.nspname FROM pg_namespace n
+           WHERE n.nspowner = 'senseai'::regrole
+             AND n.nspname NOT LIKE 'pg\_%' AND n.nspname <> 'information_schema' LOOP
+    EXECUTE format('ALTER SCHEMA %I OWNER TO senseai_oracle_group', r.nspname);
+  END LOOP;
+  FOR r IN SELECT c.oid::regclass AS obj FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+           WHERE c.relowner = 'senseai'::regrole
+             AND n.nspname NOT LIKE 'pg\_%' AND n.nspname <> 'information_schema'
+             AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+             AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e') LOOP
+    EXECUTE format('ALTER TABLE %s OWNER TO senseai_oracle_group', r.obj);
+  END LOOP;
+  -- Sequences owned by a column follow their table; only free-standing ones are moved here.
+  FOR r IN SELECT c.oid::regclass AS obj FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+           WHERE c.relowner = 'senseai'::regrole AND c.relkind = 'S'
+             AND n.nspname NOT LIKE 'pg\_%' AND n.nspname <> 'information_schema'
+             AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype IN ('a', 'i', 'e')) LOOP
+    EXECUTE format('ALTER SEQUENCE %s OWNER TO senseai_oracle_group', r.obj);
+  END LOOP;
+  FOR r IN SELECT p.oid::regprocedure AS obj FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+           WHERE p.proowner = 'senseai'::regrole
+             AND n.nspname NOT LIKE 'pg\_%' AND n.nspname <> 'information_schema'
+             AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e') LOOP
+    EXECUTE format('ALTER ROUTINE %s OWNER TO senseai_oracle_group', r.obj);
+  END LOOP;
+  FOR r IN SELECT t.oid::regtype AS obj FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace
+           WHERE t.typowner = 'senseai'::regrole AND t.typtype IN ('e', 'd')
+             AND n.nspname NOT LIKE 'pg\_%' AND n.nspname <> 'information_schema'
+             AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_type'::regclass AND d.objid = t.oid AND d.deptype = 'e') LOOP
+    EXECUTE format('ALTER TYPE %s OWNER TO senseai_oracle_group', r.obj);
+  END LOOP;
+END
+$handover$;
+-- Run by senseai while it holds the group, so as the database's owner. Afterwards only the group
+-- (and so the oracle's login) can connect: postgres cannot either, until it is lent the group.
+REVOKE ALL ON DATABASE oracle_agent FROM PUBLIC;
+REVOKE ALL ON DATABASE oracle_agent FROM senseai;
+REVOKE ALL ON SCHEMA public FROM PUBLIC;
+-- Nothing may be left owned by senseai here, extension members aside. An error rolls all of it back.
+DO $check$
+DECLARE left_over int;
+BEGIN
+  SELECT count(*) INTO left_over FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+   WHERE c.relowner = 'senseai'::regrole
+     AND n.nspname NOT LIKE 'pg\_%' AND n.nspname <> 'information_schema'
+     AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype IN ('a', 'i', 'e'));
+  IF left_over > 0 THEN RAISE EXCEPTION '% objects in oracle_agent are still owned by senseai', left_over; END IF;
+  IF EXISTS (SELECT 1 FROM pg_namespace n WHERE n.nspowner = 'senseai'::regrole AND n.nspname NOT LIKE 'pg\_%' AND n.nspname <> 'information_schema') THEN
+    RAISE EXCEPTION 'a schema in oracle_agent is still owned by senseai';
+  END IF;
+  RAISE NOTICE 'oracle_agent: nothing left owned by senseai';
+END
+$check$;
+\echo '== owners after the hand-over'
+SELECT pg_get_userbyid(datdba) AS database_owner FROM pg_database WHERE datname = 'oracle_agent';
+SELECT nspname, pg_get_userbyid(nspowner) AS owner FROM pg_namespace WHERE nspname NOT LIKE 'pg\_%' AND nspname <> 'information_schema' ORDER BY 1;
+\echo '== default privileges left in oracle_agent (expected: none; any row for senseai needs removing by hand)'
+SELECT pg_get_userbyid(defaclrole) AS for_role, defaclnamespace::regnamespace AS in_schema, defaclobjtype, defaclacl FROM pg_default_acl;
+```
+
+3c, as `postgres`, connected to `postgres`, whether 3b passed or failed: take the group back.
+
+```sql
+REVOKE senseai_oracle_group FROM senseai;
+\echo '== senseai must no longer be a member of the group (expected: f)'
+SELECT pg_has_role('senseai', 'senseai_oracle_group', 'MEMBER') AS senseai_in_group;
+```
+
+3d, as `postgres`, connected to `postgres`, only after 3b passed: end `senseai`'s sessions there and
+check who may connect.
+
+```sql
+\echo '== sessions of senseai on oracle_agent, ended now'
+SELECT pid, application_name, pg_terminate_backend(pid) AS ended FROM pg_stat_activity WHERE datname = 'oracle_agent' AND usename = 'senseai';
+\echo '== who may connect to oracle_agent (expected: senseai f, senseai_oracle t)'
+SELECT has_database_privilege('senseai', 'oracle_agent', 'CONNECT') AS senseai_connect,
+       has_database_privilege('senseai_oracle', 'oracle_agent', 'CONNECT') AS oracle_connect,
+       pg_get_userbyid(datdba) AS owner FROM pg_database WHERE datname = 'oracle_agent';
+```
+
+After the hand-over `postgres` cannot connect to `oracle_agent` either. An admin who needs to (an
+extension, a look) lends itself the group first, `GRANT senseai_oracle_group TO postgres;`, and
+takes it back after (`REVOKE senseai_oracle_group FROM postgres;`); it may, because it created the
+group. Extensions stay owned by whoever created them (no `ALTER EXTENSION … OWNER`); once `senseai`
 cannot connect to `oracle_agent` that changes nothing.
+
+This sequence was rehearsed on a local PostgreSQL laid out like Cloud SQL (`postgres` and `senseai`
+as non-superusers with CREATEROLE and CREATEDB, members of a `cloudsqlsuperuser` role, and
+`oracle_agent` owned by `senseai`): the hand-over, a second run that changes nothing, the oracle
+migrating and taking its lock as `senseai_oracle`, its two shared writes and the fresh-database
+block. That is stock PostgreSQL's rules; whether Cloud SQL's `cloudsqlsuperuser` behaves the same
+is what the proofs below settle on the instance.
 
 **A fresh `oracle_agent`** (an instance that has none yet), as `postgres`, in place of step 3:
 
@@ -1494,7 +1562,8 @@ the same proofs.
 - As `senseai`, connecting to `oracle_agent` is refused.
 - In `senseai`, as `senseai`, each of these fails (each rolled back, the password a dummy):
   `BEGIN; GRANT senseai_oracle_group TO senseai; ROLLBACK;`,
-  `BEGIN; ALTER ROLE senseai_oracle PASSWORD 'dummy'; ROLLBACK;` and `SET ROLE senseai_oracle;`.
+  `BEGIN; ALTER ROLE senseai_oracle PASSWORD 'dummy'; ROLLBACK;`, `SET ROLE senseai_oracle;` and
+  `SET ROLE senseai_oracle_group;`.
   If any succeeds, `senseai` can still act as the oracle's role through `cloudsqlsuperuser`, and
   core's role has to leave it too: stop and plan that change before going on.
 - `SELECT has_table_privilege('senseai_oracle','senseai.rate_limits','SELECT');` is false.
