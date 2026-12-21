@@ -2,16 +2,22 @@
 
 const { expect } = require("chai");
 const fs = require("node:fs");
+const net = require("node:net");
 const path = require("node:path");
 
 const {
   AGENT_IDENTITY_SQL,
   SHARED_GRANTS,
   SHARED_GRANTS_SQL,
+  SHARED_TABLES,
+  SHARED_TABLES_SQL,
+  changedSharedTables,
   checkDatabaseIdentity,
   constantLiteral,
   identityLine,
   missingSharedGrants,
+  queryOnceWith,
+  sharedQueryFrom,
 } = require("../src/databaseIdentity");
 
 // The oracle connects to its own database with its own role, and reads and writes a few tables of
@@ -19,6 +25,8 @@ const {
 // the activity writes catch their refusals), so the boot says once which role it connected as and
 // which shared grants it lacks. These tests run the statements on a real PostgreSQL (PGlite),
 // under a role that holds the grants and under roles that lack some.
+
+const { errorKind } = require("../src/errorDescription");
 
 const ROLE = "senseai_oracle";
 const ALL_GRANTS = [
@@ -52,11 +60,12 @@ describe("databaseIdentity", () => {
     let db;
 
     /** Creates the shared schema with `tables`, grants `grants` to the group, and acts as the role. */
-    async function setUp({ tables = TABLES, grants = ALL_GRANTS } = {}) {
+    async function setUp({ tables = TABLES, grants = ALL_GRANTS, attached = [] } = {}) {
       await db.exec(
         [
           "CREATE SCHEMA senseai",
           ...tables,
+          ...attached,
           "CREATE ROLE senseai_oracle_group NOLOGIN",
           `CREATE ROLE ${ROLE} LOGIN IN ROLE senseai_oracle_group`,
           ...grants,
@@ -188,6 +197,247 @@ describe("databaseIdentity", () => {
       expect(logger.lines.warn[0]).to.include(
         "shared grants missing: INSERT on senseai.daily_activity",
       );
+    });
+  });
+
+  describe("what is attached to the shared tables, on PGlite", () => {
+    // The oracle's statements on these tables run whatever is attached to them, so the boot line
+    // says when something is.
+    let db;
+    const query = (text) => db.query(text);
+    const NOOP_FUNCTION =
+      "CREATE FUNCTION senseai.noop() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$";
+
+    async function setUp(attached = [], tables = TABLES) {
+      await db.exec(
+        [
+          "CREATE SCHEMA senseai",
+          ...tables,
+          ...attached,
+          "CREATE ROLE senseai_oracle_group NOLOGIN",
+          `CREATE ROLE ${ROLE} LOGIN IN ROLE senseai_oracle_group`,
+          ...ALL_GRANTS,
+          `SET ROLE ${ROLE}`,
+        ].join(";\n"),
+      );
+    }
+
+    async function changed() {
+      const { rows } = await db.query(SHARED_TABLES_SQL);
+      return changedSharedTables(rows[0]);
+    }
+
+    beforeEach(async () => {
+      const { PGlite } = require("@electric-sql/pglite");
+      db = new PGlite();
+    });
+
+    afterEach(async () => {
+      await db.close();
+    });
+
+    it("asks about the five tables the oracle uses, and no other", () => {
+      expect(SHARED_TABLES).to.deep.equal([
+        "market_news",
+        "asset_directory",
+        "sentiment_history",
+        "macro_sentiment_history",
+        "daily_activity",
+      ]);
+      expect(SHARED_TABLES_SQL).to.not.include("rate_limits");
+    });
+
+    it("finds nothing on plain tables", async () => {
+      await setUp();
+      expect(await changed()).to.deep.equal([]);
+    });
+
+    it("names a table with a trigger", async () => {
+      await setUp([
+        NOOP_FUNCTION,
+        "CREATE TRIGGER t BEFORE INSERT ON senseai.daily_activity FOR EACH ROW EXECUTE FUNCTION senseai.noop()",
+      ]);
+      expect(await changed()).to.deep.equal(["senseai.daily_activity (trigger)"]);
+    });
+
+    it("names a table with a rule", async () => {
+      await setUp(["CREATE RULE r AS ON INSERT TO senseai.sentiment_history DO ALSO NOTHING"]);
+      expect(await changed()).to.deep.equal(["senseai.sentiment_history (rule)"]);
+    });
+
+    it("names a table with row security", async () => {
+      await setUp(["ALTER TABLE senseai.market_news ENABLE ROW LEVEL SECURITY"]);
+      expect(await changed()).to.deep.equal(["senseai.market_news (row security)"]);
+    });
+
+    it("names a view in place of a table, not counting the view's own rule", async () => {
+      const tables = [
+        ...TABLES.filter((t) => !t.includes("asset_directory")),
+        "CREATE TABLE senseai.asset_directory_rows (id int)",
+        "CREATE VIEW senseai.asset_directory AS SELECT * FROM senseai.asset_directory_rows",
+      ];
+      await setUp([], tables);
+      expect(await changed()).to.deep.equal(["senseai.asset_directory (not a table)"]);
+    });
+
+    it("names every finding of a table, and passes over a table that is not there", async () => {
+      await setUp(
+        [
+          NOOP_FUNCTION,
+          "CREATE TRIGGER t AFTER INSERT ON senseai.sentiment_history FOR EACH ROW EXECUTE FUNCTION senseai.noop()",
+          "ALTER TABLE senseai.sentiment_history ENABLE ROW LEVEL SECURITY",
+        ],
+        TABLES.filter((t) => !t.includes("daily_activity")),
+      );
+      expect(await changed()).to.deep.equal(["senseai.sentiment_history (trigger, row security)"]);
+    });
+
+    it("ends the boot line with what changed, as a WARNING", async () => {
+      await setUp([
+        NOOP_FUNCTION,
+        "CREATE TRIGGER t BEFORE INSERT ON senseai.daily_activity FOR EACH ROW EXECUTE FUNCTION senseai.noop()",
+      ]);
+      const logger = recordingLogger();
+
+      await checkDatabaseIdentity({
+        queryAgent: query,
+        queryShared: query,
+        sharedConfigured: true,
+        logger,
+      });
+
+      expect(logger.lines.log).to.deep.equal([]);
+      expect(logger.lines.warn).to.have.length(1);
+      expect(logger.lines.warn[0]).to.match(
+        /^\[Postgres\] WARNING: agent database \S+ as senseai_oracle; shared grants ok; shared tables changed: senseai\.daily_activity \(trigger\)$/,
+      );
+    });
+
+    it("says the tables were not read when that read fails, and still reports the grants", async () => {
+      await setUp();
+      const logger = recordingLogger();
+      const failTables = (text) =>
+        text === SHARED_TABLES_SQL
+          ? Promise.reject(Object.assign(new Error("x"), { code: "42501" }))
+          : query(text);
+
+      await checkDatabaseIdentity({
+        queryAgent: query,
+        queryShared: failTables,
+        sharedConfigured: true,
+        logger,
+      });
+
+      expect(logger.lines.warn).to.have.length(1);
+      expect(logger.lines.warn[0]).to.include("shared grants ok; shared tables not read (42501)");
+    });
+  });
+
+  describe("sharedQueryFrom", () => {
+    it("sends a statement to the Brain's pool, ctx.db.$client", async () => {
+      const seen = [];
+      const handles = {
+        ctx: {
+          db: {
+            $client: {
+              query(text) {
+                seen.push([this === handles.ctx.db.$client, text]);
+                return Promise.resolve({ rows: [{ ok: 1 }] });
+              },
+            },
+          },
+        },
+      };
+      const queryShared = sharedQueryFrom(handles);
+
+      expect(await queryShared("SELECT 1")).to.deep.equal({ rows: [{ ok: 1 }] });
+      expect(seen).to.deep.equal([[true, "SELECT 1"]]);
+    });
+
+    it("is null when any link is missing", () => {
+      for (const handles of [
+        null,
+        undefined,
+        {},
+        { ctx: {} },
+        { ctx: { db: {} } },
+        { ctx: { db: { $client: {} } } },
+        { ctx: { db: { $client: { query: "not a function" } } } },
+      ]) {
+        expect(sharedQueryFrom(handles), JSON.stringify(handles)).to.equal(null);
+      }
+    });
+  });
+
+  describe("queryOnceWith", () => {
+    // Its own connection, bounded by its timeouts: a server that never answers and a port with no
+    // server both end in a rejection, with nothing left behind to raise later.
+    const SHORT_MS = 500;
+    let unhandled;
+    const onUnhandled = (reason) => unhandled.push(reason);
+
+    beforeEach(() => {
+      unhandled = [];
+      process.on("unhandledRejection", onUnhandled);
+      process.on("uncaughtException", onUnhandled);
+    });
+
+    afterEach(() => {
+      process.off("unhandledRejection", onUnhandled);
+      process.off("uncaughtException", onUnhandled);
+    });
+
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 200));
+
+    async function failureOf(port) {
+      const started = Date.now();
+      const error = await queryOnceWith(`postgresql://u:p@127.0.0.1:${port}/db`, {
+        timeoutMs: SHORT_MS,
+      })("SELECT 1").then(
+        () => null,
+        (e) => e,
+      );
+      return { error, elapsed: Date.now() - started };
+    }
+
+    it("rejects within its timeout against a server that accepts and never answers", async function () {
+      this.timeout(10000);
+      const sockets = [];
+      const server = net.createServer((socket) => sockets.push(socket));
+      await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const { port } = server.address();
+      try {
+        const { error, elapsed } = await failureOf(port);
+        await settle();
+
+        expect(error).to.be.an("error");
+        expect(elapsed).to.be.below(SHORT_MS * 4);
+        const kind = errorKind(error);
+        expect(kind).to.not.include("127.0.0.1");
+        expect(kind).to.not.include(String(port));
+        expect(unhandled).to.deep.equal([]);
+      } finally {
+        sockets.forEach((socket) => socket.destroy());
+        await new Promise((resolve) => server.close(resolve));
+      }
+    });
+
+    it("rejects against a closed port", async function () {
+      this.timeout(10000);
+      const server = net.createServer();
+      await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const { port } = server.address();
+      await new Promise((resolve) => server.close(resolve));
+
+      const { error, elapsed } = await failureOf(port);
+      await settle();
+
+      expect(error).to.be.an("error");
+      expect(elapsed).to.be.below(SHORT_MS * 4);
+      const kind = errorKind(error);
+      expect(kind).to.not.include("127.0.0.1");
+      expect(kind).to.not.include(String(port));
+      expect(unhandled).to.deep.equal([]);
     });
   });
 
