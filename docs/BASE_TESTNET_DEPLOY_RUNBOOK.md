@@ -1475,7 +1475,7 @@ To unblock it when Base mainnet contracts exist: fill the real addresses into
 (builds, pushes and pins the image), then `bun run rofl:set:base-mainnet`, then
 `bun run rofl:build:base-mainnet`. The preflight failure message names
 both the file and the command. In the same file, above the delimiter, set `BASE_MAINNET_RPC` to a
-keyed provider that serves `eth_getLogs`, and below it set `EVENT_BATCH_SIZE` to no more than that
+keyed provider that serves `eth_getLogs`, and below the delimiter set `EVENT_BATCH_SIZE` to no more than that
 provider's block range for one log request: the oracle reads every event with log requests, and
 the public `https://mainnet.base.org`, which the committed mainnet compose names, refuses them.
 After `rofl:set:base-mainnet`, check that `compose.base-mainnet.yaml` injects `BASE_MAINNET_RPC`
@@ -1557,8 +1557,9 @@ wallet are marked **only on the owner's word**.
     `stream.senseai.tradable.app` from `machine show` under `Proxy`. The owner publishes both at
     the DNS host's shortest TTL; check that public resolvers answer with the new values and wait
     one more TTL (§5.1 and Lessons learned). Then restart the machine once, only on the owner's
-    word: `oasis rofl machine restart` through the wrapper, with
-    `--deployment base-mainnet --account oasis_mainnet`. Gate:
+    word:
+    `bun run oasis:unlock rofl machine restart --deployment base-mainnet --account oasis_mainnet`.
+    Gate:
     `https://stream.senseai.tradable.app/health` answers 200.
 12. **Boot.** `bun run logs:base-mainnet` and read the §5 lines for chain 8453: the
     `[entrypoint]` line (§5.2), `[OracleKeys] mode=rofl app=… signer=… encryptionKey=…`,
@@ -1724,7 +1725,7 @@ token refuses (nothing is taken, nothing is sent).
 - [ ] No stale `machines:` id for the target deployment.
 - [ ] Agent **and** escrow implementations verified on Sourcify as well as Basescan.
 - [ ] Dedicated RPC endpoint configured for the admin script; rehearse forward + confirm phases against the mainnet Safe with dust values first.
-- [ ] **The oracle's RPC serves logs.** In `oracle/.env.oracle.base-mainnet`, above the delimiter, `BASE_MAINNET_RPC` is a keyed provider that serves `eth_getLogs`, and below it `EVENT_BATCH_SIZE` is no more than that provider's block range for one log request. The public `https://mainnet.base.org` refuses `eth_getLogs`. After `rofl:set:base-mainnet`, `compose.base-mainnet.yaml` injects `BASE_MAINNET_RPC` as `${BASE_MAINNET_RPC:-}` and does not write it as a plaintext value ("Base mainnet oracle, in order", step 4).
+- [ ] **The oracle's RPC serves logs.** In `oracle/.env.oracle.base-mainnet`, above the delimiter, `BASE_MAINNET_RPC` is a keyed provider that serves `eth_getLogs`, and below the delimiter `EVENT_BATCH_SIZE` is no more than that provider's block range for one log request. The public `https://mainnet.base.org` refuses `eth_getLogs`. After `rofl:set:base-mainnet`, `compose.base-mainnet.yaml` injects `BASE_MAINNET_RPC` as `${BASE_MAINNET_RPC:-}` and does not write it as a plaintext value ("Base mainnet oracle, in order", steps 4 and 7).
 - [ ] **Prompts stay closed until the site is checked:** the new agent's prompts switch is closed before the mainnet build is published and opened only after the stack check passes (§1.2 step 9).
 - [ ] `rehearsal-state/` holds the only record of a rehearsal's baseline until the confirm phase passes. It is git-ignored, so `git clean -fdX` and `git clean -fdx` both remove it (without `-d`, neither touches the folder): do not run either in this checkout while a rehearsal is unconfirmed, and copy the snapshot somewhere safe before any cleanup.
 - [ ] Treat `rehearsal-state/` as you treat the script: the next run restores whatever baseline the file holds, as owner, without asking. The script keeps it to the running user (folder 0700, file 0600); do not edit it by hand, and never take one from someone else. Run one rehearsal at a time, from one machine.
