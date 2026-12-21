@@ -1587,25 +1587,45 @@ core machine).
   If any succeeds, the two roles are not separate on this instance: core's role has to leave
   `cloudsqlsuperuser` too, so stop and plan that change before going on.
 - `SELECT has_table_privilege('senseai_oracle','senseai.rate_limits','SELECT');` is false.
-- As `senseai_oracle`, connected to `oracle_agent`, nothing in the ACLs of the database, its
-  schemas or its relations names anyone but the group (`pg_database_owner` is the database's
-  owner, the group). Expected: no rows.
+- As `senseai_oracle`, connected to `oracle_agent`, nobody but the group, the oracle's login and
+  `pg_database_owner` (the database's owner, so the group) owns anything or holds a privilege on
+  the database, its schemas, its tables, views and sequences, or in its default privileges. An
+  object an extension made is left out. Expected: no rows.
 
 ```sql
-SELECT 'database' AS on_what, d.datname::text AS name,
-       CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(a.grantee) END AS grantee, a.privilege_type
-  FROM pg_database d, aclexplode(d.datacl) a
- WHERE d.datname = current_database() AND a.grantee NOT IN ('senseai_oracle_group'::regrole, 'pg_database_owner'::regrole)
-UNION ALL
-SELECT 'schema', n.nspname::text,
-       CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(a.grantee) END, a.privilege_type
-  FROM pg_namespace n, aclexplode(n.nspacl) a
- WHERE n.nspname NOT LIKE 'pg\_%' AND n.nspname <> 'information_schema' AND a.grantee NOT IN ('senseai_oracle_group'::regrole, 'pg_database_owner'::regrole)
-UNION ALL
-SELECT 'relation', c.oid::regclass::text,
-       CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(a.grantee) END, a.privilege_type
-  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace, aclexplode(c.relacl) a
- WHERE n.nspname NOT LIKE 'pg\_%' AND n.nspname <> 'information_schema' AND a.grantee NOT IN ('senseai_oracle_group'::regrole, 'pg_database_owner'::regrole);
+WITH allowed AS (
+  SELECT oid FROM pg_roles WHERE rolname IN ('senseai_oracle_group', 'senseai_oracle', 'pg_database_owner')
+), held AS (
+  SELECT 'database' AS on_what, d.datname::text AS name, a.grantee, a.privilege_type
+    FROM pg_database d, LATERAL aclexplode(coalesce(d.datacl, acldefault('d', d.datdba))) a
+   WHERE d.datname = current_database()
+  UNION ALL
+  SELECT 'database', d.datname::text, d.datdba, 'OWNER' FROM pg_database d WHERE d.datname = current_database()
+  UNION ALL
+  SELECT 'schema', n.nspname::text, a.grantee, a.privilege_type
+    FROM pg_namespace n, LATERAL aclexplode(coalesce(n.nspacl, acldefault('n', n.nspowner))) a
+   WHERE n.nspname NOT LIKE 'pg\_%' AND n.nspname <> 'information_schema'
+  UNION ALL
+  SELECT 'schema', n.nspname::text, n.nspowner, 'OWNER'
+    FROM pg_namespace n WHERE n.nspname NOT LIKE 'pg\_%' AND n.nspname <> 'information_schema'
+  UNION ALL
+  SELECT 'relation', c.oid::regclass::text, a.grantee, a.privilege_type
+    FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace,
+         LATERAL aclexplode(coalesce(c.relacl, acldefault(CASE c.relkind WHEN 'S' THEN 's' ELSE 'r' END::"char", c.relowner))) a
+   WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S')
+     AND n.nspname NOT LIKE 'pg\_%' AND n.nspname <> 'information_schema'
+     AND NOT EXISTS (SELECT 1 FROM pg_depend x WHERE x.classid = 'pg_class'::regclass AND x.objid = c.oid AND x.deptype = 'e')
+  UNION ALL
+  SELECT 'default privileges', pg_get_userbyid(d.defaclrole), a.grantee, a.privilege_type
+    FROM pg_default_acl d, LATERAL aclexplode(d.defaclacl) a
+)
+SELECT on_what, name,
+       CASE WHEN grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(grantee) END AS holder,
+       string_agg(DISTINCT privilege_type, ', ' ORDER BY privilege_type) AS holds
+  FROM held
+ WHERE grantee NOT IN (SELECT oid FROM allowed)
+ GROUP BY 1, 2, 3
+ ORDER BY 1, 2, 3;
 ```
 - The smoke test answers with non-empty sources (the Brain reads the shared cache), and a
   `platform = 'oracle'` heartbeat row arrives in `senseai.daily_activity` one interval after boot.
