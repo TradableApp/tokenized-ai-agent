@@ -225,6 +225,23 @@ if [ -n "$preflight_failures" ]; then
 fi
 echo "✅ Preflight: no placeholder or quoted values in the plaintext config."
 
+# The database password pushed in PART 3 is the one of the role POSTGRES_USER names (below the
+# delimiter; sm_secret_name_for_key in rofl-env-sections.sh). Checked here, before the compose is
+# rewritten or any ROFL secret is touched: a role with no secret of its own would have the oracle
+# boot with a password for another role and fail at its first connection, inside the TEE. Only the
+# two accepted role names are printed, never the value found.
+if [ -n "$GCP_PROJECT" ] && ! sm_secret_name_for_key POSTGRES_PASSWORD "$POSTGRES_USER_VALUE" > /dev/null; then
+  if [ -z "$POSTGRES_USER_VALUE" ]; then
+    echo "❌ POSTGRES_USER is not set below the delimiter in '${ENV_FILE}' or '${BASE_ENV_FILE}'."
+  else
+    echo "❌ POSTGRES_USER below the delimiter names a role with no password secret (value not shown)."
+  fi
+  echo "   Set POSTGRES_USER=${ROFL_ORACLE_DB_ROLE} (the oracle's own role) or POSTGRES_USER=${ROFL_SHARED_DB_ROLE}"
+  echo "   (the role sense-ai-core uses) below the delimiter: the database password is fetched for that role."
+  echo "   Nothing was written or pushed."
+  exit 1
+fi
+
 # --- PART 1: REGENERATE THE COMPOSE environment: BLOCK ---
 echo "📄 Updating '${COMPOSE_TEMPLATE}' environment block..."
 # The rewrite below targets the FIRST `environment:` key in the file, which is only
@@ -318,7 +335,7 @@ done
 if [ -n "$GCP_PROJECT" ]; then
   echo "🛰️  Fetching Secret Manager secrets from project '$GCP_PROJECT'..."
   for rofl_key in POSTGRES_PASSWORD POSTGRES_SERVER_CA_CERT; do
-    sm_name="$(sm_secret_name_for_key "$rofl_key")"
+    sm_name="$(sm_secret_name_for_key "$rofl_key" "$POSTGRES_USER_VALUE")"
     sm_err="$SECRETS_TMP_DIR/${rofl_key}.stderr"
     # A fetch that fails or comes back empty stops the run, before the ROFL secret is touched.
     # Skipping it would leave the old ROFL secret in place, so a deployment moved to a new secret

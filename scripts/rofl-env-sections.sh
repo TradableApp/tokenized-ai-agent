@@ -19,13 +19,24 @@ is_init_managed_key() { case "$1" in POSTGRES_CLIENT_CERT|POSTGRES_CLIENT_KEY) r
 is_sm_managed_key()   { case "$1" in POSTGRES_PASSWORD|POSTGRES_SERVER_CA_CERT) return 0;; *) return 1;; esac; }
 is_externally_managed_key() { is_init_managed_key "$1" || is_sm_managed_key "$1"; }
 
-# The Secret Manager secret each Secret Manager managed key is read from, by rofl-set-secrets.sh.
-# The oracle connects to Postgres with its own role (senseai_oracle), so its password is its own
-# secret and not the one sense-ai-core's role uses. The server CA is the instance's, shared by
-# every client of it. Here rather than in rofl-set-secrets.sh so it can be tested on its own.
+# The Secret Manager secret each Secret Manager managed key is read from, by rofl-set-secrets.sh:
+# sm_secret_name_for_key <key> [<postgres user>]. The password is the one of the role the env file
+# names in POSTGRES_USER (below the delimiter): the oracle's own role `senseai_oracle` has its own
+# secret, and the role sense-ai-core uses, `senseai`, its secret (the way back to the shared role
+# is then a setting). Any other role, or none, names no secret and fails, so a run stops rather
+# than push a password for another role. The server CA is the instance's, the same for every role.
+# Here rather than in rofl-set-secrets.sh so it can be tested on its own.
+ROFL_ORACLE_DB_ROLE="senseai_oracle"
+ROFL_SHARED_DB_ROLE="senseai"
 sm_secret_name_for_key() {
   case "$1" in
-    POSTGRES_PASSWORD)       echo "SENSE_AI_ORACLE_SQL_PASSWORD" ;;
+    POSTGRES_PASSWORD)
+      case "${2:-}" in
+        "$ROFL_ORACLE_DB_ROLE") echo "SENSE_AI_ORACLE_SQL_PASSWORD" ;;
+        "$ROFL_SHARED_DB_ROLE") echo "SENSE_AI_APP_SQL_PASSWORD" ;;
+        *) echo ""; return 1 ;;
+      esac
+      ;;
     POSTGRES_SERVER_CA_CERT) echo "SENSE_AI_APP_SQL_SERVER_CA_CERT" ;;
     *) echo "" ;;
   esac
@@ -48,6 +59,7 @@ rofl_env_reset() {
   DATABASE_URL_IN_CONFIG=""   # "KEY in FILE" lines: a postgres address below the delimiter (refused)
   MALFORMED_KEYS=""           # "LINE SECTION in FILE" lines: a key that is not upper-case snake case (refused)
   HAS_DATABASE_CONFIG=0       # a non-empty POSTGRES_* setting below the delimiter
+  POSTGRES_USER_VALUE=""      # POSTGRES_USER below the delimiter, space around it removed (a role name, not a secret)
 }
 
 is_seen()  { case "$SEEN_KEYS" in *"|$1|"*) return 0;; *) return 1;; esac; }
@@ -132,6 +144,9 @@ process_file() {
         DATABASE_URL_IN_CONFIG+="${key} in ${file}\n"
       elif [ -n "$remainder" ]; then
         [[ "$key" == POSTGRES_* ]] && HAS_DATABASE_CONFIG=1
+        if [ "$key" = "POSTGRES_USER" ]; then
+          POSTGRES_USER_VALUE="${remainder#"${remainder%%[![:space:]]*}"}"
+        fi
         looks_like_embedded_secret "$remainder" && \
           echo "  ⚠️  '$key' is in the CONFIG section but its value looks like it embeds a credential — move it ABOVE the delimiter."
         CONFIG_YAML+="      - $key=$remainder\n"
