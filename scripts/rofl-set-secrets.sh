@@ -83,13 +83,8 @@ for f in "$BASE_ENV_FILE" "$ENV_FILE"; do
   }
 done
 
-sm_secret_name_for_key() {
-  case "$1" in
-    POSTGRES_PASSWORD)       echo "SENSE_AI_APP_SQL_PASSWORD" ;;
-    POSTGRES_SERVER_CA_CERT) echo "SENSE_AI_APP_SQL_SERVER_CA_CERT" ;;
-    *) echo "" ;;
-  esac
-}
+# sm_secret_name_for_key (which Secret Manager secret each managed key is read from) is in
+# rofl-env-sections.sh, sourced above.
 gcp_project_for_env() {
   case "$1" in
     testnet|base-testnet) echo "tradable-app-garrick" ;;
@@ -325,12 +320,22 @@ if [ -n "$GCP_PROJECT" ]; then
   for rofl_key in POSTGRES_PASSWORD POSTGRES_SERVER_CA_CERT; do
     sm_name="$(sm_secret_name_for_key "$rofl_key")"
     sm_err="$SECRETS_TMP_DIR/${rofl_key}.stderr"
+    # A fetch that fails or comes back empty stops the run, before the ROFL secret is touched.
+    # Skipping it would leave the old ROFL secret in place, so a deployment moved to a new secret
+    # (the oracle's own database password) would boot with the old one and fail at its first
+    # connection, inside the TEE. Nothing is printed but the secret's name and the project.
     if ! sm_value=$(gcloud secrets versions access latest --secret="$sm_name" --project="$GCP_PROJECT" 2>"$sm_err"); then
-      echo "  ⚠️  Skipped $rofl_key — gcloud failed fetching '$sm_name' from '$GCP_PROJECT':"
+      echo "❌ Could not fetch Secret Manager secret '$sm_name' (for $rofl_key) from project '$GCP_PROJECT':"
       sed 's/^/      /' "$sm_err" >&2 || true
-      continue
+      echo "   Check that the secret exists there and that this account can read it, then run this again."
+      echo "   The ROFL secret $rofl_key was left as it was. Nothing after this step ran."
+      exit 1
     fi
-    [ -z "$sm_value" ] && { echo "  ⚠️  Skipped $rofl_key — SM returned empty for '$sm_name'."; continue; }
+    if [ -z "$sm_value" ]; then
+      echo "❌ Secret Manager secret '$sm_name' (for $rofl_key) in project '$GCP_PROJECT' came back empty."
+      echo "   Add a version with a value, then run this again. The ROFL secret $rofl_key was left as it was."
+      exit 1
+    fi
     [ "$(secret_exists "$rofl_key")" == "true" ] && oasis rofl secret rm "$rofl_key" --deployment "$DEPLOYMENT_TARGET" 2>/dev/null || true
     TMP_SM="$SECRETS_TMP_DIR/${rofl_key}.sm"
     # Multi-line CA base64-encoded to survive compose env-substitution (truncates at

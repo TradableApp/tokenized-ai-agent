@@ -19,6 +19,18 @@ is_init_managed_key() { case "$1" in POSTGRES_CLIENT_CERT|POSTGRES_CLIENT_KEY) r
 is_sm_managed_key()   { case "$1" in POSTGRES_PASSWORD|POSTGRES_SERVER_CA_CERT) return 0;; *) return 1;; esac; }
 is_externally_managed_key() { is_init_managed_key "$1" || is_sm_managed_key "$1"; }
 
+# The Secret Manager secret each Secret Manager managed key is read from, by rofl-set-secrets.sh.
+# The oracle connects to Postgres with its own role (senseai_oracle), so its password is its own
+# secret and not the one sense-ai-core's role uses. The server CA is the instance's, shared by
+# every client of it. Here rather than in rofl-set-secrets.sh so it can be tested on its own.
+sm_secret_name_for_key() {
+  case "$1" in
+    POSTGRES_PASSWORD)       echo "SENSE_AI_ORACLE_SQL_PASSWORD" ;;
+    POSTGRES_SERVER_CA_CERT) echo "SENSE_AI_APP_SQL_SERVER_CA_CERT" ;;
+    *) echo "" ;;
+  esac
+}
+
 # Warn (don't fail) if a CONFIG-section value looks like it embeds a credential —
 # it would otherwise be baked into the ORC as plaintext instead of a secret.
 looks_like_embedded_secret() {

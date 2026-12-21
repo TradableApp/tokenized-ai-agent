@@ -39,6 +39,10 @@
 #   rofl-set-secrets.sh would write from those files (rofl-env-sections.sh, the reader it uses), and
 #   a refusal names the key, never a value.
 #
+#   THE SHARED DATABASE ROLE — a Base deployment's compose whose POSTGRES_USER is the role
+#   sense-ai-core uses (`senseai`) is refused, unless ORACLE_SHARED_DB_ROLE_ACCEPTED=1 is set in
+#   the shell. The oracle connects as its own role, `senseai_oracle`.
+#
 #   IMAGES BY TAG — the bundle measures this file, not the image it names, so every `image:`
 #   must be pinned as <name>@sha256:<64 lower-case hex>, with no tag beside the digest: the
 #   registry transport does not take both (rofl-image-refs.sh). The digest is written by
@@ -216,6 +220,7 @@ in_compose_env=false
 
 in_config_block=false
 config_keys_seen=""
+postgres_user=""
 
 # FAIL CLOSED if the marker is missing. Without it the bounded scan never opens, nothing is
 # examined, and this script reported a clean pass — a bypass where a hand-edited or truncated
@@ -290,6 +295,11 @@ while IFS= read -r line; do
   val="$ROFL_PAIR_VALUE"
   if [[ "$in_compose_env" == "true" ]]; then
     compose_pairs+="C"$'\037'"${key}"$'\037'"${val}"$'\n'
+  fi
+  # Read for the database role rule after the loop. A role name is not a secret.
+  if [ "$key" = "POSTGRES_USER" ]; then
+    postgres_user="${val#"${val%%[![:space:]]*}"}"
+    postgres_user="${postgres_user%"${postgres_user##*[![:space:]]}"}"
   fi
 
   # `mcp` is exempt from the quote and placeholder rules because bare-empty is its CORRECT
@@ -405,6 +415,25 @@ fi
 if ! printf '%s' "$config_keys_seen" | grep -q '|POSTGRES_AGENT_DATABASE|'; then
   failures+="  ✗ POSTGRES_AGENT_DATABASE is absent from the plaintext config\n      the oracle cannot run without a Postgres agent database — plugin-sql would fall\n      through to PGLite and die on \`relation \"agents\" does not exist\`\n"
 fi
+
+# THE ORACLE CONNECTS WITH ITS OWN DATABASE ROLE. sense-ai-core connects as `senseai`; the oracle
+# as `senseai_oracle`, which owns the oracle's agent database and holds only the grants it uses in
+# the shared one, so the two services do not share one password. A Base deployment's compose that
+# still names the shared role is refused, unless the operator sets ORACLE_SHARED_DB_ROLE_ACCEPTED=1
+# in the shell for this run (going back to the shared role on purpose), which prints one warning
+# line instead. Only the Base deployments are checked: other composes run where there is no
+# separate role (see the runbook's "Database roles").
+case "$env_name" in
+  base-testnet|base-mainnet)
+    if [ "${postgres_user:-}" = "senseai" ]; then
+      if [ "${ORACLE_SHARED_DB_ROLE_ACCEPTED:-}" = "1" ]; then
+        echo "⚠️  Preflight: POSTGRES_USER is the role sense-ai-core uses (senseai), accepted by ORACLE_SHARED_DB_ROLE_ACCEPTED=1; the oracle's own role is senseai_oracle."
+      else
+        failures+="  ✗ POSTGRES_USER=senseai\n      the role sense-ai-core uses: the oracle connects as its own role, senseai_oracle (see \"Database roles\" in docs/BASE_TESTNET_DEPLOY_RUNBOOK.md)\n      set POSTGRES_USER=senseai_oracle below the delimiter, or, to use the shared role on purpose, run this with ORACLE_SHARED_DB_ROLE_ACCEPTED=1\n"
+      fi
+    fi
+    ;;
+esac
 
 if [ -n "$failures" ]; then
   echo ""

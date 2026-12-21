@@ -120,5 +120,5 @@ services:
       - POSTGRES_PORT=5432
       - POSTGRES_DATABASE=senseai
       - POSTGRES_AGENT_DATABASE=oracle_agent
-      - POSTGRES_USER=senseai
+      - POSTGRES_USER=senseai_oracle
       - POSTGRES_SSL_MODE=verify-ca

@@ -32,7 +32,7 @@ const TABLES = [
   "CREATE TABLE senseai.sentiment_history (id int, metrics jsonb, score int)",
   "CREATE TABLE senseai.macro_sentiment_history (id int)",
   "CREATE TABLE senseai.daily_activity (id int)",
-  "CREATE TABLE senseai.rate_limit (id int)",
+  "CREATE TABLE senseai.rate_limits (id int)",
 ];
 
 /** A logger that keeps what it is given, by level. */
@@ -191,7 +191,7 @@ describe("databaseIdentity", () => {
         ["UPDATE", "sentiment_history", "metrics"],
         ["INSERT", "daily_activity", null],
       ]);
-      expect(SHARED_GRANTS_SQL).to.not.include("rate_limit");
+      expect(SHARED_GRANTS_SQL).to.not.include("rate_limits");
     });
   });
 
