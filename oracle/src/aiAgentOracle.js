@@ -3863,24 +3863,35 @@ async function handleAndRecord(eventName, handler, ...args) {
 /**
  * Would a failure of this kind pass if the event were handled again later? By type first (the
  * layer that knows a failure is transient throws RetryableError, and a provider request that got
- * no answer is transient); the substring checks are the legacy fallback for paths that still
- * throw raw errors.
+ * no answer is transient); the text checks are the legacy fallback for paths that still throw raw
+ * errors.
+ *
+ * The fallback never decides for a call exception, and never reads an error's data. ethers
+ * writes the refused transaction into the message, calldata and all, and calldata is an encrypted
+ * payload in which any run of digits occurs: read as text, a refusal by the contract (a paused
+ * token, an escrow that is no longer pending) was tried again whenever its data happened to spell
+ * a status number, and each try ran the model and the uploads again. A call exception is
+ * transient only as isTransientProviderError says, by its code and the provider's own error.
  */
 function isTransientFailure(error) {
+  if (isRetryableError(error) || isTransientProviderError(error)) return true;
+  if (error?.code === "CALL_EXCEPTION") return false;
   const message = typeof error?.message === "string" ? error.message : "";
+  // Without the hex an error carries (a result that could not be decoded, a transaction), and with
+  // a status counted only where it stands as a number of its own.
+  const text = message.replace(HEX_DATA, "");
   return (
-    isRetryableError(error) ||
-    isTransientProviderError(error) ||
-    message.includes("Irys") ||
-    message.includes("fetch") ||
-    message.includes("insufficient funds") ||
-    message.includes("Autonomys") ||
-    message.includes("Bad Gateway") ||
-    message.includes("502") ||
-    message.includes("503") ||
-    message.includes("ETIMEDOUT")
+    text.includes("Irys") ||
+    text.includes("fetch") ||
+    text.includes("insufficient funds") ||
+    text.includes("Autonomys") ||
+    text.includes("Bad Gateway") ||
+    STATUS_502_OR_503.test(text) ||
+    text.includes("ETIMEDOUT")
   );
 }
+const HEX_DATA = /0x[0-9a-fA-F]+/g;
+const STATUS_502_OR_503 = /\b50[23]\b/;
 
 // How long an alert send is waited for. Nothing in the work path waits for one at all (see
 // deliverAlert); this bounds how long a send that hangs is kept track of.
