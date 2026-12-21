@@ -417,7 +417,7 @@ runner's funding account (step 4).
 - [ ] `oracle/.env.oracle.base-testnet` sanity (run via `!` — guarded):
   - Contract addresses = the fresh pair's (§1.2); `NETWORK_NAME=baseSepolia`.
   - `BRAIN_CONTEXT_ENABLED` **not** `false` (absent/true → Brain reads the warm cache).
-  - Postgres config present: `POSTGRES_PORT=5432`, `POSTGRES_DATABASE=senseai`, `POSTGRES_AGENT_DATABASE=oracle_agent`, `POSTGRES_USER=senseai_oracle` (the oracle's own role, §12; `rofl:build` refuses `senseai`) (HOST stamped by the init script in Phase A.2). Secrets (`POSTGRES_CLIENT_CERT/KEY/PASSWORD/SERVER_CA_CERT`) are pushed by scripts, not the env file — leave as placeholders: the client certificate and key by the init script, the password (Secret Manager `SENSE_AI_ORACLE_SQL_PASSWORD`) and the server CA by `rofl:set`, which stops when either cannot be fetched.
+  - Postgres config present: `POSTGRES_PORT=5432`, `POSTGRES_DATABASE=senseai`, `POSTGRES_AGENT_DATABASE=oracle_agent`, `POSTGRES_USER=senseai_oracle` (the oracle's own role, §12; `rofl:build` refuses `senseai`) (HOST stamped by the init script in Phase A.2). Secrets (`POSTGRES_CLIENT_CERT/KEY/PASSWORD/SERVER_CA_CERT`) are pushed by scripts, not the env file — leave as placeholders: the client certificate and key by the init script, the password and the server CA by `rofl:set`, which fetches the password of the role `POSTGRES_USER` names (`SENSE_AI_ORACLE_SQL_PASSWORD` for `senseai_oracle`, `SENSE_AI_APP_SQL_PASSWORD` for `senseai`), stops before touching anything when `POSTGRES_USER` is unset or names another role, and stops when either secret cannot be fetched.
   - `mcp=` present-and-empty/unquoted if the oracle loads the MCP plugin.
 
 ---
@@ -1502,12 +1502,12 @@ the same proofs.
   `platform = 'oracle'` heartbeat row arrives in `senseai.daily_activity` one interval after boot.
 
 **Going back.** Fix a missing grant (step 2) rather than reverting. A full revert to the shared
-role takes three things together, since `rofl:set` pushes the password of the secret that
-`scripts/rofl-env-sections.sh` names, the oracle role's: `POSTGRES_USER=senseai` in the env file; that
-mapping set back to `SENSE_AI_APP_SQL_PASSWORD` on a branch (a script change, no new image); and
-`GRANT senseai_oracle_group TO senseai;`, so core's role reaches the group's tables. Then
-`rofl:set`, `rofl:build` with `ORACLE_SHARED_DB_ROLE_ACCEPTED=1` in the shell (the preflight
-refuses `senseai` without it, and prints one warning line with it), and the `rofl update`.
+role is a setting: `POSTGRES_USER=senseai` below the delimiter in the env file, and
+`GRANT senseai_oracle_group TO senseai;` so core's role reaches the group's tables. Then
+`rofl:set` (it fetches the password of the role the env file names: `SENSE_AI_APP_SQL_PASSWORD`
+for `senseai`, `SENSE_AI_ORACLE_SQL_PASSWORD` for `senseai_oracle`), `rofl:build` with
+`ORACLE_SHARED_DB_ROLE_ACCEPTED=1` in the shell (the preflight refuses `senseai` without it, and
+prints one warning line with it), and the `rofl update`. No branch and no new image.
 
 **What to run again.**
 - After a change to the shared schema in `sense-ai-core` (a table dropped and created again loses
