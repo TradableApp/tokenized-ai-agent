@@ -17,7 +17,7 @@
  *
  * The grants are read from the catalogs by OID, not by name: looking a table up by name needs
  * USAGE on its schema, so a role without it would fail the whole read instead of being told what
- * it lacks. A table or schema that does not exist answers null and is named as missing.
+ * it lacks. A table, column or schema that does not exist answers null and is named as missing.
  */
 
 const { errorKind } = require("./errorDescription");
@@ -42,19 +42,27 @@ const SHARED_GRANTS = Object.freeze([
 const AGENT_IDENTITY_SQL = "SELECT current_user AS role, current_database() AS database";
 
 // Every literal below is a constant of this module; nothing read at run time is put into the text.
-const quoted = (text) => `'${text}'`;
-const schemaOid = `(SELECT n.oid FROM pg_catalog.pg_namespace n WHERE n.nspname = ${quoted(SHARED_SCHEMA)})`;
+// constantLiteral is not an escaper: it takes only a plain name and throws on anything else, at
+// module load, so it can never be handed a value that needs escaping.
+const CONSTANT_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+function constantLiteral(text) {
+  if (typeof text !== "string" || !CONSTANT_NAME.test(text)) {
+    throw new TypeError("databaseIdentity: a constant that is not a plain name");
+  }
+  return `'${text}'`;
+}
+const schemaOid = `(SELECT n.oid FROM pg_catalog.pg_namespace n WHERE n.nspname = ${constantLiteral(SHARED_SCHEMA)})`;
 const tableOid = (table) =>
   `(SELECT c.oid FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace ` +
-  `WHERE n.nspname = ${quoted(SHARED_SCHEMA)} AND c.relname = ${quoted(table)})`;
+  `WHERE n.nspname = ${constantLiteral(SHARED_SCHEMA)} AND c.relname = ${constantLiteral(table)})`;
 const columnNumber = (table, column) =>
   `(SELECT a.attnum FROM pg_catalog.pg_attribute a WHERE a.attrelid = ${tableOid(table)} ` +
-  `AND a.attname = ${quoted(column)} AND NOT a.attisdropped)`;
+  `AND a.attname = ${constantLiteral(column)} AND NOT a.attisdropped)`;
 
 function grantExpression({ privilege, table, column }) {
   return column
-    ? `pg_catalog.has_column_privilege(current_user, ${tableOid(table)}, ${columnNumber(table, column)}, ${quoted(privilege)})`
-    : `pg_catalog.has_table_privilege(current_user, ${tableOid(table)}, ${quoted(privilege)})`;
+    ? `pg_catalog.has_column_privilege(current_user, ${tableOid(table)}, ${columnNumber(table, column)}, ${constantLiteral(privilege)})`
+    : `pg_catalog.has_table_privilege(current_user, ${tableOid(table)}, ${constantLiteral(privilege)})`;
 }
 
 /** One row: `schema_usage`, then `grant_0` ... for each of SHARED_GRANTS, each true, false or null. */
@@ -77,7 +85,12 @@ function missingSharedGrants(row) {
   if (!row || typeof row !== "object") throw new TypeError("no row of shared grants");
   const answers = [
     ["schema_usage", `USAGE on schema ${SHARED_SCHEMA}`, "(no such schema)"],
-    ...SHARED_GRANTS.map((grant, i) => [`grant_${i}`, grantLabel(grant), "(no such table)"]),
+    ...SHARED_GRANTS.map((grant, i) => [
+      `grant_${i}`,
+      grantLabel(grant),
+      // A column grant answers null when the table or the column is gone; it cannot say which.
+      grant.column ? "(no such table or column)" : "(no such table)",
+    ]),
   ];
   const missing = [];
   for (const [name, label, absent] of answers) {
@@ -237,6 +250,7 @@ module.exports = {
   SHARED_GRANTS_SQL,
   SHARED_SCHEMA,
   checkDatabaseIdentity,
+  constantLiteral,
   identityLine,
   missingSharedGrants,
   queryOnceWith,
