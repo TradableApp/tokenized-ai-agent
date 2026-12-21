@@ -5676,6 +5676,78 @@ describe("aiAgentOracle", function () {
       expect(await stateStore.countFailedJobs()).to.deep.equal({ pending: 0, exhausted: 0 });
     });
 
+    // ethers writes the refused transaction into a call exception's message, calldata and all, and
+    // calldata is an encrypted payload: any run of digits occurs in it. Whether a refusal is tried
+    // again must never depend on what its data happens to spell.
+    describe("an error whose text only happens to hold a status number", () => {
+      const promptEvent = (name) => ({
+        blockNumber: 101,
+        transactionHash: txHash(name),
+        index: 0,
+        args: ["0xUser", 1, 2, 3, "0xpayload", "0x6b6579"],
+        getBlock: () => Promise.resolve({ timestamp: Date.now() }),
+      });
+      const handle = (event) =>
+        aiAgentOracle.handleAndRecord(
+          "PromptSubmitted",
+          aiAgentOracle.handlePrompt,
+          ...event.args,
+          event,
+        );
+      // Calldata that spells both status numbers and a word the fallback also looks for.
+      const calldata =
+        `0x3a5023aa${"00".repeat(28)}5029f4${"ab".repeat(20)}c5031d` +
+        Buffer.from("fetch").toString("hex");
+      const noJobs = { pending: 0, exhausted: 0 };
+
+      it("does not try a refusal by the contract again", async () => {
+        // EnforcedPause(), as ethers reports it from the gas estimate of a submission.
+        const refused = Object.assign(
+          new Error(
+            'execution reverted (unknown custom error) (action="estimateGas", data="0xd93c0665", ' +
+              `reason=null, transaction={ "data": "${calldata}", ` +
+              '"from": "0x00000000000000000000000000000000000000a1", ' +
+              '"to": "0x00000000000000000000000000000000000000b2" }, invocation=null, ' +
+              "revert=null, code=CALL_EXCEPTION, version=6.15.0)",
+          ),
+          { code: "CALL_EXCEPTION", data: "0xd93c0665" },
+        );
+        expect(refused.message, "the message spells 502").to.include("502");
+        expect(refused.message, "the message spells 503").to.include("503");
+        stubs["./ecies"].eciesDecrypt.rejects(refused);
+
+        await handle(promptEvent("refused-by-contract"));
+
+        expect(await stateStore.countFailedJobs()).to.deep.equal(noJobs);
+        sinon.assert.calledWithMatch(stubs["./alerting"].sendAlert, "CRITICAL: Oracle Fatal Error");
+      });
+
+      it("does not try an undecodable answer again for the digits in its data", async () => {
+        const undecodable = Object.assign(
+          new Error(
+            `could not decode result data (value="${calldata}", info={  }, code=BAD_DATA, version=6.15.0)`,
+          ),
+          { code: "BAD_DATA", value: calldata },
+        );
+        stubs["./ecies"].eciesDecrypt.rejects(undecodable);
+
+        await handle(promptEvent("undecodable"));
+
+        expect(await stateStore.countFailedJobs()).to.deep.equal(noJobs);
+      });
+
+      it("still tries again an error that names the status as a number of its own", async () => {
+        // With a code, so that it is the oracle's own failure and not read as a sender's bad input.
+        stubs["./ecies"].eciesDecrypt.rejects(
+          Object.assign(new Error("The gateway answered 503 for the chunk"), { code: "ERR_GATEWAY" }),
+        );
+
+        await handle(promptEvent("status-as-a-number"));
+
+        expect(await stateStore.countFailedJobs()).to.deep.equal({ pending: 1, exhausted: 0 });
+      });
+    });
+
     // A prompt's wrapped session key and its payload bytes are the sender's. Read with the
     // oracle's own healthy key, anything malformed in them is bad input: dropped, with no fatal
     // alert, no Sentry event and no `answer_failed`, however many such prompts are sent. A wrap
