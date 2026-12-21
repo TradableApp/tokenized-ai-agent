@@ -230,7 +230,20 @@ echo "✅ Preflight: no placeholder or quoted values in the plaintext config."
 # rewritten or any ROFL secret is touched: a role with no secret of its own would have the oracle
 # boot with a password for another role and fail at its first connection, inside the TEE. Only the
 # two accepted role names are printed, never the value found.
-if [ -n "$GCP_PROJECT" ] && ! sm_secret_name_for_key POSTGRES_PASSWORD "$POSTGRES_USER_VALUE" > /dev/null; then
+#
+# A deployment with no database configuration (no non-empty POSTGRES_* setting below the delimiter:
+# the Sapphire ones) uses no Postgres, so it is handed no database secret: the role is not asked
+# for and neither the password nor the server CA is fetched or pushed. Never on a Base deployment,
+# which always uses Postgres: there a missing configuration stops the run at the role check.
+FETCH_DATABASE_SECRETS=1
+case "$ENV" in
+  base-*) ;;
+  *) [ "$HAS_DATABASE_CONFIG" -eq 0 ] && FETCH_DATABASE_SECRETS=0 ;;
+esac
+if [ -n "$GCP_PROJECT" ] && [ "$FETCH_DATABASE_SECRETS" -eq 0 ]; then
+  echo "ℹ️  '$ENV' has no database configuration: POSTGRES_PASSWORD and POSTGRES_SERVER_CA_CERT are not fetched or pushed."
+fi
+if [ -n "$GCP_PROJECT" ] && [ "$FETCH_DATABASE_SECRETS" -eq 1 ] && ! sm_secret_name_for_key POSTGRES_PASSWORD "$POSTGRES_USER_VALUE" > /dev/null; then
   if [ -z "$POSTGRES_USER_VALUE" ]; then
     echo "❌ POSTGRES_USER is not set below the delimiter in '${ENV_FILE}' or '${BASE_ENV_FILE}'."
   else
@@ -332,7 +345,7 @@ echo "$SECRETS_LIST" | while IFS= read -r entry; do
 done
 
 # --- PART 3: FETCH SECRET-MANAGER-MANAGED SECRETS + PUSH (mirrors sense-ai-core) ---
-if [ -n "$GCP_PROJECT" ]; then
+if [ -n "$GCP_PROJECT" ] && [ "$FETCH_DATABASE_SECRETS" -eq 1 ]; then
   echo "🛰️  Fetching Secret Manager secrets from project '$GCP_PROJECT'..."
   for rofl_key in POSTGRES_PASSWORD POSTGRES_SERVER_CA_CERT; do
     sm_name="$(sm_secret_name_for_key "$rofl_key" "$POSTGRES_USER_VALUE")"
