@@ -27,6 +27,9 @@ const MARKER = "# === 📄 ORC BUNDLE CONFIGURATION (PLAINTEXT) ===";
 // parsing — a test about CRLF handling should not also have to assert a Postgres key. The
 // gate itself is covered by its own case, which omits it via `omitAgentDb`.
 const AGENT_DB_LINE = "- POSTGRES_AGENT_DATABASE=oracle_agent";
+// A Base compose must name the oracle's own database role; injected the same way, and left out
+// with `omitUser` by the cases about that rule.
+const USER_LINE = "- POSTGRES_USER=senseai_oracle";
 
 // The bundle measures the compose file, so an image is accepted only when named by its digest,
 // and by its digest alone: the registry transport refuses a reference with a tag and a digest.
@@ -64,6 +67,7 @@ function composeFixture(
   {
     marker = MARKER,
     omitAgentDb = false,
+    omitUser = false,
     secretLines = [],
     imageLine = `image: ${PINNED_IMAGE}`,
     moreServices = [],
@@ -82,6 +86,7 @@ function composeFixture(
     ...secretLines.map((l) => `      ${l}`),
     `      ${marker}`,
     ...(omitAgentDb ? [] : [`      ${AGENT_DB_LINE}`]),
+    ...(omitUser ? [] : [`      ${USER_LINE}`]),
     ...configLines.map((l) => `      ${l}`),
     // ports:/volumes: after the environment block: in_config_block is never reset, so these
     // fall inside the scan and must not be parsed as key/value pairs.
@@ -452,38 +457,65 @@ describe("rofl-preflight.sh", function () {
       return { env };
     };
 
+    const role = (lines, options = {}) => composeFixture(lines, { omitUser: true, ...options });
+
     for (const name of ["compose.base-testnet.yaml", "compose.base-mainnet.yaml"]) {
       it(`refuses POSTGRES_USER=senseai in ${name}, with the reason and the fix`, function () {
-        const { code, out } = runPreflight(composeFixture(["- POSTGRES_USER=senseai"]), name, withoutAccept());
+        const { code, out } = runPreflight(role(["- POSTGRES_USER=senseai"]), name, withoutAccept());
 
         expect(code).to.equal(1);
         expect(out).to.include("POSTGRES_USER");
         expect(out).to.include("senseai_oracle");
         expect(out).to.include(`${ACCEPT}=1`);
       });
+
+      it(`refuses ${name} with no POSTGRES_USER at all`, function () {
+        const { code, out } = runPreflight(role(["- LOG_LEVEL=warn"]), name, withoutAccept());
+
+        expect(code, out).to.equal(1);
+        expect(out).to.include("POSTGRES_USER");
+      });
     }
 
-    it("refuses the shared role written with space around it", function () {
-      const { code } = runPreflight(composeFixture(["- POSTGRES_USER=  senseai   "]), undefined, withoutAccept());
+    it("passes the oracle's own role", function () {
+      const { code, out } = runPreflight(role(["- POSTGRES_USER=senseai_oracle"]), undefined, withoutAccept());
 
-      expect(code).to.equal(1);
+      expect(code, out).to.equal(0);
+      expect(out).to.not.include(ACCEPT);
     });
 
-    it("passes the oracle's own role, and a name that only starts with the shared one", function () {
-      for (const user of ["senseai_oracle", "senseai2"]) {
-        const { code, out } = runPreflight(composeFixture([`- POSTGRES_USER=${user}`]), undefined, withoutAccept());
+    it("refuses an empty role, another name, a typo and a name that only starts with the shared one", function () {
+      for (const user of ["", "senseai2", "senseai_orcale", "postgres", "SENSEAI_ORACLE"]) {
+        const { code, out } = runPreflight(role([`- POSTGRES_USER=${user}`]), undefined, withEnv({ [ACCEPT]: "1" }));
 
-        expect(code, out).to.equal(0);
-        expect(out).to.not.include(ACCEPT);
+        expect(code, `${user}: ${out}`).to.equal(1);
+        expect(out).to.include("POSTGRES_USER");
+      }
+    });
+
+    it("refuses a role with any space in it, the oracle's own included: the compose keeps the space", function () {
+      for (const line of ["- POSTGRES_USER= senseai_oracle", "- POSTGRES_USER=senseai _oracle", "- POSTGRES_USER=  senseai"]) {
+        const { code, out } = runPreflight(role([line]), undefined, withEnv({ [ACCEPT]: "1" }));
+
+        expect(code, `${line}: ${out}`).to.equal(1);
+        expect(out).to.include("space");
+      }
+    });
+
+    it("checks every POSTGRES_USER line: a second one cannot hide the first", function () {
+      for (const lines of [
+        ["- POSTGRES_USER=senseai_oracle", "- POSTGRES_USER=senseai2"],
+        ["- POSTGRES_USER=senseai2", "- POSTGRES_USER=senseai_oracle"],
+        ["- POSTGRES_USER=senseai", "- POSTGRES_USER=senseai_oracle"],
+      ]) {
+        const { code, out } = runPreflight(role(lines), undefined, withoutAccept());
+
+        expect(code, `${lines.join(" / ")}: ${out}`).to.equal(1);
       }
     });
 
     it(`passes the shared role with ${ACCEPT}=1, on one warning line`, function () {
-      const { code, out } = runPreflight(
-        composeFixture(["- POSTGRES_USER=senseai"]),
-        "compose.base-mainnet.yaml",
-        withEnv({ [ACCEPT]: "1" }),
-      );
+      const { code, out } = runPreflight(role(["- POSTGRES_USER=senseai"]), "compose.base-mainnet.yaml", withEnv({ [ACCEPT]: "1" }));
 
       expect(code, out).to.equal(0);
       const warnings = out.split("\n").filter((line) => line.includes("POSTGRES_USER"));
@@ -495,16 +527,18 @@ describe("rofl-preflight.sh", function () {
 
     it(`is not satisfied by any other value of ${ACCEPT}`, function () {
       for (const value of ["true", "yes", "0", " 1"]) {
-        const { code } = runPreflight(composeFixture(["- POSTGRES_USER=senseai"]), undefined, withEnv({ [ACCEPT]: value }));
+        const { code } = runPreflight(role(["- POSTGRES_USER=senseai"]), undefined, withEnv({ [ACCEPT]: value }));
 
         expect(code, value).to.equal(1);
       }
     });
 
     it("does not check a compose that is not a Base deployment's", function () {
-      const { code, out } = runPreflight(composeFixture(["- POSTGRES_USER=senseai"]), "compose.yaml", withoutAccept());
+      for (const lines of [["- POSTGRES_USER=senseai"], ["- LOG_LEVEL=warn"]]) {
+        const { code, out } = runPreflight(role(lines), "compose.yaml", withoutAccept());
 
-      expect(code, out).to.equal(0);
+        expect(code, out).to.equal(0);
+      }
     });
 
     it("the tracked Base composes name the oracle's own role", function () {
@@ -1087,6 +1121,7 @@ describe("rofl-preflight.sh", function () {
     const envText = (secrets, config) => [...secrets, DELIMITER, ...config, ""].join("\n");
     const SPECIFIC = envText(["PRIVATE_KEY=0xinvented-secret-value"], [
       "POSTGRES_AGENT_DATABASE=oracle_agent",
+      "POSTGRES_USER=senseai_oracle",
       "LOG_LEVEL=invented-level-4410",
       'mcp=""',
     ]);
@@ -1145,6 +1180,7 @@ describe("rofl-preflight.sh", function () {
       // delimiter is never written as plaintext, even where the base file has it below.
       const specific = envText(["PRIVATE_KEY=0xinvented-secret-value", "MODEL_NAME=invented-secret-1180"], [
         "POSTGRES_AGENT_DATABASE=oracle_agent",
+        "POSTGRES_USER=senseai_oracle",
         "LOG_LEVEL=invented-level-4410",
         'mcp=""',
       ]);

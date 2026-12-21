@@ -21,6 +21,16 @@ const SHARED_PASSWORD_SECRET = "SENSE_AI_APP_SQL_PASSWORD";
 const CA_SECRET = "SENSE_AI_APP_SQL_SERVER_CA_CERT";
 const PROJECT = "tradable-app-garrick";
 const FETCHED_VALUE = "made-up-password-value";
+const ACCEPT = "ORACLE_SHARED_DB_ROLE_ACCEPTED";
+// A value of its own for each secret, so a test can tell which one was pushed where.
+const ORACLE_PASSWORD = "made-up-oracle-password";
+const CORE_PASSWORD = "made-up-core-password";
+const CA_VALUE = "-----BEGIN CERTIFICATE-----\nMADEUPCA\n-----END CERTIFICATE-----";
+const DISTINCT = [
+  `  ${PASSWORD_SECRET}) printf '%s\\n' "${ORACLE_PASSWORD}";;`,
+  `  ${SHARED_PASSWORD_SECRET}) printf '%s\\n' "${CORE_PASSWORD}";;`,
+  `  ${CA_SECRET}) printf '%b\\n' "${CA_VALUE.split("\n").join("\\n")}";;`,
+].join("\n");
 
 /** Runs `body` in bash with rofl-env-sections.sh sourced. */
 function withSections(body, ...args) {
@@ -40,6 +50,7 @@ function makeWorkspace(
     secretLines = [],
     env = "base-testnet",
     withDatabase = true,
+    composeUser = null,
   } = {},
 ) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ta-rofl-sm-"));
@@ -71,6 +82,7 @@ function makeWorkspace(
       "  oracle:",
       "    environment:",
       "      - STALE=1",
+      ...(composeUser === null ? [] : [`      - POSTGRES_USER=${composeUser}`]),
       "    ports:",
       '      - "3000:3000"',
       "",
@@ -95,7 +107,17 @@ function makeWorkspace(
     fs.writeFileSync(file, `#!/usr/bin/env bash\necho "${name} $*" >> "${log}"\n${body}\n`);
     fs.chmodSync(file, 0o755);
   };
-  shim("oasis", "exit 0");
+  // `oasis rofl secret set KEY --deployment D FILE`: the file it is handed is kept under pushed/KEY.
+  shim(
+    "oasis",
+    [
+      'if [ "$1 $2 $3" = "rofl secret set" ]; then',
+      `  mkdir -p "${path.join(dir, "pushed")}"`,
+      `  cp "\${@: -1}" "${path.join(dir, "pushed")}/$4"`,
+      "fi",
+      "exit 0",
+    ].join("\n"),
+  );
   shim(
     "gcloud",
     [
@@ -109,16 +131,20 @@ function makeWorkspace(
   return { dir, log, env };
 }
 
-function run(ws) {
+function run(ws, extraEnv = {}) {
+  const env = { ...process.env, PATH: `${path.join(ws.dir, "bin")}:${process.env.PATH}` };
+  delete env[ACCEPT];
   const res = spawnSync("bash", [SET_SECRETS, ws.env], {
     cwd: ws.dir,
     encoding: "utf8",
-    env: { ...process.env, PATH: `${path.join(ws.dir, "bin")}:${process.env.PATH}` },
+    env: { ...env, ...extraEnv },
   });
   return { code: res.status, out: `${res.stdout}${res.stderr}` };
 }
 
 const readLog = (ws) => (fs.existsSync(ws.log) ? fs.readFileSync(ws.log, "utf8") : "");
+const composePath = (ws) => path.join(ws.dir, `compose.${ws.env}.yaml`);
+const pushed = (ws, key) => fs.readFileSync(path.join(ws.dir, "pushed", key), "utf8");
 
 describe("Secret Manager secrets in rofl-set-secrets.sh", function () {
   this.timeout(20000);
@@ -196,6 +222,14 @@ describe("Secret Manager secrets in rofl-set-secrets.sh", function () {
         );
         expect(both.stdout).to.equal("[senseai_oracle]");
 
+        // A space after "=" is kept, as the compose keeps it: the role is not trimmed into shape.
+        fs.writeFileSync(specific, [MARKER, "POSTGRES_USER= senseai_oracle", ""].join("\n"));
+        const spaced = withSections(
+          'rofl_env_reset; process_file "$1"; printf "[%s]" "$POSTGRES_USER_VALUE"',
+          specific,
+        );
+        expect(spaced.stdout).to.equal("[ senseai_oracle]");
+
         // Above the delimiter it is not config: no role is read from it.
         fs.writeFileSync(specific, ["POSTGRES_USER=senseai_oracle", MARKER, ""].join("\n"));
         const above = withSections(
@@ -236,13 +270,16 @@ describe("Secret Manager secrets in rofl-set-secrets.sh", function () {
       expect(out).to.not.include(FETCHED_VALUE);
     });
 
-    it("fetches the shared role's password when the env file names the shared role", function () {
+    it(`fetches the shared role's password when the env file names the shared role, with ${ACCEPT}=1`, function () {
       ws = makeWorkspace(`  *) echo "${FETCHED_VALUE}";;`, {
         userLines: ["POSTGRES_USER=senseai"],
       });
-      const { code, out } = run(ws);
+      const { code, out } = run(ws, { [ACCEPT]: "1" });
 
       expect(code, out).to.equal(0);
+      const warnings = out.split("\n").filter((line) => line.includes(ACCEPT));
+      expect(warnings, out).to.have.length(1);
+      expect(warnings[0]).to.match(/^⚠️/);
       const log = readLog(ws);
       expect(log).to.include(`--secret=${SHARED_PASSWORD_SECRET} --project=${PROJECT}`);
       expect(log).to.not.include(`--secret=${PASSWORD_SECRET} `);
@@ -274,6 +311,115 @@ describe("Secret Manager secrets in rofl-set-secrets.sh", function () {
         expect(fs.readFileSync(path.join(ws.dir, "compose.base-testnet.yaml"), "utf8")).to.include(
           "STALE=1",
         );
+      });
+    }
+
+    for (const env of ["base-testnet", "base-mainnet"]) {
+      it(`refuses the shared role on ${env} without ${ACCEPT}=1, before anything is written`, function () {
+        ws = makeWorkspace(DISTINCT, { env, userLines: ["POSTGRES_USER=senseai"] });
+        const before = fs.readFileSync(composePath(ws), "utf8");
+        const { code, out } = run(ws, { [ACCEPT]: "yes" });
+
+        expect(code, out).to.not.equal(0);
+        expect(out).to.include(`${ACCEPT}=1`);
+        expect(out).to.include("senseai_oracle");
+        expect(readLog(ws)).to.not.include("oasis rofl secret");
+        expect(readLog(ws)).to.not.include("secrets versions access");
+        expect(fs.readFileSync(composePath(ws), "utf8")).to.equal(before);
+      });
+    }
+
+    it("allows the shared role on a deployment that is not Base's without the opt-in", function () {
+      ws = makeWorkspace(DISTINCT, { env: "testnet", userLines: ["POSTGRES_USER=senseai"] });
+      const { code, out } = run(ws);
+
+      expect(code, out).to.equal(0);
+      expect(pushed(ws, "POSTGRES_PASSWORD")).to.equal(CORE_PASSWORD);
+    });
+
+    for (const line of ["POSTGRES_USER= senseai_oracle", "POSTGRES_USER=senseai _oracle"]) {
+      it(`refuses a role with a space in it (${JSON.stringify(line)}), before anything is written`, function () {
+        ws = makeWorkspace(DISTINCT, { userLines: [line] });
+        const before = fs.readFileSync(composePath(ws), "utf8");
+        const { code, out } = run(ws);
+
+        expect(code, out).to.not.equal(0);
+        expect(out).to.include("POSTGRES_USER");
+        expect(out).to.include("space");
+        expect(out).to.not.include("senseai _oracle");
+        expect(readLog(ws)).to.not.include("oasis rofl secret");
+        expect(fs.readFileSync(composePath(ws), "utf8")).to.equal(before);
+      });
+    }
+
+    describe("the bytes pushed", function () {
+      it("pushes the oracle's password exactly, with no newline, and the CA in base64", function () {
+        ws = makeWorkspace(DISTINCT);
+        const { code, out } = run(ws);
+
+        expect(code, out).to.equal(0);
+        expect(pushed(ws, "POSTGRES_PASSWORD")).to.equal(ORACLE_PASSWORD);
+        expect(pushed(ws, "POSTGRES_SERVER_CA_CERT")).to.equal(
+          Buffer.from(CA_VALUE).toString("base64"),
+        );
+        for (const value of [ORACLE_PASSWORD, CORE_PASSWORD, "MADEUPCA"])
+          expect(out).to.not.include(value);
+      });
+
+      it(`pushes core's password for the shared role with ${ACCEPT}=1`, function () {
+        ws = makeWorkspace(DISTINCT, { userLines: ["POSTGRES_USER=senseai"] });
+        const { code, out } = run(ws, { [ACCEPT]: "1" });
+
+        expect(code, out).to.equal(0);
+        expect(pushed(ws, "POSTGRES_PASSWORD")).to.equal(CORE_PASSWORD);
+      });
+    });
+
+    describe("a role change asks for a new bundle", function () {
+      it("says once, by role name, that the bundle must be built again when the role changes", function () {
+        ws = makeWorkspace(DISTINCT, { composeUser: "senseai" });
+        const { code, out } = run(ws);
+
+        expect(code, out).to.equal(0);
+        const said = out.split("\n").filter((line) => line.includes("rofl:build"));
+        expect(said, out).to.have.length(1);
+        expect(said[0]).to.include("senseai");
+        expect(said[0]).to.include("senseai_oracle");
+        expect(said[0]).to.include("rofl update");
+      });
+
+      it("says nothing of the kind when the role is the same", function () {
+        ws = makeWorkspace(DISTINCT, { composeUser: "senseai_oracle" });
+        const { code, out } = run(ws);
+
+        expect(code, out).to.equal(0);
+        expect(out).to.not.include("rofl:build");
+      });
+
+      it("never prints a compose value that is not a plain role name", function () {
+        ws = makeWorkspace(DISTINCT, { composeUser: "not a role://x" });
+        const { code, out } = run(ws);
+
+        expect(code, out).to.equal(0);
+        expect(out).to.not.include("not a role://x");
+        expect(out.split("\n").filter((line) => line.includes("rofl:build"))).to.have.length(1);
+      });
+    });
+
+    for (const [what, failing] of [
+      ["password", `  ${PASSWORD_SECRET}) echo "ERROR: NOT_FOUND" >&2; exit 1;;`],
+      ["CA", `  ${CA_SECRET}) echo "ERROR: NOT_FOUND" >&2; exit 1;;`],
+      ["CA, empty", `  ${CA_SECRET}) ;;`],
+    ]) {
+      it(`a failed ${what} fetch leaves the compose as it was and calls no oasis rofl secret`, function () {
+        ws = makeWorkspace([failing, DISTINCT].join("\n"));
+        const before = fs.readFileSync(composePath(ws), "utf8");
+        const { code, out } = run(ws);
+
+        expect(code, out).to.not.equal(0);
+        expect(out).to.include("Nothing was written or pushed");
+        expect(fs.readFileSync(composePath(ws), "utf8")).to.equal(before);
+        expect(readLog(ws)).to.not.include("oasis rofl secret");
       });
     }
 
