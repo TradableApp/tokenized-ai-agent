@@ -1,6 +1,14 @@
 const { expect } = require("chai");
 const { ethers, upgrades } = require("hardhat");
 const { loadFixture } = require("@nomicfoundation/hardhat-network-helpers");
+const path = require("path");
+const fs = require("fs");
+
+// The agent's ABI as the dApp and the subgraph last synced it, committed under test/fixtures/.
+const SYNCED_ABIS = Object.freeze({
+  dApp: "dapp-EVMAIAgent.json",
+  subgraph: "subgraph-EVMAIAgent.json",
+});
 
 // The oracle hands each request event's arguments to its handler by position
 // (oracle/src/aiAgentOracle.js: handleRegeneration, handleBranch, handleMetadataUpdate), and it
@@ -180,5 +188,33 @@ describe("Request events: argument order the oracle reads by position", function
         { name: "roflEncryptedKey", type: "bytes", indexed: false },
       ]);
     });
+  });
+
+  // A changed event that is compiled here but not synced leaves the dApp and the subgraph decoding
+  // with the old shape. These comparisons fail until the committed copies are synced again.
+  describe("the dApp's and the subgraph's synced copies", function () {
+    function syncedInputsOf(fileName, eventName) {
+      const raw = JSON.parse(
+        fs.readFileSync(path.resolve(__dirname, "fixtures", fileName), "utf8"),
+      );
+      const abi = Array.isArray(raw) ? raw : raw.abi;
+      const fragment = abi.find((item) => item.type === "event" && item.name === eventName);
+      expect(fragment, `${eventName} in ${fileName}`).to.not.equal(undefined);
+      return fragment.inputs.map(({ name, type, indexed }) => ({ name, type, indexed }));
+    }
+
+    for (const eventName of [
+      "RegenerationRequested",
+      "BranchRequested",
+      "MetadataUpdateRequested",
+    ]) {
+      for (const [consumer, fileName] of Object.entries(SYNCED_ABIS)) {
+        it(`${eventName} in the ${consumer}'s copy matches the compiled ABI`, async function () {
+          const { aiAgent } = await loadFixture(deployFixture);
+
+          expect(syncedInputsOf(fileName, eventName)).to.deep.equal(inputsOf(aiAgent, eventName));
+        });
+      }
+    }
   });
 });
