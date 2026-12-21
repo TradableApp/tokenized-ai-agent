@@ -165,7 +165,7 @@ Two checks repeat this from outside, and are worth setting:
 
 A fresh pair is a new agent and escrow, deployed with `DEPLOY_MODE=fresh`. Do the steps in order,
 and do not go on from a step that did not check out. The scripts named below refuse out of order
-where they can; the rest of the order is this list. Steps 0, 4, 9a and 10 cover the fee token
+where they can; the rest of the order is this list. Steps 0, 4, 8a and 9a cover the fee token
 when it is SenseToken (from the `sense-contracts` repository); an ordinary token needs only its
 address and symbol in step 1. Whichever it is, the fee token must deliver exactly the amount
 transferred: the escrow accounts for the amount it asked for, so a token that takes a fee on
@@ -254,7 +254,7 @@ transfer or whose balances rebase is not supported.
    list-fee-token-exempt:base-testnet --check`, which only reads and fails while either is
    unlisted (run it again on run day). It passes an owner-treasury as exempt by ownership and says
    its listing by name cannot be read, so run the listing itself, not only `--check`, before the
-   token's ownership moves (step 10).
+   token's ownership moves (step 8a).
    On a test network the e2e runner pays its test accounts from a funding account of its own
    (`TESTNET_TREASURY_ADDRESS` in `sense-ai-e2e`), which the script does not list: unless it is the
    token's owner, the owner lists it too with `setTransferExempt(<funding account>, true)`. The
@@ -319,6 +319,12 @@ transfer or whose balances rebase is not supported.
    required (step 1), shown in step 2's plan and checked by the read-back. Change them with the
    escrow's setters only when they should differ from that. (Only a local network falls back to
    default fees.)
+   8a. **Hand ownership to the Safe**, once step 6 is done and before the dApp build is published
+   (step 9): after it, only the Safe can list on the token (if it owns it), change oracles or
+   fees. When the deploy wallet owns the fee token, first move the supply it still holds to the
+   treasury (listed by name in step 4): after the handover the old owner is no longer exempt and
+   can send only to a listed address. Then `transferOwnership(<Safe>)` from the owner and
+   `acceptOwnership()` from the Safe; the owner's exemption moves with it.
 9. **Point everything else at the new pair, in this order.** Every setting below changes with a
    fresh pair, whether or not the token changed.
    - **The subgraph first**, as a deployment of its own (its fee record is one per subgraph): in
@@ -404,12 +410,6 @@ transfer or whose balances rebase is not supported.
    listed, sends it to the wallets that will pay, one at a time or in one batch from the Safe. A
    wallet can pay only a listed address or the owner (the escrow, the treasury); it cannot send
    to another wallet.
-10. **Hand ownership to the Safe last**, once step 6 is done: after it, only the Safe can list on
-    the token (if it owns it), change oracles or fees. When the deploy wallet owns the fee token,
-    first move the supply it still holds to the treasury (listed by name in step 4): after the
-    handover the old owner is no longer exempt and can send only to a listed address. Then
-    `transferOwnership(<Safe>)` from the owner and `acceptOwnership()` from the Safe; the owner's
-    exemption moves with it.
 
 **Exempt-list rules.** On a token that keeps a list, a transfer passes when either end is listed.
 List the escrow and the treasury by name, the treasury even when it is the token's owner: the
@@ -1456,8 +1456,8 @@ agent and escrow" under Lessons learned).
     `encryptionKey=`, fund the signer with Base Sepolia ETH, then §1.2 step 6: grant the role,
     see the key published on the agent, send the first prompt (message id 0) and retire the
     deploy wallet. Commit the `rofl.yaml` write-back on a manifest branch. Then go on with §1.2
-    steps 7 to 10: the subgraph synced, then the functions and rules and the dApp build (step 9),
-    the token distributed (9a), and ownership to the Safe last (10).
+    steps 7 to 9a: ownership to the Safe (8a), then the subgraph synced, the functions and rules
+    and the dApp build (step 9), and the token distributed (9a).
 
 
 `compose.base-mainnet.yaml` names its image by tag alone (no mainnet image has been pushed;
@@ -1577,8 +1577,9 @@ wallet are marked **only on the owner's word**.
     `[OracleKey] Published the encryption key on …` once its address holds the role,
     `oracleEncryptionKey()` on the agent is the `encryptionKey=` of step 12, `isOracle(<signer>)`
     is true and `isOracle(<deploy wallet>)` is false.
-15. **The rest of the pair.** §1.2 steps 7 to 10, with prompts kept closed on the new agent until
-    the published site has been checked (§1.2 step 9).
+15. **The rest of the pair.** §1.2 steps 7 to 9a: ownership to the Safe (8a) before the dApp
+    build is published, and prompts kept closed on the new agent until the published site has
+    been checked (step 9).
 
 ## Lessons learned — Base Sepolia full-stack verification
 
@@ -1712,7 +1713,7 @@ token refuses (nothing is taken, nothing is sent).
 - [ ] **The wallet provider's client id is restricted to the app's domains.** In the thirdweb dashboard, the client id the mainnet build uses lists only the mainnet site (and no wildcard). An in-app wallet signs the session message with no prompt, so this restriction is what keeps that signature, which is the key to the user's history, to the app's own pages. Check it again whenever a domain is added.
 - [ ] **App Check is set up on the production Firebase project.** The answer-rating callable refuses a request with no valid App Check token, so before the mainnet build is published: the dApp's web app is registered for App Check on the production project with a reCAPTCHA Enterprise key, that key lists the mainnet site's domain, and the mainnet build sets `VITE_RECAPTCHA_SITE_KEY` to it (left blank, the build only warns and App Check is off, and every rating is refused). If App Check is enforced for Firestore on that project, the prompts switch read needs the same token: open the published site once and confirm that a rating saves and that the switch document is read.
 - [ ] **Storage mode is chosen on purpose.** `STORAGE_PROVIDER=autonomys-only` in the mainnet env file (below the delimiter) for a deployment that writes and reads Autonomys alone; left unset, the oracle also uses Irys and needs a funded `IRYS_PAYMENT_PRIVATE_KEY`. The start-up line says which mode is in force.
-- [ ] **Order of the first deploy:** contracts, the oracle (its key published on the agent), the subgraph synced to the head, the Firebase functions and rules (from one named commit of the `Tradable` repository's `dev` branch, `--project prod`, the SenseAI callable and the rules only, after comparing the rules released on production with that commit's file as §1.2 says; read the deployed rules back before publishing a build), then the dApp build (§1.2 step 9).
+- [ ] **Order of the first deploy:** contracts, the oracle (its key published on the agent), ownership to the Safe (§1.2 step 8a), the subgraph synced to the head, the Firebase functions and rules (from one named commit of the `Tradable` repository's `dev` branch, `--project prod`, the SenseAI callable and the rules only, after comparing the rules released on production with that commit's file as §1.2 says; read the deployed rules back before publishing a build), then the dApp build (§1.2 step 9).
 - [ ] **Credentials rotated before the launch**, each new value put in only through its env file or secret store and the sync script, never on a command line: the four X API values of the social agent (`sense-ai-core`: `TWITTER_API_KEY`, `TWITTER_API_SECRET_KEY`, `TWITTER_ACCESS_TOKEN`, `TWITTER_ACCESS_TOKEN_SECRET`) and the operator's ClickUp token (`CLICKUP_API_TOKEN`). The mainnet oracle's model key is rotated the same way (a new key in its env file, then the sync script). Its database password is Terraform's and shared with `sense-ai-core`: rotate it through Terraform in the production environment (a pull request that replaces `random_password.sense_ai_app`, applied by the pipeline), never by hand on the user, then in the same window run `rofl:set` and `rofl update` and restart the oracle and every `sense-ai-core` deployment that reads the instance, as in step 2 of "A fresh pair on the `base-mainnet` app".
 - [ ] **Refresh the Sapphire-mainnet trust root** (mainnet counterpart of A.1; read-only, no passphrase):
   `oasis rofl trust-root --network mainnet --paratime sapphire` → set `height` + `hash` under
