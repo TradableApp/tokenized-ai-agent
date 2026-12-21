@@ -1059,8 +1059,17 @@ temp directory by hand then).
 It connects as the `POSTGRES_USER` of that env file, the oracle's own role `senseai_oracle`, so the
 password it needs is that role's (Secret Manager `SENSE_AI_ORACLE_SQL_PASSWORD`), not
 `sense-ai-core`'s: core's role cannot connect to `oracle_agent` (§12). The env file keeps the
-password as a placeholder; give the script the role's password the way the operator's notes say,
-never on a command line.
+password as a placeholder, so it is read from Secret Manager into the environment of the one
+command, the way `rofl-set-secrets.sh` reads it, and never typed, echoed or passed as an argument.
+The script builds its connection from `POSTGRES_PASSWORD`, and a value already in the environment
+is kept over the env file's empty one:
+
+```bash
+POSTGRES_PASSWORD="$(gcloud secrets versions access latest --secret=SENSE_AI_ORACLE_SQL_PASSWORD --project=<gcp-project-id>)" \
+  ENV_FILE=.env.oracle.<env> node scripts/rerun-dropped-request.js --tx <hash> --log <index> --dry-run
+```
+
+The same prefix goes before the run without `--dry-run`.
 
 It reads the transaction's receipt from the chain and takes the log at that index. It refuses
 (exit `2`) unless that log was emitted by this agent and is a `BranchRequested` or a
