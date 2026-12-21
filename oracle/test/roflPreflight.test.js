@@ -439,6 +439,87 @@ describe("rofl-preflight.sh", function () {
     });
   });
 
+  describe("the oracle's own database role", function () {
+    // sense-ai-core connects as `senseai`. The oracle has its own role, so the two services do not
+    // share one password and each holds only the grants it uses. A Base compose that still names
+    // the shared role is refused unless the operator says, in the shell, that it is meant (a
+    // rollback), so going back is one setting and needs no new image.
+    const ACCEPT = "ORACLE_SHARED_DB_ROLE_ACCEPTED";
+    const withEnv = (extra) => ({ env: { ...process.env, ...extra } });
+    const withoutAccept = () => {
+      const env = { ...process.env };
+      delete env[ACCEPT];
+      return { env };
+    };
+
+    for (const name of ["compose.base-testnet.yaml", "compose.base-mainnet.yaml"]) {
+      it(`refuses POSTGRES_USER=senseai in ${name}, with the reason and the fix`, function () {
+        const { code, out } = runPreflight(composeFixture(["- POSTGRES_USER=senseai"]), name, withoutAccept());
+
+        expect(code).to.equal(1);
+        expect(out).to.include("POSTGRES_USER");
+        expect(out).to.include("senseai_oracle");
+        expect(out).to.include(`${ACCEPT}=1`);
+      });
+    }
+
+    it("refuses the shared role written with space around it", function () {
+      const { code } = runPreflight(composeFixture(["- POSTGRES_USER=  senseai   "]), undefined, withoutAccept());
+
+      expect(code).to.equal(1);
+    });
+
+    it("passes the oracle's own role, and a name that only starts with the shared one", function () {
+      for (const user of ["senseai_oracle", "senseai2"]) {
+        const { code, out } = runPreflight(composeFixture([`- POSTGRES_USER=${user}`]), undefined, withoutAccept());
+
+        expect(code, out).to.equal(0);
+        expect(out).to.not.include(ACCEPT);
+      }
+    });
+
+    it(`passes the shared role with ${ACCEPT}=1, on one warning line`, function () {
+      const { code, out } = runPreflight(
+        composeFixture(["- POSTGRES_USER=senseai"]),
+        "compose.base-mainnet.yaml",
+        withEnv({ [ACCEPT]: "1" }),
+      );
+
+      expect(code, out).to.equal(0);
+      const warnings = out.split("\n").filter((line) => line.includes("POSTGRES_USER"));
+      expect(warnings).to.have.length(1);
+      expect(warnings[0]).to.match(/^⚠️/);
+      expect(warnings[0]).to.include(ACCEPT);
+      expect(out).to.include("✅");
+    });
+
+    it(`is not satisfied by any other value of ${ACCEPT}`, function () {
+      for (const value of ["true", "yes", "0", " 1"]) {
+        const { code } = runPreflight(composeFixture(["- POSTGRES_USER=senseai"]), undefined, withEnv({ [ACCEPT]: value }));
+
+        expect(code, value).to.equal(1);
+      }
+    });
+
+    it("does not check a compose that is not a Base deployment's", function () {
+      const { code, out } = runPreflight(composeFixture(["- POSTGRES_USER=senseai"]), "compose.yaml", withoutAccept());
+
+      expect(code, out).to.equal(0);
+    });
+
+    it("the tracked Base composes name the oracle's own role", function () {
+      for (const name of ["compose.base-testnet.yaml", "compose.base-mainnet.yaml", "compose.yaml"]) {
+        const users = fs
+          .readFileSync(path.join(REPO_ROOT, name), "utf8")
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter((l) => l.startsWith("- POSTGRES_USER="));
+
+        expect(users, name).to.deep.equal(["- POSTGRES_USER=senseai_oracle"]);
+      }
+    });
+  });
+
   describe("POSTGRES_HOST is a secret", function () {
     // The database address must never be written into a tracked compose: this repo is public.
     // A documentation address (RFC 5737) stands in for a real one.
