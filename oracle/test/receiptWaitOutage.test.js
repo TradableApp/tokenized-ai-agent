@@ -112,9 +112,14 @@ describe("waiting for a receipt while the provider refuses requests", () => {
   let unhandled;
   let warn;
   let othersListeners;
-  const note = (reason) => unhandled.push(reason);
+  // Only what this test's endpoint refused: requests an earlier test file left running can be
+  // rejected during these tests, and the test runner lets those pass.
+  const note = (reason) => {
+    if (reason?.info?.requestUrl === chain.url) unhandled.push(reason);
+  };
 
   beforeEach(async () => {
+    chain = await startChain();
     unhandled = [];
     // The test runner's own listener would end the test before it could say what happened.
     othersListeners = process.listeners("unhandledRejection");
@@ -122,7 +127,6 @@ describe("waiting for a receipt while the provider refuses requests", () => {
     process.on("unhandledRejection", note);
     warn = sinon.stub(console, "warn");
 
-    chain = await startChain();
     ({ provider, signer } = oracleOn(chain.url));
     provider.pollingInterval = POLL_MS;
   });
