@@ -37,11 +37,6 @@ effectiveUntil = 2027-02-28
 reason = "esbuild 0.18.20: pinned to ~0.18.20 by @esbuild-kit/core-utils under drizzle-kit, which the @elizaos/cli dev dependency brings in; fixed in 0.25.0. The advisory concerns esbuild's development server; the plugin is built with Bun."
 
 [[IgnoredVulns]]
-id = "GHSA-c6wh-w8c3-cv3g"
-effectiveUntil = 2027-02-28
-reason = "glob 13.0.7: required as ^13 by @elizaos/core 1.7.2; fixed only in glob 14.0.6, and the 13.x line has no fix. Nothing in @elizaos/core's built files loads glob, and the plugin does not import it. The advisory concerns an absolute ignore pattern that is dropped when the root or working directory path contains braces."
-
-[[IgnoredVulns]]
 id = "GHSA-qxr8-q827-836c"
 effectiveUntil = 2027-02-28
 reason = "glob 13.0.7: required as ^13 by @elizaos/core 1.7.2; fixed only in glob 14.0.6, and the 13.x line has no fix. Nothing in @elizaos/core's built files loads glob, and the plugin does not import it."
