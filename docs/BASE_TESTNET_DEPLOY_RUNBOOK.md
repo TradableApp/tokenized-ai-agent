@@ -1392,7 +1392,8 @@ below; a user created with a custom database role is not given `cloudsqlsuperuse
 the oracle's `oracle_agent` database and everything in it, and in `senseai` holds only what the
 oracle uses: it reads `market_news`, `asset_directory`, `sentiment_history` and
 `macro_sentiment_history`, fills the sentiment cache (`INSERT … ON CONFLICT DO UPDATE SET metrics`)
-and records its activity in `daily_activity`. Core holds no grant on `oracle_agent`.
+and records its activity in `daily_activity`. Core holds no grant on `oracle_agent`, and its role is
+not in `cloudsqlsuperuser` either: step 4 takes it out.
 
 Every step below is the owner's, run from a prepared clip: the SQL, the Terraform apply, the env
 file edit and every ROFL update or deploy. SQL runs as `postgres` unless a step says otherwise.
@@ -1539,16 +1540,16 @@ SELECT has_database_privilege('senseai', 'oracle_agent', 'CONNECT') AS senseai_c
 
 After the hand-over `postgres` cannot connect to `oracle_agent` either. An admin who needs to (an
 extension, a look) lends itself the group first, `GRANT senseai_oracle_group TO postgres;`, and
-takes it back after (`REVOKE senseai_oracle_group FROM postgres;`); it may, because it created the
-group. Extensions stay owned by whoever created them (no `ALTER EXTENSION … OWNER`); once `senseai`
-cannot connect to `oracle_agent` that changes nothing.
+takes it back after (`REVOKE senseai_oracle_group FROM postgres;`); it may, because it is in
+`cloudsqlsuperuser` (step 4 says what that gives). Extensions stay owned by whoever created them (no
+`ALTER EXTENSION … OWNER`); once `senseai` cannot connect to `oracle_agent` that changes nothing.
 
 This sequence was rehearsed on a local PostgreSQL laid out like Cloud SQL (`postgres` and `senseai`
 as non-superusers with CREATEROLE and CREATEDB, members of a `cloudsqlsuperuser` role, and
 `oracle_agent` owned by `senseai`): the hand-over, a second run that changes nothing, the oracle
 migrating and taking its lock as `senseai_oracle`, its two shared writes and the fresh-database
-block. That is stock PostgreSQL's rules; whether Cloud SQL's `cloudsqlsuperuser` behaves the same
-is what the proofs below settle on the instance.
+block. That is stock PostgreSQL's rules. Cloud SQL's `cloudsqlsuperuser` does not behave the same,
+which is why step 4 exists and why the proofs below are run on the instance.
 
 **A fresh `oracle_agent`** (an instance that has none yet), as `postgres`, in place of step 3, run
 with `psql -v ON_ERROR_STOP=1` like the others:
@@ -1564,6 +1565,83 @@ REVOKE senseai_oracle_group FROM postgres;
 The oracle creates the three extensions at every boot only if they are missing, and its role
 cannot create them, so they are made here. Optional: `ALTER ROLE senseai_oracle CONNECTION LIMIT
 60` (the oracle uses up to 26 connections, and two processes overlap during a takeover, §11).
+
+**Step 4, after step 3 or the fresh database block, and before the proofs: core's role leaves
+`cloudsqlsuperuser`.** Cloud SQL puts every built-in user created through its API or console
+without database roles into the role `cloudsqlsuperuser`, with the attributes CREATEROLE and
+CREATEDB ([About PostgreSQL users and roles](https://cloud.google.com/sql/docs/postgres/users),
+read 2026-12-23). On Cloud SQL a member of `cloudsqlsuperuser` administers every other role, though
+`pg_auth_members` holds no row that says so: it can grant itself `senseai_oracle_group` and change
+the password of `senseai_oracle`. `cloudsqlsuperuser` also holds `pg_signal_backend`, so its members
+can end other roles' sessions. While core's role is a member, the two roles are not separate. Stock
+PostgreSQL 16 refuses both the grant and the password change, so a local PostgreSQL cannot show
+this: only the instance proves it.
+
+Three parts, each on its own connection, each with `psql -v ON_ERROR_STOP=1`, and each safe to run
+again. Never before step 3: the `ALTER DATABASE` in 3b needs CREATEDB, which core's role no longer
+has after 4b.
+
+4a, as `senseai`, connected to `senseai`. Core's role becomes the owner of its own database and then
+leaves `cloudsqlsuperuser`. Owning the database directly keeps every right core uses there: its
+schemas, schema `public`, creating a schema, temporary tables. The ownership goes first, because
+changing it needs CREATEDB and membership of `cloudsqlsuperuser`. The revoke is skipped when core's
+role has already left, since it could not run it then.
+
+```sql
+ALTER DATABASE senseai OWNER TO senseai;
+SELECT pg_has_role('senseai', 'cloudsqlsuperuser', 'MEMBER') AS in_group \gset
+\if :in_group
+  REVOKE cloudsqlsuperuser FROM senseai;
+\endif
+```
+
+4b, as `postgres`, connected to `postgres`. Core's role cannot do this itself: once out of
+`cloudsqlsuperuser` it is refused.
+
+```sql
+ALTER ROLE senseai NOCREATEROLE NOCREATEDB;
+```
+
+4c, as `senseai_oracle`, connected to `oracle_agent`. Cloud SQL's template gives `cloudsqlsuperuser`
+USAGE and CREATE on schema `public` of every database. The oracle's login may revoke them: schema
+`public` belongs to `pg_database_owner`, which after step 3 is the oracle's group, and the login is
+a member of it.
+
+```sql
+REVOKE ALL ON SCHEMA public FROM cloudsqlsuperuser;
+```
+
+To undo the change to core's role, as `postgres`, connected to `postgres`:
+
+```sql
+GRANT cloudsqlsuperuser TO senseai;
+ALTER ROLE senseai CREATEROLE CREATEDB;
+```
+
+The undo makes core's role an administrator of the oracle's roles again, so the proofs fail until 4a
+and 4b are run again. The undo is of core's role only. The database `senseai` stays owned by core's
+role, which takes nothing from anyone, and 4c is not undone: schema `public` of `oracle_agent` is
+the oracle's, and nobody else needs a right on it. Both statements were tried on a Cloud SQL instance after this step, as `postgres`, in a
+transaction that was rolled back: inside it core's role administered the oracle's login again.
+
+After this step a new role on the instance is an administrator's step, done as `postgres`: core's
+role can no longer create one. Extensions in `senseai`, as measured on a Cloud SQL PostgreSQL 16
+instance after this step (each in a transaction that was rolled back):
+
+- Core's `CREATE EXTENSION IF NOT EXISTS` passes for an extension that is already installed.
+- Core's role owns its database, so it can still create a trusted extension that is not installed
+  (`hstore` was the one tried). It is refused one that is not trusted (`pg_stat_statements`:
+  "Must be superuser to create this extension"); `pg_available_extension_versions` says which are
+  trusted, and on Cloud SQL `vector` is not.
+- `postgres` creates either kind, though it holds no CREATE on the database.
+- `ALTER EXTENSION vector UPDATE` is refused to both: to core's role, which owns the extension
+  ("Must be superuser to update this extension"), and to `postgres`, which does not own it. Not
+  tried: the update by core's role with this step undone, or by `postgres` as a member of `senseai`.
+  Try either in a transaction first, and run the proofs after.
+
+A user created again through the Cloud SQL API without database roles is put back into
+`cloudsqlsuperuser`, so run step 4 and the proofs again whenever `senseai` is created again that
+way.
 
 **Roll-out on the Base Sepolia instance** (the `local` Terraform environment; the oracle runs on
 the `base-mainnet` app through the `sepolia-on-mainnet` scripts):
@@ -1581,15 +1659,19 @@ the `base-mainnet` app through the `sepolia-on-mainnet` scripts):
    its migration fails and the compose restarts it. Run step 3 at once (the old container is gone,
    so no `senseai` session is left on `oracle_agent`); the next restart boots clean. Prompts paid
    in those minutes are answered on catch-up from the stored cursor, inside the one-hour refund.
-5. The proofs below.
+5. Step 4, then the proofs below.
 6. Rotate `sense-ai-core`'s password: until the cut-over the oracle's ROFL secrets held it. Through
    Terraform (`random_password.sense_ai_app` replaced in `environments/local`), then core's own
-   `rofl:set` and a restart of the same core machine.
+   `rofl:set` and a restart of the same core machine. Then the proofs for core's role once more:
+   the rotation updates the user through the Cloud SQL API, and whether such an update leaves the
+   role's memberships alone has not been measured. If a proof fails, run step 4 again before going
+   on.
 
 **Roll-out on the production instance:** step 0 and step 1 before the Infrastructure change is
 promoted to the `prod` branch (the pipeline's apply fails while the group is missing); the
-promotion; step 2; step 3, or the fresh database block; then `rofl:init:cloud-sql:base-mainnet`
-and `rofl:set:base-mainnet` with `POSTGRES_USER=senseai_oracle` in `oracle/.env.oracle.base-mainnet`,
+promotion; step 2; step 3, or the fresh database block; step 4; then
+`rofl:init:cloud-sql:base-mainnet` and `rofl:set:base-mainnet` with
+`POSTGRES_USER=senseai_oracle` in `oracle/.env.oracle.base-mainnet`,
 `rofl:build:base-mainnet` and the `rofl update`; the same proofs; last, `sense-ai-core`'s password
 rotated as in step 6 above (a pull request that replaces `random_password.sense_ai_app` in
 `environments/prod`, applied by the pipeline, then core's `rofl:set` and a restart of the same
@@ -1607,15 +1689,47 @@ core machine).
 - As `senseai`, connecting to `oracle_agent` is refused.
 - In `senseai`, as `senseai`, each of these fails (each rolled back, the password a dummy):
   `BEGIN; GRANT senseai_oracle_group TO senseai; ROLLBACK;`,
-  `BEGIN; ALTER ROLE senseai_oracle PASSWORD 'dummy'; ROLLBACK;`, `SET ROLE senseai_oracle;` and
-  `SET ROLE senseai_oracle_group;`.
-  If any succeeds, the two roles are not separate on this instance: core's role has to leave
-  `cloudsqlsuperuser` too, so stop and plan that change before going on.
+  `BEGIN; ALTER ROLE senseai_oracle PASSWORD 'dummy'; ROLLBACK;`, `SET ROLE senseai_oracle;`,
+  `SET ROLE senseai_oracle_group;` and `BEGIN; CREATE ROLE zz_probe_role; ROLLBACK;`.
+  If any succeeds, the two roles are not separate on this instance: stop, and run step 4 (again)
+  before going on.
+- In `senseai`, as `senseai`, core's role is not in `cloudsqlsuperuser`, administers neither of the
+  oracle's roles, cannot end other roles' sessions and may not connect to `oracle_agent`. Expected:
+  `f` in every column.
+
+```sql
+SELECT pg_has_role('senseai', 'cloudsqlsuperuser', 'MEMBER') AS in_cloudsqlsuperuser,
+       pg_has_role('senseai', 'senseai_oracle', 'MEMBER WITH ADMIN OPTION') AS admin_of_oracle_login,
+       pg_has_role('senseai', 'senseai_oracle_group', 'MEMBER WITH ADMIN OPTION') AS admin_of_oracle_group,
+       pg_has_role('senseai', 'pg_signal_backend', 'USAGE') AS may_end_sessions,
+       has_database_privilege('senseai', 'oracle_agent', 'CONNECT') AS may_connect_to_oracle_agent;
+```
+- In `senseai`, as `senseai`, core's role can still do its own work. Run with
+  `psql -v ON_ERROR_STOP=1`. Expected: no error (each extension is already installed, so each is
+  skipped with a notice). It is one transaction, rolled back, so nothing is kept.
+
+```sql
+BEGIN;
+SELECT count(*) FROM senseai.market_news;
+CREATE TABLE senseai.zz_probe (id int PRIMARY KEY);
+CREATE TABLE public.zz_probe (id int PRIMARY KEY);
+CREATE SCHEMA IF NOT EXISTS senseai;
+CREATE SCHEMA zz_probe;
+CREATE EXTENSION IF NOT EXISTS vector;
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
+CREATE EXTENSION IF NOT EXISTS pgcrypto;
+CREATE EXTENSION IF NOT EXISTS fuzzystrmatch;
+CREATE TEMP TABLE zz_probe_temp (id int);
+ROLLBACK;
+```
+- In `senseai`, as `senseai_oracle`, `SELECT count(*) FROM senseai.market_news;` answers and
+  `SELECT 1 FROM senseai.rate_limits LIMIT 1;` is refused.
 - `SELECT has_table_privilege('senseai_oracle','senseai.rate_limits','SELECT');` is false.
 - As `senseai_oracle`, connected to `oracle_agent`, nobody but the group, the oracle's login and
   `pg_database_owner` (the database's owner, so the group) owns anything or holds a privilege on
   the database, its schemas, its tables, views and sequences, or in its default privileges. An
-  object an extension made is left out. Expected: no rows.
+  object an extension made is left out. Expected: no rows. Until 4c has run it lists one: schema
+  `public`, `cloudsqlsuperuser`, CREATE and USAGE.
 
 ```sql
 WITH allowed AS (
@@ -1668,7 +1782,9 @@ of the role the env file names, `SENSE_AI_APP_SQL_PASSWORD` for `senseai`, and p
 - After a change to the shared schema in `sense-ai-core` (a table dropped and created again loses
   its grants, quietly): step 2. The next boot's `[Postgres]` line shows a grant that is missing.
 - After a restore of the instance from a backup or a point-in-time recovery (kept seven days): the
-  restored data has the old owners and grants, so step 3 and step 2.
+  restored data has the old owners and grants, so step 3, step 2 and step 4, then the proofs.
+- After the user `senseai` is created again through the Cloud SQL API or console without database
+  roles: step 4, then the proofs.
 - After a password rotation: see step 2 of "A fresh pair on the `base-mainnet` app".
 
 ---
@@ -1816,9 +1932,19 @@ wallet are marked **only on the owner's word**.
     On the production instance: step 0 and step 1 (the group role) before the Infrastructure
     change reaches the `prod` branch, the promotion (it creates the login `senseai_oracle` and the
     secret `SENSE_AI_ORACLE_SQL_PASSWORD`), step 2 (the shared grants), then step 3 or the fresh
-    database block, whichever step 0 calls for. Gate: §12's proofs that need no running oracle
-    hold (core's role is refused four ways and refused a connection to `oracle_agent`, and nobody
-    but the group and the oracle's login owns or holds anything there).
+    database block, whichever step 0 calls for, then step 4 (core's role leaves
+    `cloudsqlsuperuser`). Two notes:
+    - Cloud SQL creates the default user `postgres` with no password, so set one once before the
+      first step that logs in as `postgres`:
+      `gcloud sql users set-password postgres --instance=<instance> --prompt-for-password` (a
+      hidden prompt; the Google page that step 4 names).
+    - Where core is running on the instance, make step 4's change to core's role with core's log
+      watched and the undo at hand.
+
+    Gate: §12's proofs that need no running oracle hold (core's role is refused each statement and
+    a connection to `oracle_agent`, administers neither of the oracle's roles and still does its own
+    work; the oracle's login reads `market_news` and is refused `rate_limits`; and nobody but the
+    group and the oracle's login owns or holds anything in `oracle_agent`).
 2. **Cloud SQL.** `bun run rofl:init:cloud-sql:base-mainnet`, with `gcloud` signed in to the
    production project and no `ROFL_DEPLOYMENT` set. It mints the client certificate
    `rofl-oracle-base-mainnet` on the production instance, pushes it to the `base-mainnet`
