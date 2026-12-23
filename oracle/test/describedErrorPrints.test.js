@@ -123,7 +123,13 @@ describe("errors printed by the oracle carry no access key", () => {
       });
 
       const { text } = await printedBy(() =>
-        recordAnswerActivity({ answerMessageId: 7n, kind: "answer", userWallet: wallet }),
+        recordAnswerActivity({
+          chainId: 84532n,
+          agentAddress: "0x2222222222222222222222222222222222222222",
+          answerMessageId: 7n,
+          kind: "answer",
+          userWallet: wallet,
+        }),
       );
 
       expect(text).to.include("[AnswerActivity] Failed to record answer");
