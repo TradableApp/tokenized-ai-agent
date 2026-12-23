@@ -2856,6 +2856,8 @@ async function handlePrompt(
     // rethrow, since handleAndRecord may retry and the kind is part of the seed.
     if (!isBadInputError(error)) {
       await recordAnswerActivity({
+        chainId: deploymentChainId,
+        agentAddress: contract?.target,
         answerMessageId,
         kind: "answer_failed",
         userWallet: user,
@@ -2887,6 +2889,8 @@ async function handlePrompt(
   // serialise submissions behind the tx lock.
   if (submitted) {
     await recordAnswerActivity({
+      chainId: deploymentChainId,
+      agentAddress: contract?.target,
       answerMessageId,
       kind: "answer",
       userWallet: user,
@@ -3124,6 +3128,8 @@ async function handleRegeneration(
     // rethrow, since handleAndRecord may retry and the kind is part of the seed.
     if (!isBadInputError(error)) {
       await recordAnswerActivity({
+        chainId: deploymentChainId,
+        agentAddress: contract?.target,
         answerMessageId,
         kind: "answer_failed",
         userWallet: user,
@@ -3146,6 +3152,8 @@ async function handleRegeneration(
   // serialise submissions behind the tx lock.
   if (submitted) {
     await recordAnswerActivity({
+      chainId: deploymentChainId,
+      agentAddress: contract?.target,
       answerMessageId,
       kind: "answer",
       userWallet: user,
