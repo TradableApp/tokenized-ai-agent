@@ -1603,7 +1603,9 @@ ALTER ROLE senseai NOCREATEROLE NOCREATEDB;
 ```
 
 4c, as `senseai_oracle`, connected to `oracle_agent`. Cloud SQL's template gives `cloudsqlsuperuser`
-USAGE and CREATE on schema `public` of every database.
+USAGE and CREATE on schema `public` of every database. The oracle's login may revoke them: schema
+`public` belongs to `pg_database_owner`, which after step 3 is the oracle's group, and the login is
+a member of it.
 
 ```sql
 REVOKE ALL ON SCHEMA public FROM cloudsqlsuperuser;
@@ -1617,8 +1619,9 @@ ALTER ROLE senseai CREATEROLE CREATEDB;
 ```
 
 The undo makes core's role an administrator of the oracle's roles again, so the proofs fail until 4a
-and 4b are run again. The database `senseai` stays owned by core's role: that takes nothing from
-anyone. Both statements were tried on a Cloud SQL instance after this step, as `postgres`, in a
+and 4b are run again. The undo is of core's role only. The database `senseai` stays owned by core's
+role, which takes nothing from anyone, and 4c is not undone: schema `public` of `oracle_agent` is
+the oracle's, and nobody else needs a right on it. Both statements were tried on a Cloud SQL instance after this step, as `postgres`, in a
 transaction that was rolled back: inside it core's role administered the oracle's login again.
 
 After this step a new role on the instance is an administrator's step, done as `postgres`: core's
@@ -1637,7 +1640,8 @@ instance after this step (each in a transaction that was rolled back):
   Try either in a transaction first, and run the proofs after.
 
 A user created again through the Cloud SQL API without database roles is put back into
-`cloudsqlsuperuser`, so run the proofs again after any such change.
+`cloudsqlsuperuser`, so run step 4 and the proofs again whenever `senseai` is created again that
+way.
 
 **Roll-out on the Base Sepolia instance** (the `local` Terraform environment; the oracle runs on
 the `base-mainnet` app through the `sepolia-on-mainnet` scripts):
@@ -1660,7 +1664,8 @@ the `base-mainnet` app through the `sepolia-on-mainnet` scripts):
    Terraform (`random_password.sense_ai_app` replaced in `environments/local`), then core's own
    `rofl:set` and a restart of the same core machine. Then the proofs for core's role once more:
    the rotation updates the user through the Cloud SQL API, and whether such an update leaves the
-   role's memberships alone has not been measured.
+   role's memberships alone has not been measured. If a proof fails, run step 4 again before going
+   on.
 
 **Roll-out on the production instance:** step 0 and step 1 before the Infrastructure change is
 promoted to the `prod` branch (the pipeline's apply fails while the group is missing); the
