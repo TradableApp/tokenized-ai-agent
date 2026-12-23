@@ -1812,6 +1812,13 @@ wallet are marked **only on the owner's word**.
    switch script in `sense-ai-e2e` and wait until every prompt on it is answered, cancelled or
    refunded, as in "Moving prompts to a new agent and escrow" under Lessons learned. Gate: the
    script's `status` says closed, and that section's wait is over.
+1a. **Database roles, only on the owner's word** (§12, "Roll-out on the production instance").
+    On the production instance: step 0 and step 1 (the group role) before the Infrastructure
+    change reaches the `prod` branch, the promotion (it creates the login `senseai_oracle` and the
+    secret `SENSE_AI_ORACLE_SQL_PASSWORD`), step 2 (the shared grants), then step 3 or the fresh
+    database block, whichever step 0 calls for. Gate: §12's proofs that need no running oracle
+    hold (core's role is refused four ways and refused a connection to `oracle_agent`, and nobody
+    but the group and the oracle's login owns or holds anything there).
 2. **Cloud SQL.** `bun run rofl:init:cloud-sql:base-mainnet`, with `gcloud` signed in to the
    production project and no `ROFL_DEPLOYMENT` set. It mints the client certificate
    `rofl-oracle-base-mainnet` on the production instance, pushes it to the `base-mainnet`
@@ -1834,6 +1841,8 @@ wallet are marked **only on the owner's word**.
      The URL carries a key, so it is a secret, never a plaintext value.
    - Below the delimiter: `EVENT_BATCH_SIZE`, no more than that provider's block range for one
      log request (the committed mainnet compose carries 2000, the oracle's default).
+   - Below the delimiter: `POSTGRES_USER=senseai_oracle`, written exactly (§12). Steps 7 and 8
+     refuse any other value on this deployment.
    - `STORAGE_PROVIDER`, as the pre-flight list says.
    - No `PUBLIC_KEY` and no `PRIVATE_KEY` line: the oracle's keys come from the ROFL key service.
 5. **Trust root.** `oasis rofl trust-root --network mainnet --paratime sapphire`, then `height`
@@ -1846,7 +1855,9 @@ wallet are marked **only on the owner's word**.
    removes the ones the env files no longer list, and regenerates the compose. Gate:
    `compose.base-mainnet.yaml` injects `BASE_MAINNET_RPC` as `${BASE_MAINNET_RPC:-}` and no longer
    writes it as a plaintext value, its `EVENT_BATCH_SIZE` is the value of step 4, and `rofl.yaml`
-   lists no `PRIVATE_KEY` secret under `base-mainnet`.
+   lists no `PRIVATE_KEY` secret under `base-mainnet`. Its output names
+   `SENSE_AI_ORACLE_SQL_PASSWORD` as the secret behind `POSTGRES_PASSWORD`; if it prints a
+   `ROLE CHANGE` line, the bundle of step 8 is what carries the new role.
 8. **Bundle.** `bun run rofl:build:base-mainnet`. Gate: the preflight passes and a bundle is
    written; the trust root of step 5 is still in `rofl.yaml`; the storage check of the pre-flight
    list holds.
@@ -1875,6 +1886,8 @@ wallet are marked **only on the owner's word**.
 12. **Boot.** `bun run logs:base-mainnet` and read the §5 lines for chain 8453: the
     `[entrypoint]` line (§5.2), `[OracleKeys] mode=rofl app=… signer=… encryptionKey=…`,
     `[ProcessLock] Holding the lock for chain 8453 …`,
+    `[Postgres] agent database oracle_agent as senseai_oracle; shared grants ok` (a `WARNING` in
+    its place names a missing grant or a changed shared table: §12's proofs say what to do),
     `[Stream] Serving live reasoning on port 8787.` and
     `Oracle is running and listening for new events from block …`. Gate: the last
     `✓ Polled <from> to <to>` line is within about 50 blocks of the chain head. Note `signer=`
@@ -1892,6 +1905,9 @@ wallet are marked **only on the owner's word**.
 15. **The rest of the pair.** §1.2 steps 7 to 9a: ownership to the Safe (8a) before the dApp
     build is published, and prompts kept closed on the new agent until the published site has
     been checked (step 9).
+16. **`sense-ai-core`'s database password, only on the owner's word.** Rotated last, as §12's
+    production roll-out says: until step 9 the oracle's ROFL secrets held it. Gate: core answers
+    after its restart, and the oracle's `[Postgres]` line is unchanged at its next boot.
 
 ## Lessons learned — Base Sepolia full-stack verification
 
