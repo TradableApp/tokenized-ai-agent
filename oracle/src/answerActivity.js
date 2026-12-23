@@ -95,7 +95,7 @@ async function recordAnswerActivity({
       // and the agent stop one with another deployment's answer of the same id. The kind is
       // included because a retried prompt can record `answer_failed` and later `answer`, and
       // without it the success would dedup away against the failure.
-      contentSeed: `oracle:${chainId}:${agentAddress.toLowerCase()}:${kind}:${String(answerMessageId)}`,
+      contentSeed: `oracle:${String(chainId)}:${agentAddress.toLowerCase()}:${kind}:${String(answerMessageId)}`,
       targetId: userWallet ?? null,
       metadata: {
         conversationId: conversationId == null ? null : String(conversationId),
