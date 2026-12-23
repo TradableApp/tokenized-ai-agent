@@ -17,6 +17,10 @@ const { describeError } = require("./errorDescription");
  * Here both requests are made in one place, which handles a failure of either: it is logged once
  * per subscription and the next block asks again, as before. How long a wait lasts, and what it
  * ends with, stay the wait's own: a provider that never answers ends it in its TIMEOUT.
+ *
+ * The line is not an outage signal: in a total outage ethers' own block polling fails without a
+ * word, so after the one read on subscribing `_poll` is not called again, and the wait ends in its
+ * TIMEOUT.
  */
 class OracleProvider extends ethers.JsonRpcProvider {
   _getSubscriber(subscription) {
@@ -38,7 +42,7 @@ class OracleProvider extends ethers.JsonRpcProvider {
         if (isFailureLogged) return;
         isFailureLogged = true;
         console.warn(
-          `[Receipt] Reading the receipt of ${hash} failed; it is read again on each new block. ${describeError(error)}`,
+          `[Receipt] A read for the receipt of ${hash} failed; it is read again on each new block. ${describeError(error)}`,
         );
       }
     };

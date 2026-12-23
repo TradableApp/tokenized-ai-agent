@@ -352,6 +352,7 @@ describe("waiting for a receipt while the provider refuses requests", () => {
     expect(unhandled).to.deep.equal([]);
     const lines = warn.args.map((args) => args.join(" ")).filter((line) => line.includes(tx.hash));
     expect(lines).to.have.length(1);
+    expect(lines[0]).to.include(`A read for the receipt of ${tx.hash} failed`);
     expect(lines[0]).to.include("503");
     expect(lines[0]).to.not.include(chain.url);
   });
