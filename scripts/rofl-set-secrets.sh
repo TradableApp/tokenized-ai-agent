@@ -26,7 +26,7 @@ set -euo pipefail
 #     an empty host.
 #   * Cloud-SQL ownership mirrors sense-ai-core:
 #       - CLIENT_CERT / CLIENT_KEY        → rofl-init-cloud-sql.sh (minted cert)
-#       - POSTGRES_PASSWORD / SERVER_CA   → GCP Secret Manager, fetched in PART 3
+#       - POSTGRES_PASSWORD / SERVER_CA   → GCP Secret Manager, fetched before PART 1, pushed in PART 3
 #     Both are "externally managed": injected as ${KEY:-} but NOT pushed/purged
 #     from the .env flow.
 #   * `mcp` always emits a literal `- mcp=<value>` (quotes stripped) to satisfy
@@ -83,13 +83,8 @@ for f in "$BASE_ENV_FILE" "$ENV_FILE"; do
   }
 done
 
-sm_secret_name_for_key() {
-  case "$1" in
-    POSTGRES_PASSWORD)       echo "SENSE_AI_APP_SQL_PASSWORD" ;;
-    POSTGRES_SERVER_CA_CERT) echo "SENSE_AI_APP_SQL_SERVER_CA_CERT" ;;
-    *) echo "" ;;
-  esac
-}
+# sm_secret_name_for_key (which Secret Manager secret each managed key is read from) is in
+# rofl-env-sections.sh, sourced above.
 gcp_project_for_env() {
   case "$1" in
     testnet|base-testnet) echo "tradable-app-garrick" ;;
@@ -230,6 +225,106 @@ if [ -n "$preflight_failures" ]; then
 fi
 echo "✅ Preflight: no placeholder or quoted values in the plaintext config."
 
+# The database password pushed in PART 3 is the one of the role POSTGRES_USER names (below the
+# delimiter; sm_secret_name_for_key in rofl-env-sections.sh). Checked here, before the compose is
+# rewritten or any ROFL secret is touched: a role with no secret of its own would have the oracle
+# boot with a password for another role and fail at its first connection, inside the TEE. Only the
+# two accepted role names are printed, never the value found.
+#
+# A deployment with no database configuration (no non-empty POSTGRES_* setting below the delimiter:
+# the Sapphire ones) uses no Postgres, so it is handed no database secret: the role is not asked
+# for and neither the password nor the server CA is fetched or pushed. Never on a Base deployment,
+# which always uses Postgres: there a missing configuration stops the run at the role check.
+FETCH_DATABASE_SECRETS=1
+case "$ENV" in
+  base-*) ;;
+  *) [ "$HAS_DATABASE_CONFIG" -eq 0 ] && FETCH_DATABASE_SECRETS=0 ;;
+esac
+if [ -n "$GCP_PROJECT" ] && [ "$FETCH_DATABASE_SECRETS" -eq 0 ]; then
+  echo "ℹ️  '$ENV' has no database configuration: POSTGRES_PASSWORD and POSTGRES_SERVER_CA_CERT are not fetched or pushed."
+fi
+if [ -n "$GCP_PROJECT" ] && [ "$FETCH_DATABASE_SECRETS" -eq 1 ]; then
+  # A space anywhere in the role: the compose line keeps it and the oracle would connect with it,
+  # so it is refused rather than trimmed into shape.
+  if [[ "$POSTGRES_USER_VALUE" =~ [[:space:]] ]]; then
+    echo "❌ POSTGRES_USER below the delimiter has a space in it (value not shown); the compose would keep it."
+    echo "   Remove the space: POSTGRES_USER=${ROFL_ORACLE_DB_ROLE} (the oracle's own role), or ${ROFL_SHARED_DB_ROLE} (the role sense-ai-core uses)."
+    echo "   Nothing was written or pushed."
+    exit 1
+  fi
+  if ! sm_secret_name_for_key POSTGRES_PASSWORD "$POSTGRES_USER_VALUE" > /dev/null; then
+    if [ -z "$POSTGRES_USER_VALUE" ]; then
+      echo "❌ POSTGRES_USER is not set below the delimiter in '${ENV_FILE}' or '${BASE_ENV_FILE}'."
+    else
+      echo "❌ POSTGRES_USER below the delimiter names a role with no password secret (value not shown)."
+    fi
+    echo "   Set POSTGRES_USER=${ROFL_ORACLE_DB_ROLE} (the oracle's own role) or POSTGRES_USER=${ROFL_SHARED_DB_ROLE}"
+    echo "   (the role sense-ai-core uses) below the delimiter: the database password is fetched for that role."
+    echo "   Nothing was written or pushed."
+    exit 1
+  fi
+  # The shared role on a Base deployment is a choice made in the shell for this run, as the
+  # preflight asks for it at build time (scripts/rofl-preflight.sh).
+  if [ "$POSTGRES_USER_VALUE" = "$ROFL_SHARED_DB_ROLE" ]; then
+    case "$ENV" in
+      base-*)
+        if [ "${ORACLE_SHARED_DB_ROLE_ACCEPTED:-}" = "1" ]; then
+          echo "⚠️  POSTGRES_USER is the role sense-ai-core uses (${ROFL_SHARED_DB_ROLE}), accepted by ORACLE_SHARED_DB_ROLE_ACCEPTED=1; the oracle's own role is ${ROFL_ORACLE_DB_ROLE}."
+        else
+          echo "❌ POSTGRES_USER=${ROFL_SHARED_DB_ROLE} is the role sense-ai-core uses; on '${ENV}' the oracle connects as ${ROFL_ORACLE_DB_ROLE}."
+          echo "   Set POSTGRES_USER=${ROFL_ORACLE_DB_ROLE} below the delimiter, or, to use the shared role on purpose,"
+          echo "   run this with ORACLE_SHARED_DB_ROLE_ACCEPTED=1. Nothing was written or pushed."
+          exit 1
+        fi
+        ;;
+    esac
+  fi
+
+  # The machine connects as the role in the bundle with the password pushed here, so a role change
+  # needs a new bundle before the update. Read from the tracked compose before PART 1 rewrites it.
+  # Role names only: a value that is not a plain name is not printed.
+  previous_user="(none)"
+  while IFS= read -r compose_line || [ -n "$compose_line" ]; do
+    if rofl_config_pair "$compose_line" && [ "$ROFL_PAIR_KEY" = "POSTGRES_USER" ]; then
+      if [[ "$ROFL_PAIR_VALUE" =~ ^[a-z_][a-z0-9_]{0,62}$ ]]; then previous_user="$ROFL_PAIR_VALUE"
+      else previous_user="(another value, not shown)"; fi
+      break
+    fi
+  done < "$COMPOSE_TEMPLATE"
+  if [ "$previous_user" != "$POSTGRES_USER_VALUE" ]; then
+    echo "🔁 ROLE CHANGE: POSTGRES_USER goes from ${previous_user} to ${POSTGRES_USER_VALUE}. Build the bundle again (rofl:build) before any rofl update: the machine connects as the role in the bundle, with the password pushed here."
+  fi
+
+  # Both Secret Manager values are fetched now, before the compose is rewritten or anything is
+  # pushed, and kept in files under SECRETS_TMP_DIR for PART 3. A fetch that fails or comes back
+  # empty stops the run with nothing changed. Nothing is printed but the secret's name and project.
+  echo "🛰️  Fetching Secret Manager secrets from project '$GCP_PROJECT'..."
+  for rofl_key in POSTGRES_PASSWORD POSTGRES_SERVER_CA_CERT; do
+    sm_name="$(sm_secret_name_for_key "$rofl_key" "$POSTGRES_USER_VALUE")"
+    sm_err="$SECRETS_TMP_DIR/${rofl_key}.stderr"
+    if ! sm_value=$(gcloud secrets versions access latest --secret="$sm_name" --project="$GCP_PROJECT" 2>"$sm_err"); then
+      echo "❌ Could not fetch Secret Manager secret '$sm_name' (for $rofl_key) from project '$GCP_PROJECT':"
+      sed 's/^/      /' "$sm_err" >&2 || true
+      echo "   Check that the secret exists there and that this account can read it, then run this again."
+      echo "   Nothing was written or pushed."
+      exit 1
+    fi
+    if [ -z "$sm_value" ]; then
+      echo "❌ Secret Manager secret '$sm_name' (for $rofl_key) in project '$GCP_PROJECT' came back empty."
+      echo "   Add a version with a value, then run this again. Nothing was written or pushed."
+      exit 1
+    fi
+    # Multi-line CA base64-encoded to survive compose env-substitution (truncates at
+    # first \n); postgresBootstrap auto-detects raw (-----BEGIN) vs base64 at read time.
+    if [ "$rofl_key" = "POSTGRES_SERVER_CA_CERT" ]; then
+      ( umask 077; printf "%s" "$sm_value" | base64 | tr -d '\n' > "$SECRETS_TMP_DIR/${rofl_key}.sm" )
+    else
+      ( umask 077; printf "%s" "$sm_value" > "$SECRETS_TMP_DIR/${rofl_key}.sm" )
+    fi
+  done
+  unset sm_value
+fi
+
 # --- PART 1: REGENERATE THE COMPOSE environment: BLOCK ---
 echo "📄 Updating '${COMPOSE_TEMPLATE}' environment block..."
 # The rewrite below targets the FIRST `environment:` key in the file, which is only
@@ -319,27 +414,15 @@ echo "$SECRETS_LIST" | while IFS= read -r entry; do
   fi
 done
 
-# --- PART 3: FETCH SECRET-MANAGER-MANAGED SECRETS + PUSH (mirrors sense-ai-core) ---
-if [ -n "$GCP_PROJECT" ]; then
-  echo "🛰️  Fetching Secret Manager secrets from project '$GCP_PROJECT'..."
+# --- PART 3: PUSH THE SECRET-MANAGER-MANAGED SECRETS FETCHED ABOVE (mirrors sense-ai-core) ---
+if [ -n "$GCP_PROJECT" ] && [ "$FETCH_DATABASE_SECRETS" -eq 1 ]; then
   for rofl_key in POSTGRES_PASSWORD POSTGRES_SERVER_CA_CERT; do
-    sm_name="$(sm_secret_name_for_key "$rofl_key")"
-    sm_err="$SECRETS_TMP_DIR/${rofl_key}.stderr"
-    if ! sm_value=$(gcloud secrets versions access latest --secret="$sm_name" --project="$GCP_PROJECT" 2>"$sm_err"); then
-      echo "  ⚠️  Skipped $rofl_key — gcloud failed fetching '$sm_name' from '$GCP_PROJECT':"
-      sed 's/^/      /' "$sm_err" >&2 || true
-      continue
-    fi
-    [ -z "$sm_value" ] && { echo "  ⚠️  Skipped $rofl_key — SM returned empty for '$sm_name'."; continue; }
-    [ "$(secret_exists "$rofl_key")" == "true" ] && oasis rofl secret rm "$rofl_key" --deployment "$DEPLOYMENT_TARGET" 2>/dev/null || true
+    sm_name="$(sm_secret_name_for_key "$rofl_key" "$POSTGRES_USER_VALUE")"
     TMP_SM="$SECRETS_TMP_DIR/${rofl_key}.sm"
-    # Multi-line CA base64-encoded to survive compose env-substitution (truncates at
-    # first \n); postgresBootstrap auto-detects raw (-----BEGIN) vs base64 at read time.
+    [ "$(secret_exists "$rofl_key")" == "true" ] && oasis rofl secret rm "$rofl_key" --deployment "$DEPLOYMENT_TARGET" 2>/dev/null || true
     if [ "$rofl_key" = "POSTGRES_SERVER_CA_CERT" ]; then
-      ( umask 077; printf "%s" "$sm_value" | base64 | tr -d '\n' > "$TMP_SM" )
       echo "  - Encrypted from SM:   $rofl_key  (← $sm_name, base64)"
     else
-      ( umask 077; printf "%s" "$sm_value" > "$TMP_SM" )
       echo "  - Encrypted from SM:   $rofl_key  (← $sm_name)"
     fi
     oasis rofl secret set "$rofl_key" --deployment "$DEPLOYMENT_TARGET" "$TMP_SM"

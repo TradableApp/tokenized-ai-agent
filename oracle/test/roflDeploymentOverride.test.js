@@ -30,7 +30,15 @@ function makeWorkspace() {
   fs.mkdirSync(path.join(dir, "bin"));
   fs.writeFileSync(
     path.join(dir, "oracle", ".env.oracle"),
-    ["SLACK_ACCESS_TOKEN=slack-token", MARKER, "BASE_MAINNET_RPC=https://mainnet.base.org", ""].join("\n"),
+    // The database role is set in the base file so every env-specific fixture below has one: the
+    // password pushed is the one of that role (rofl-env-sections.sh, sm_secret_name_for_key).
+    [
+      "SLACK_ACCESS_TOKEN=slack-token",
+      MARKER,
+      "BASE_MAINNET_RPC=https://mainnet.base.org",
+      "POSTGRES_USER=senseai_oracle",
+      "",
+    ].join("\n"),
   );
   fs.writeFileSync(
     path.join(dir, "oracle", ".env.oracle.base-testnet"),

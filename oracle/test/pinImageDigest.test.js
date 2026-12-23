@@ -404,6 +404,7 @@ describe("pin-image-digest.sh", function () {
         "      - PRIVATE_KEY=${PRIVATE_KEY:-}",
         `      ${MARKER}`,
         "      - POSTGRES_AGENT_DATABASE=oracle_agent",
+        "      - POSTGRES_USER=senseai_oracle",
         "      - mcp=",
         "",
       ].join("\n");

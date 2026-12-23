@@ -402,6 +402,7 @@ const AI_AGENT_CONTRACT_ADDRESS = process.env.AI_AGENT_CONTRACT_ADDRESS;
 
 // --- Mock Flags (for local E2E testing without external dependencies) ---
 const { getHandles: getBrainHandles, isConfigured: isBrainConfigured } = require("./brainContext");
+const { checkDatabaseIdentity, queryOnceWith, sharedQueryFrom } = require("./databaseIdentity");
 const { startOracleHeartbeat } = require("./oracleHeartbeat");
 const { providerTally } = require("./providerTally");
 const { classifyIntent, queryGeminiDirect } = require("./geminiDirect");
@@ -4736,6 +4737,26 @@ async function holdProcessLock(chainId) {
 }
 
 /**
+ * Logs, once, which role the oracle is connected to its agent database as and whether it holds
+ * the grants it uses in the shared database (databaseIdentity.js). A missing shared grant is
+ * otherwise quiet: the Brain's reads and the activity writes catch their refusals. Never throws:
+ * it reports and the boot goes on.
+ */
+async function logDatabaseIdentity() {
+  try {
+    const sharedConfigured = isBrainConfigured();
+    const handles = sharedConfigured ? await getBrainHandles() : null;
+    await checkDatabaseIdentity({
+      queryAgent: agentStateDbUrl ? queryOnceWith(agentStateDbUrl) : null,
+      queryShared: sharedQueryFrom(handles),
+      sharedConfigured,
+    });
+  } catch (error) {
+    console.warn(`[Postgres] WARNING: database identity not checked (${errorKind(error)}).`);
+  }
+}
+
+/**
  * The entry point for the oracle service.
  */
 async function start() {
@@ -4777,6 +4798,10 @@ async function start() {
 
   // Initialize the AI model interface.
   await initializeEliza();
+
+  // Which role the agent database was just migrated as, and whether the shared grants are there.
+  // After the lock (a process waiting for it says nothing) and the migrations; never stops the boot.
+  await logDatabaseIdentity();
 
   // Ensure the on-chain oracle address is correctly set to this wallet.
   await ensureOracleAuthorized();

@@ -21,7 +21,8 @@
   contracts in the order of [§1.2](#12-fresh-pair-in-order). Its addresses and the fee token's
   are filled on deploy day.
 - **Cloud SQL:** the oracle reads the **same** warm cache as the social body —
-  the Cloud SQL instance (name and address are in the operator's private notes), DB `senseai`.
+  the Cloud SQL instance (name and address are in the operator's private notes), DB `senseai`,
+  connected as its own role `senseai_oracle`, not core's `senseai` (§12).
   Per-deployment mTLS cert `rofl-oracle-base-testnet` (distinct from the social
   body's `rofl-testnet`); minted by the init script.
 
@@ -431,7 +432,7 @@ runner's funding account (step 4).
 - [ ] `oracle/.env.oracle.base-testnet` sanity (run via `!` — guarded):
   - Contract addresses = the fresh pair's (§1.2); `NETWORK_NAME=baseSepolia`.
   - `BRAIN_CONTEXT_ENABLED` **not** `false` (absent/true → Brain reads the warm cache).
-  - Postgres config present: `POSTGRES_PORT=5432`, `POSTGRES_DATABASE=senseai`, `POSTGRES_USER=senseai` (HOST stamped by the init script in Phase A.2). Secrets (`POSTGRES_CLIENT_CERT/KEY/PASSWORD/SERVER_CA_CERT`) are pushed by the init script — leave as placeholders.
+  - Postgres config present: `POSTGRES_PORT=5432`, `POSTGRES_DATABASE=senseai`, `POSTGRES_AGENT_DATABASE=oracle_agent`, `POSTGRES_USER=senseai_oracle`, written exactly (the oracle's own role, §12; `rofl:build` refuses any other value, `senseai` included unless `ORACLE_SHARED_DB_ROLE_ACCEPTED=1`, and a missing line) (HOST stamped by the init script in Phase A.2). Secrets (`POSTGRES_CLIENT_CERT/KEY/PASSWORD/SERVER_CA_CERT`) are pushed by scripts, not the env file — leave as placeholders: the client certificate and key by the init script, the password and the server CA by `rofl:set`, which fetches the password of the role `POSTGRES_USER` names (`SENSE_AI_ORACLE_SQL_PASSWORD` for `senseai_oracle`, `SENSE_AI_APP_SQL_PASSWORD` for `senseai`, which on a Base deployment needs `ORACLE_SHARED_DB_ROLE_ACCEPTED=1`) and fetches both values before it writes anything. It stops with nothing written or pushed when `POSTGRES_USER` is unset, has a space in it or names another role, or when either secret cannot be fetched, and prints a `ROLE CHANGE` line when the role differs from the tracked compose's: build the bundle again before any `rofl update`.
   - `mcp=` present-and-empty/unquoted if the oracle loads the MCP plugin.
 
 ---
@@ -1075,6 +1076,21 @@ directory, readable by the owner only, and removed when the run ends (also when 
 Ctrl-C, `SIGTERM` or `SIGHUP`; a `kill -9` leaves it, so remove `senseai-rerun-certs-*` from the
 temp directory by hand then).
 
+It connects as the `POSTGRES_USER` of that env file, the oracle's own role `senseai_oracle`, so the
+password it needs is that role's (Secret Manager `SENSE_AI_ORACLE_SQL_PASSWORD`), not
+`sense-ai-core`'s: core's role cannot connect to `oracle_agent` (§12). The env file keeps the
+password as a placeholder, so it is read from Secret Manager into the environment of the one
+command, the way `rofl-set-secrets.sh` reads it, and never typed, echoed or passed as an argument.
+The script builds its connection from `POSTGRES_PASSWORD`, and a value already in the environment
+is kept over the env file's empty one:
+
+```bash
+POSTGRES_PASSWORD="$(gcloud secrets versions access latest --secret=SENSE_AI_ORACLE_SQL_PASSWORD --project=<gcp-project-id>)" \
+  ENV_FILE=.env.oracle.<env> node scripts/rerun-dropped-request.js --tx <hash> --log <index> --dry-run
+```
+
+The same prefix goes before the run without `--dry-run`.
+
 It reads the transaction's receipt from the chain and takes the log at that index. It refuses
 (exit `2`) unless that log was emitted by this agent and is a `BranchRequested` or a
 `MetadataUpdateRequested` with a whole block number; the event name and block come from the chain,
@@ -1184,7 +1200,8 @@ none.
 
 ### SQL fallback
 
-Only when the script cannot reach the database. In the oracle's `oracle_agent` database, with the
+Only when the script cannot reach the database. In the oracle's `oracle_agent` database, connected
+as `senseai_oracle` (its group owns the table; core's `senseai` cannot connect there, §12), with the
 chain id, the agent address in lower case, the transaction hash in lower case, the log index, the
 event name (`BranchRequested` or `MetadataUpdateRequested`) and the block, all read from the
 transaction on a block explorer:
@@ -1287,9 +1304,11 @@ WHERE l.locktype = 'advisory' AND l.classid::int = 1397050963 AND l.objsubid = 2
 ```
 
 The holder is usually another oracle process (application name `senseai-oracle-lock`), but any
-session that can log in to the database can take the lock, and the application name is whatever the
+session that can connect to the database (the oracle's role `senseai_oracle`, or an admin) can take
+the lock, and the application name is whatever the
 client chose; the user name and the client address say more. To end a holder whose machine is known
-to be gone: `SELECT pg_terminate_backend(<pid>);`, run as the oracle's database user or an admin.
+to be gone: `SELECT pg_terminate_backend(<pid>);`, run as the oracle's database role
+(`senseai_oracle`) or an admin.
 Check the pid first: ending a live holder makes that oracle exit, and every prompt it had in flight
 is run again. The waiting process takes over at its next ask.
 
@@ -1362,6 +1381,298 @@ time out. Stop the stray oracle.
 
 ---
 
+## 12. Database roles
+
+The oracle and `sense-ai-core` share one Cloud SQL instance and its `senseai` database, so the
+shared data is gathered once. They connect as two roles with two passwords: core as `senseai`
+(Secret Manager `SENSE_AI_APP_SQL_PASSWORD`), the oracle as `senseai_oracle` (Secret Manager
+`SENSE_AI_ORACLE_SQL_PASSWORD`). `senseai_oracle` is a login made by Terraform in the
+Infrastructure repository and a member of the NOLOGIN group `senseai_oracle_group`, made in SQL
+below; a user created with a custom database role is not given `cloudsqlsuperuser`. The group owns
+the oracle's `oracle_agent` database and everything in it, and in `senseai` holds only what the
+oracle uses: it reads `market_news`, `asset_directory`, `sentiment_history` and
+`macro_sentiment_history`, fills the sentiment cache (`INSERT … ON CONFLICT DO UPDATE SET metrics`)
+and records its activity in `daily_activity`. Core holds no grant on `oracle_agent`.
+
+Every step below is the owner's, run from a prepared clip: the SQL, the Terraform apply, the env
+file edit and every ROFL update or deploy. SQL runs as `postgres` unless a step says otherwise.
+
+**Step 0, read-only, on each instance.** What exists and who owns it:
+
+```sql
+SELECT datname, pg_get_userbyid(datdba) AS owner, datacl FROM pg_database WHERE datname IN ('senseai','oracle_agent');
+SELECT rolname, rolcreaterole, rolcreatedb, rolinherit FROM pg_roles WHERE rolname IN ('senseai','postgres');
+SELECT r.rolname, pg_has_role('senseai', r.oid, 'MEMBER') FROM pg_roles r
+ WHERE r.rolname IN ('cloudsqlsuperuser','pg_signal_backend','pg_read_all_data','pg_read_all_stats');
+-- in oracle_agent:
+SELECT nspname, pg_get_userbyid(nspowner) FROM pg_namespace WHERE nspname IN ('public','migrations','oracle_state');
+SELECT n.nspname, c.relname, c.relkind, pg_get_userbyid(c.relowner) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+ WHERE n.nspname IN ('public','migrations','oracle_state') ORDER BY 1,2;
+SELECT extname, pg_get_userbyid(extowner) FROM pg_extension;
+SELECT * FROM pg_default_acl;
+```
+
+**Step 1, before the Terraform apply.** The provider documents that a custom database role must
+exist before it is assigned, so the apply fails while the group is missing. Terraform does not read
+`database_roles` back from the instance either, so a membership changed later in SQL does not show
+as drift: check it with step 2's checks, not with a plan.
+
+```sql
+CREATE ROLE senseai_oracle_group NOLOGIN NOCREATEDB NOCREATEROLE;
+```
+
+**Step 2, after the Terraform apply.** Check that `senseai_oracle` has `rolcreaterole = f`,
+`rolcreatedb = f` and `rolinherit = t`, is a member of `senseai_oracle_group` and is not a member
+of `cloudsqlsuperuser`. Then, connected to `senseai` as `senseai` (the running services are not
+affected):
+
+```sql
+GRANT CONNECT ON DATABASE senseai TO senseai_oracle_group;
+GRANT USAGE ON SCHEMA senseai TO senseai_oracle_group;
+GRANT SELECT ON senseai.market_news, senseai.asset_directory, senseai.sentiment_history, senseai.macro_sentiment_history TO senseai_oracle_group;
+GRANT INSERT, UPDATE (metrics) ON senseai.sentiment_history TO senseai_oracle_group;
+GRANT INSERT ON senseai.daily_activity TO senseai_oracle_group;
+```
+
+No default privileges: they would also reach tables the oracle does not use, such as `rate_limits`.
+
+**Step 3, an `oracle_agent` that `senseai` owns today: hand it to the group.** Four parts, each on
+its own connection. `REASSIGN OWNED` is not used: it would reach `senseai`'s objects in every
+database.
+
+3a, as `postgres`, connected to `postgres`: lend `senseai` the group for the hand-over only.
+
+```sql
+GRANT senseai_oracle_group TO senseai;
+```
+
+3b, as `senseai`, connected to `oracle_agent`, in one transaction (`psql --single-transaction
+-v ON_ERROR_STOP=1`), so an error leaves everything as it was. The revokes run while `senseai`
+holds the group, so as the database's owner; the check at the end raises if anything outside the
+system schemas is still owned by `senseai` (extension members aside), which rolls the whole
+hand-over back.
+
+```sql
+ALTER DATABASE oracle_agent OWNER TO senseai_oracle_group;
+DO $handover$
+DECLARE r record;
+BEGIN
+  FOR r IN SELECT n.nspname FROM pg_namespace n
+           WHERE n.nspowner = 'senseai'::regrole
+             AND n.nspname NOT LIKE 'pg\_%' AND n.nspname <> 'information_schema' LOOP
+    EXECUTE format('ALTER SCHEMA %I OWNER TO senseai_oracle_group', r.nspname);
+  END LOOP;
+  FOR r IN SELECT c.oid::regclass AS obj FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+           WHERE c.relowner = 'senseai'::regrole
+             AND n.nspname NOT LIKE 'pg\_%' AND n.nspname <> 'information_schema'
+             AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+             AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e') LOOP
+    EXECUTE format('ALTER TABLE %s OWNER TO senseai_oracle_group', r.obj);
+  END LOOP;
+  -- Sequences owned by a column follow their table; only free-standing ones are moved here.
+  FOR r IN SELECT c.oid::regclass AS obj FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+           WHERE c.relowner = 'senseai'::regrole AND c.relkind = 'S'
+             AND n.nspname NOT LIKE 'pg\_%' AND n.nspname <> 'information_schema'
+             AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype IN ('a', 'i', 'e')) LOOP
+    EXECUTE format('ALTER SEQUENCE %s OWNER TO senseai_oracle_group', r.obj);
+  END LOOP;
+  FOR r IN SELECT p.oid::regprocedure AS obj FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+           WHERE p.proowner = 'senseai'::regrole
+             AND n.nspname NOT LIKE 'pg\_%' AND n.nspname <> 'information_schema'
+             AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e') LOOP
+    EXECUTE format('ALTER ROUTINE %s OWNER TO senseai_oracle_group', r.obj);
+  END LOOP;
+  FOR r IN SELECT t.oid::regtype AS obj FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace
+           WHERE t.typowner = 'senseai'::regrole AND t.typtype IN ('e', 'd')
+             AND n.nspname NOT LIKE 'pg\_%' AND n.nspname <> 'information_schema'
+             AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_type'::regclass AND d.objid = t.oid AND d.deptype = 'e') LOOP
+    EXECUTE format('ALTER TYPE %s OWNER TO senseai_oracle_group', r.obj);
+  END LOOP;
+END
+$handover$;
+-- Run by senseai while it holds the group, so as the database's owner. Afterwards only the group
+-- (and so the oracle's login) can connect: postgres cannot either, until it is lent the group.
+REVOKE ALL ON DATABASE oracle_agent FROM PUBLIC;
+REVOKE ALL ON DATABASE oracle_agent FROM senseai;
+REVOKE ALL ON SCHEMA public FROM PUBLIC;
+-- Nothing may be left owned by senseai here, extension members aside. An error rolls all of it back.
+DO $check$
+DECLARE left_over int;
+BEGIN
+  SELECT count(*) INTO left_over FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+   WHERE c.relowner = 'senseai'::regrole
+     AND n.nspname NOT LIKE 'pg\_%' AND n.nspname <> 'information_schema'
+     AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype IN ('a', 'i', 'e'));
+  IF left_over > 0 THEN RAISE EXCEPTION '% objects in oracle_agent are still owned by senseai', left_over; END IF;
+  IF EXISTS (SELECT 1 FROM pg_namespace n WHERE n.nspowner = 'senseai'::regrole AND n.nspname NOT LIKE 'pg\_%' AND n.nspname <> 'information_schema') THEN
+    RAISE EXCEPTION 'a schema in oracle_agent is still owned by senseai';
+  END IF;
+  RAISE NOTICE 'oracle_agent: nothing left owned by senseai';
+END
+$check$;
+\echo '== owners after the hand-over'
+SELECT pg_get_userbyid(datdba) AS database_owner FROM pg_database WHERE datname = 'oracle_agent';
+SELECT nspname, pg_get_userbyid(nspowner) AS owner FROM pg_namespace WHERE nspname NOT LIKE 'pg\_%' AND nspname <> 'information_schema' ORDER BY 1;
+\echo '== default privileges left in oracle_agent (expected: none; any row for senseai needs removing by hand)'
+SELECT pg_get_userbyid(defaclrole) AS for_role, defaclnamespace::regnamespace AS in_schema, defaclobjtype, defaclacl FROM pg_default_acl;
+```
+
+3c, as `postgres`, connected to `postgres`, whether 3b passed or failed: take the group back.
+
+```sql
+REVOKE senseai_oracle_group FROM senseai;
+\echo '== senseai must no longer be a member of the group (expected: f)'
+SELECT pg_has_role('senseai', 'senseai_oracle_group', 'MEMBER') AS senseai_in_group;
+```
+
+3d, as `postgres`, connected to `postgres`, only after 3b passed: end `senseai`'s sessions there and
+check who may connect.
+
+```sql
+\echo '== sessions of senseai on oracle_agent, ended now'
+SELECT pid, application_name, pg_terminate_backend(pid) AS ended FROM pg_stat_activity WHERE datname = 'oracle_agent' AND usename = 'senseai';
+\echo '== who may connect to oracle_agent (expected: senseai f, senseai_oracle t)'
+SELECT has_database_privilege('senseai', 'oracle_agent', 'CONNECT') AS senseai_connect,
+       has_database_privilege('senseai_oracle', 'oracle_agent', 'CONNECT') AS oracle_connect,
+       pg_get_userbyid(datdba) AS owner FROM pg_database WHERE datname = 'oracle_agent';
+```
+
+After the hand-over `postgres` cannot connect to `oracle_agent` either. An admin who needs to (an
+extension, a look) lends itself the group first, `GRANT senseai_oracle_group TO postgres;`, and
+takes it back after (`REVOKE senseai_oracle_group FROM postgres;`); it may, because it created the
+group. Extensions stay owned by whoever created them (no `ALTER EXTENSION … OWNER`); once `senseai`
+cannot connect to `oracle_agent` that changes nothing.
+
+This sequence was rehearsed on a local PostgreSQL laid out like Cloud SQL (`postgres` and `senseai`
+as non-superusers with CREATEROLE and CREATEDB, members of a `cloudsqlsuperuser` role, and
+`oracle_agent` owned by `senseai`): the hand-over, a second run that changes nothing, the oracle
+migrating and taking its lock as `senseai_oracle`, its two shared writes and the fresh-database
+block. That is stock PostgreSQL's rules; whether Cloud SQL's `cloudsqlsuperuser` behaves the same
+is what the proofs below settle on the instance.
+
+**A fresh `oracle_agent`** (an instance that has none yet), as `postgres`, in place of step 3, run
+with `psql -v ON_ERROR_STOP=1` like the others:
+
+```sql
+GRANT senseai_oracle_group TO postgres; CREATE DATABASE oracle_agent OWNER senseai_oracle_group;
+\c oracle_agent
+CREATE EXTENSION IF NOT EXISTS vector; CREATE EXTENSION IF NOT EXISTS fuzzystrmatch; CREATE EXTENSION IF NOT EXISTS pgcrypto;
+REVOKE ALL ON DATABASE oracle_agent FROM PUBLIC; REVOKE ALL ON SCHEMA public FROM PUBLIC;
+REVOKE senseai_oracle_group FROM postgres;
+```
+
+The oracle creates the three extensions at every boot only if they are missing, and its role
+cannot create them, so they are made here. Optional: `ALTER ROLE senseai_oracle CONNECTION LIMIT
+60` (the oracle uses up to 26 connections, and two processes overlap during a takeover, §11).
+
+**Roll-out on the Base Sepolia instance** (the `local` Terraform environment; the oracle runs on
+the `base-mainnet` app through the `sepolia-on-mainnet` scripts):
+
+1. Step 0 and step 1.
+2. `terraform apply` in `environments/local` of the Infrastructure repository, then step 2. The
+   running oracle is not affected.
+3. Set `POSTGRES_USER=senseai_oracle` below the delimiter in `oracle/.env.oracle.base-testnet`.
+   Build the image from `main`, then `rofl:set:sepolia-on-mainnet` (it fetches both Secret
+   Manager values before writing anything and stops if it cannot; it prints a `ROLE CHANGE` line,
+   which asks for the new bundle), `rofl:build:sepolia-on-mainnet` and the `rofl update`.
+4. With no machine rented (the usual case at the start of a pass), run step 3 now and deploy:
+   there is no gap. With a machine running, `rofl deploy`: the machine restarts the container with
+   the new settings, the oracle connects as `senseai_oracle`, which does not own the tables yet, so
+   its migration fails and the compose restarts it. Run step 3 at once (the old container is gone,
+   so no `senseai` session is left on `oracle_agent`); the next restart boots clean. Prompts paid
+   in those minutes are answered on catch-up from the stored cursor, inside the one-hour refund.
+5. The proofs below.
+6. Rotate `sense-ai-core`'s password: until the cut-over the oracle's ROFL secrets held it. Through
+   Terraform (`random_password.sense_ai_app` replaced in `environments/local`), then core's own
+   `rofl:set` and a restart of the same core machine.
+
+**Roll-out on the production instance:** step 0 and step 1 before the Infrastructure change is
+promoted to the `prod` branch (the pipeline's apply fails while the group is missing); the
+promotion; step 2; step 3, or the fresh database block; then `rofl:init:cloud-sql:base-mainnet`
+and `rofl:set:base-mainnet` with `POSTGRES_USER=senseai_oracle` in `oracle/.env.oracle.base-mainnet`,
+`rofl:build:base-mainnet` and the `rofl update`; the same proofs; last, `sense-ai-core`'s password
+rotated as in step 6 above (a pull request that replaces `random_password.sense_ai_app` in
+`environments/prod`, applied by the pipeline, then core's `rofl:set` and a restart of the same
+core machine).
+
+**Proofs.**
+- The boot line `[Postgres] agent database oracle_agent as senseai_oracle; shared grants ok`, and
+  `[ProcessLock] Holding the lock`. A `[Postgres] WARNING: … shared grants missing: …` line names
+  each grant to add (step 2). The same line ends `; shared tables changed: <table> (trigger | rule
+  | row security | not a table)` when one of the five shared tables the oracle uses is not a plain
+  table or has a trigger, a rule or row security; the oracle's statements on those tables run
+  whatever is attached to them, so find out why before going on.
+- Cloud SQL's `postgres.log` shows `connection authorized: user=senseai_oracle database=oracle_agent`
+  and none for `user=senseai database=oracle_agent`.
+- As `senseai`, connecting to `oracle_agent` is refused.
+- In `senseai`, as `senseai`, each of these fails (each rolled back, the password a dummy):
+  `BEGIN; GRANT senseai_oracle_group TO senseai; ROLLBACK;`,
+  `BEGIN; ALTER ROLE senseai_oracle PASSWORD 'dummy'; ROLLBACK;`, `SET ROLE senseai_oracle;` and
+  `SET ROLE senseai_oracle_group;`.
+  If any succeeds, the two roles are not separate on this instance: core's role has to leave
+  `cloudsqlsuperuser` too, so stop and plan that change before going on.
+- `SELECT has_table_privilege('senseai_oracle','senseai.rate_limits','SELECT');` is false.
+- As `senseai_oracle`, connected to `oracle_agent`, nobody but the group, the oracle's login and
+  `pg_database_owner` (the database's owner, so the group) owns anything or holds a privilege on
+  the database, its schemas, its tables, views and sequences, or in its default privileges. An
+  object an extension made is left out. Expected: no rows.
+
+```sql
+WITH allowed AS (
+  SELECT oid FROM pg_roles WHERE rolname IN ('senseai_oracle_group', 'senseai_oracle', 'pg_database_owner')
+), held AS (
+  SELECT 'database' AS on_what, d.datname::text AS name, a.grantee, a.privilege_type
+    FROM pg_database d, LATERAL aclexplode(coalesce(d.datacl, acldefault('d', d.datdba))) a
+   WHERE d.datname = current_database()
+  UNION ALL
+  SELECT 'database', d.datname::text, d.datdba, 'OWNER' FROM pg_database d WHERE d.datname = current_database()
+  UNION ALL
+  SELECT 'schema', n.nspname::text, a.grantee, a.privilege_type
+    FROM pg_namespace n, LATERAL aclexplode(coalesce(n.nspacl, acldefault('n', n.nspowner))) a
+   WHERE n.nspname NOT LIKE 'pg\_%' AND n.nspname <> 'information_schema'
+  UNION ALL
+  SELECT 'schema', n.nspname::text, n.nspowner, 'OWNER'
+    FROM pg_namespace n WHERE n.nspname NOT LIKE 'pg\_%' AND n.nspname <> 'information_schema'
+  UNION ALL
+  SELECT 'relation', c.oid::regclass::text, a.grantee, a.privilege_type
+    FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace,
+         LATERAL aclexplode(coalesce(c.relacl, acldefault(CASE c.relkind WHEN 'S' THEN 's' ELSE 'r' END::"char", c.relowner))) a
+   WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S')
+     AND n.nspname NOT LIKE 'pg\_%' AND n.nspname <> 'information_schema'
+     AND NOT EXISTS (SELECT 1 FROM pg_depend x WHERE x.classid = 'pg_class'::regclass AND x.objid = c.oid AND x.deptype = 'e')
+  UNION ALL
+  SELECT 'default privileges', pg_get_userbyid(d.defaclrole), a.grantee, a.privilege_type
+    FROM pg_default_acl d, LATERAL aclexplode(d.defaclacl) a
+)
+SELECT on_what, name,
+       CASE WHEN grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(grantee) END AS holder,
+       string_agg(DISTINCT privilege_type, ', ' ORDER BY privilege_type) AS holds
+  FROM held
+ WHERE grantee NOT IN (SELECT oid FROM allowed)
+ GROUP BY 1, 2, 3
+ ORDER BY 1, 2, 3;
+```
+- The smoke test answers with non-empty sources (the Brain reads the shared cache), and a
+  `platform = 'oracle'` heartbeat row arrives in `senseai.daily_activity` one interval after boot.
+
+**Going back.** Fix a missing grant (step 2) rather than reverting. A full revert to the shared
+role is a setting: `POSTGRES_USER=senseai` below the delimiter in the env file, written exactly
+(a space anywhere is refused, since the compose would keep it), and
+`GRANT senseai_oracle_group TO senseai;` so core's role reaches the group's tables. Then `rofl:set`
+and `rofl:build`, each with `ORACLE_SHARED_DB_ROLE_ACCEPTED=1` in the shell (on a Base deployment
+both refuse `senseai` without it and print one warning line with it; `rofl:set` fetches the password
+of the role the env file names, `SENSE_AI_APP_SQL_PASSWORD` for `senseai`, and prints a
+`ROLE CHANGE` line asking for the new bundle), and the `rofl update`. No branch and no new image.
+
+**What to run again.**
+- After a change to the shared schema in `sense-ai-core` (a table dropped and created again loses
+  its grants, quietly): step 2. The next boot's `[Postgres]` line shows a grant that is missing.
+- After a restore of the instance from a backup or a point-in-time recovery (kept seven days): the
+  restored data has the old owners and grants, so step 3 and step 2.
+- After a password rotation: see step 2 of "A fresh pair on the `base-mainnet` app".
+
+---
+
 ## Mainnet is not deployed yet — builds are blocked on purpose
 
 ### Verification run: Sepolia config on the mainnet ROFL app (`sepolia-on-mainnet`)
@@ -1414,17 +1725,17 @@ agent and escrow" under Lessons learned).
    the compose names no old address. Never edit `compose.base-testnet.yaml` for this: `rofl:set`
    regenerates its `environment:` block from the env files.
 2. **Rotate the oracle's credentials** (a step of every fresh oracle deploy, on either network):
-   - the database password: it is Terraform's (`random_password.sense_ai_app` in the
-     Infrastructure repository's `environments/<env>/cloud_sql.tf`), and the database user
-     `senseai` and the secret `SENSE_AI_APP_SQL_PASSWORD` are shared by the oracle and
-     `sense-ai-core`. Rotate it through Terraform, which changes the user and adds the secret version
-     together: where the environment is applied by hand, `terraform apply
-     -replace=random_password.sense_ai_app`; where the pipeline applies it, a pull request that
-     replaces that resource. Then, in
-     the same window, push the new password to every consumer and restart it: for this oracle
-     deployment, steps 5 and 7 below (`rofl:set:sepolia-on-mainnet`, then the `rofl update`); for
-     each `sense-ai-core` deployment that reads the instance, its own `rofl:set` and update. Never change the
-     user's password by hand: the next `terraform apply` sets it back;
+   - the database password: it is Terraform's (`random_password.sense_ai_oracle` in the
+     Infrastructure repository's `environments/<env>/cloud_sql.tf`), for the oracle's own user
+     `senseai_oracle` and the secret `SENSE_AI_ORACLE_SQL_PASSWORD`, which only the oracle uses
+     (`sense-ai-core` has its own user `senseai` and secret `SENSE_AI_APP_SQL_PASSWORD`, §12).
+     Rotate it through Terraform, which changes the user and adds the secret version together:
+     where the environment is applied by hand, `terraform apply
+     -replace=random_password.sense_ai_oracle`; where the pipeline applies it, a pull request that
+     replaces that resource. Then, in the same window, push the new password to the oracle and
+     restart it: steps 5 and 7 below (`rofl:set:sepolia-on-mainnet`, then the `rofl update`).
+     No `sense-ai-core` deployment is touched. Never change the user's password by hand: the next
+     `terraform apply` sets it back;
    - the model key, `GOOGLE_GENERATIVE_AI_API_KEY`: a new key from the provider, written above
      the delimiter in the env file, and the old key revoked once the oracle runs on the new one.
 
@@ -1501,6 +1812,13 @@ wallet are marked **only on the owner's word**.
    switch script in `sense-ai-e2e` and wait until every prompt on it is answered, cancelled or
    refunded, as in "Moving prompts to a new agent and escrow" under Lessons learned. Gate: the
    script's `status` says closed, and that section's wait is over.
+1a. **Database roles, only on the owner's word** (§12, "Roll-out on the production instance").
+    On the production instance: step 0 and step 1 (the group role) before the Infrastructure
+    change reaches the `prod` branch, the promotion (it creates the login `senseai_oracle` and the
+    secret `SENSE_AI_ORACLE_SQL_PASSWORD`), step 2 (the shared grants), then step 3 or the fresh
+    database block, whichever step 0 calls for. Gate: §12's proofs that need no running oracle
+    hold (core's role is refused four ways and refused a connection to `oracle_agent`, and nobody
+    but the group and the oracle's login owns or holds anything there).
 2. **Cloud SQL.** `bun run rofl:init:cloud-sql:base-mainnet`, with `gcloud` signed in to the
    production project and no `ROFL_DEPLOYMENT` set. It mints the client certificate
    `rofl-oracle-base-mainnet` on the production instance, pushes it to the `base-mainnet`
@@ -1523,6 +1841,8 @@ wallet are marked **only on the owner's word**.
      The URL carries a key, so it is a secret, never a plaintext value.
    - Below the delimiter: `EVENT_BATCH_SIZE`, no more than that provider's block range for one
      log request (the committed mainnet compose carries 2000, the oracle's default).
+   - Below the delimiter: `POSTGRES_USER=senseai_oracle`, written exactly (§12). Steps 7 and 8
+     refuse any other value on this deployment.
    - `STORAGE_PROVIDER`, as the pre-flight list says.
    - No `PUBLIC_KEY` and no `PRIVATE_KEY` line: the oracle's keys come from the ROFL key service.
 5. **Trust root.** `oasis rofl trust-root --network mainnet --paratime sapphire`, then `height`
@@ -1535,7 +1855,9 @@ wallet are marked **only on the owner's word**.
    removes the ones the env files no longer list, and regenerates the compose. Gate:
    `compose.base-mainnet.yaml` injects `BASE_MAINNET_RPC` as `${BASE_MAINNET_RPC:-}` and no longer
    writes it as a plaintext value, its `EVENT_BATCH_SIZE` is the value of step 4, and `rofl.yaml`
-   lists no `PRIVATE_KEY` secret under `base-mainnet`.
+   lists no `PRIVATE_KEY` secret under `base-mainnet`. Its output names
+   `SENSE_AI_ORACLE_SQL_PASSWORD` as the secret behind `POSTGRES_PASSWORD`; if it prints a
+   `ROLE CHANGE` line, the bundle of step 8 is what carries the new role.
 8. **Bundle.** `bun run rofl:build:base-mainnet`. Gate: the preflight passes and a bundle is
    written; the trust root of step 5 is still in `rofl.yaml`; the storage check of the pre-flight
    list holds.
@@ -1564,6 +1886,8 @@ wallet are marked **only on the owner's word**.
 12. **Boot.** `bun run logs:base-mainnet` and read the §5 lines for chain 8453: the
     `[entrypoint]` line (§5.2), `[OracleKeys] mode=rofl app=… signer=… encryptionKey=…`,
     `[ProcessLock] Holding the lock for chain 8453 …`,
+    `[Postgres] agent database oracle_agent as senseai_oracle; shared grants ok` (a `WARNING` in
+    its place names a missing grant or a changed shared table: §12's proofs say what to do),
     `[Stream] Serving live reasoning on port 8787.` and
     `Oracle is running and listening for new events from block …`. Gate: the last
     `✓ Polled <from> to <to>` line is within about 50 blocks of the chain head. Note `signer=`
@@ -1581,6 +1905,9 @@ wallet are marked **only on the owner's word**.
 15. **The rest of the pair.** §1.2 steps 7 to 9a: ownership to the Safe (8a) before the dApp
     build is published, and prompts kept closed on the new agent until the published site has
     been checked (step 9).
+16. **`sense-ai-core`'s database password, only on the owner's word.** Rotated last, as §12's
+    production roll-out says: until step 9 the oracle's ROFL secrets held it. Gate: core answers
+    after its restart, and the oracle's `[Postgres]` line is unchanged at its next boot.
 
 ## Lessons learned — Base Sepolia full-stack verification
 
@@ -1715,7 +2042,7 @@ token refuses (nothing is taken, nothing is sent).
 - [ ] **App Check is set up on the production Firebase project.** The answer-rating callable refuses a request with no valid App Check token, so before the mainnet build is published: the dApp's web app is registered for App Check on the production project with a reCAPTCHA Enterprise key, that key lists the mainnet site's domain, and the mainnet build sets `VITE_RECAPTCHA_SITE_KEY` to it (left blank, the build only warns and App Check is off, and every rating is refused). If App Check is enforced for Firestore on that project, the prompts switch read needs the same token: open the published site once and confirm that a rating saves and that the switch document is read.
 - [ ] **Storage mode is chosen on purpose.** `STORAGE_PROVIDER=autonomys-only` in the mainnet env file (below the delimiter) for a deployment that writes and reads Autonomys alone; left unset, the oracle also uses Irys and needs a funded `IRYS_PAYMENT_PRIVATE_KEY`. The start-up line says which mode is in force.
 - [ ] **Order of the first deploy:** contracts, the oracle (its key published on the agent), ownership to the Safe (§1.2 step 8a), the subgraph synced to the head, the Firebase functions and rules (from one named commit of the `Tradable` repository's `dev` branch, `--project prod`, the SenseAI callable and the rules only, after comparing the rules released on production with that commit's file as §1.2 says; read the deployed rules back before publishing a build), then the dApp build (§1.2 step 9).
-- [ ] **Credentials rotated before the launch**, each new value put in only through its env file or secret store and the sync script, never on a command line: the four X API values of the social agent (`sense-ai-core`: `TWITTER_API_KEY`, `TWITTER_API_SECRET_KEY`, `TWITTER_ACCESS_TOKEN`, `TWITTER_ACCESS_TOKEN_SECRET`) and the operator's ClickUp token (`CLICKUP_API_TOKEN`). The mainnet oracle's model key is rotated the same way (a new key in its env file, then the sync script). Its database password is Terraform's and shared with `sense-ai-core`: rotate it through Terraform in the production environment (a pull request that replaces `random_password.sense_ai_app`, applied by the pipeline), never by hand on the user, then in the same window run `rofl:set` and `rofl update` and restart the oracle and every `sense-ai-core` deployment that reads the instance, as in step 2 of "A fresh pair on the `base-mainnet` app".
+- [ ] **Credentials rotated before the launch**, each new value put in only through its env file or secret store and the sync script, never on a command line: the four X API values of the social agent (`sense-ai-core`: `TWITTER_API_KEY`, `TWITTER_API_SECRET_KEY`, `TWITTER_ACCESS_TOKEN`, `TWITTER_ACCESS_TOKEN_SECRET`) and the operator's ClickUp token (`CLICKUP_API_TOKEN`). The mainnet oracle's model key is rotated the same way (a new key in its env file, then the sync script). Its database password is Terraform's and its own (user `senseai_oracle`, secret `SENSE_AI_ORACLE_SQL_PASSWORD`, §12): rotate it through Terraform in the production environment (a pull request that replaces `random_password.sense_ai_oracle`, applied by the pipeline), never by hand on the user, then in the same window run `rofl:set` and `rofl update` and restart the oracle, as in step 2 of "A fresh pair on the `base-mainnet` app". `sense-ai-core`'s password (`random_password.sense_ai_app`) is rotated the same way for its own deployments.
 - [ ] **Refresh the Sapphire-mainnet trust root** (mainnet counterpart of A.1; read-only, no passphrase):
   `oasis rofl trust-root --network mainnet --paratime sapphire` → set `height` + `hash` under
   `deployments.base-mainnet.trust_root` in `rofl.yaml`. Re-verify it after `rofl:build:base-mainnet`
