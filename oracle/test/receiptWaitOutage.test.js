@@ -1,0 +1,263 @@
+"use strict";
+
+const http = require("node:http");
+
+const { expect } = require("chai");
+const { ethers } = require("ethers");
+const proxyquire = require("proxyquire");
+const sinon = require("sinon");
+
+const SIGNING_KEY = "0x" + "11".repeat(32);
+const ADDRESS = new ethers.Wallet(SIGNING_KEY).address;
+const BLOCK_HASH = "0x" + "aa".repeat(32);
+const POLL_MS = 100;
+// Longer than the 250 ms for which ethers answers a repeated read from its own cache.
+const SLOW_MS = 350;
+
+const hex = (value) => "0x" + value.toString(16);
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * A JSON-RPC endpoint on this machine whose chain moves one block per 50 ms. `refuses(methods)` is
+ * asked for each HTTP request (ethers puts several calls in one) and answers whether it gets a 503.
+ */
+async function startChain() {
+  const chain = { sent: null, mined: false, delays: {}, refuses: () => false };
+  const startedAt = Date.now();
+  const head = () => 100 + Math.floor((Date.now() - startedAt) / 50);
+
+  const results = {
+    eth_chainId: () => hex(84532),
+    eth_blockNumber: () => hex(head()),
+    // Below the nonce sent (1), so the wait does not look for a transaction that replaced it.
+    eth_getTransactionCount: () => "0x0",
+    eth_sendRawTransaction: ([raw]) => {
+      chain.sent = ethers.Transaction.from(raw);
+      return chain.sent.hash;
+    },
+    eth_getTransactionReceipt: () => (chain.mined ? receiptOf(chain.sent) : null),
+  };
+
+  const server = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (chunk) => (body += chunk));
+    req.on("end", async () => {
+      const parsed = JSON.parse(body);
+      const calls = [].concat(parsed);
+      const methods = calls.map(({ method }) => method);
+      if (chain.refuses(methods)) {
+        res.statusCode = 503;
+        res.end();
+        return;
+      }
+      const answers = calls.map(({ id, method, params }) => ({
+        jsonrpc: "2.0",
+        id,
+        ...(results[method]
+          ? { result: results[method](params) }
+          : { error: { code: -32601, message: `the test chain has no ${method}` } }),
+      }));
+      await pause(Math.max(0, ...methods.map((method) => chain.delays[method] ?? 0)));
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify(Array.isArray(parsed) ? answers : answers[0]));
+      chain.onAnswered?.(answers, methods);
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+
+  chain.url = `http://127.0.0.1:${server.address().port}`;
+  chain.close = () => {
+    server.closeAllConnections();
+    return new Promise((resolve) => server.close(resolve));
+  };
+  return chain;
+}
+
+function receiptOf(tx) {
+  return {
+    transactionHash: tx.hash,
+    transactionIndex: "0x0",
+    blockHash: BLOCK_HASH,
+    blockNumber: hex(100),
+    from: ADDRESS,
+    to: ADDRESS,
+    cumulativeGasUsed: "0x5208",
+    gasUsed: "0x5208",
+    effectiveGasPrice: "0x1",
+    contractAddress: null,
+    logs: [],
+    logsBloom: "0x" + "00".repeat(256),
+    status: "0x1",
+    type: "0x2",
+  };
+}
+
+/** The provider and signer exactly as the oracle builds them, pointed at the local endpoint. */
+function oracleOn(url) {
+  const saved = process.env.BASE_LOCALNET_RPC;
+  process.env.BASE_LOCALNET_RPC = url;
+  try {
+    const { initializeOracle } = proxyquire("../src/contractUtility", {});
+    return initializeOracle("base-localnet", SIGNING_KEY, ADDRESS);
+  } finally {
+    if (saved === undefined) delete process.env.BASE_LOCALNET_RPC;
+    else process.env.BASE_LOCALNET_RPC = saved;
+  }
+}
+
+describe("waiting for a receipt while the provider refuses requests", () => {
+  let chain;
+  let provider;
+  let signer;
+  let unhandled;
+  let warn;
+  let othersListeners;
+  const note = (reason) => unhandled.push(reason);
+
+  beforeEach(async () => {
+    unhandled = [];
+    // The test runner's own listener would end the test before it could say what happened.
+    othersListeners = process.listeners("unhandledRejection");
+    process.removeAllListeners("unhandledRejection");
+    process.on("unhandledRejection", note);
+    warn = sinon.stub(console, "warn");
+
+    chain = await startChain();
+    ({ provider, signer } = oracleOn(chain.url));
+    provider.pollingInterval = POLL_MS;
+  });
+
+  afterEach(async () => {
+    provider.destroy();
+    await chain.close();
+    warn.restore();
+    process.removeListener("unhandledRejection", note);
+    othersListeners.forEach((listener) => process.on("unhandledRejection", listener));
+  });
+
+  function send() {
+    return signer.sendTransaction({
+      to: ADDRESS,
+      value: 0,
+      nonce: 1,
+      gasLimit: 21000,
+      maxFeePerGas: 1,
+      maxPriorityFeePerGas: 1,
+    });
+  }
+
+  /** Refuses the requests that carry the nth to the last-th read of the receipt, counted from 1. */
+  function refuseReceiptReads(first, last = first) {
+    let reads = 0;
+    chain.refuses = (methods) => {
+      if (!methods.includes("eth_getTransactionReceipt")) return false;
+      reads += 1;
+      if (reads >= last) chain.mined = true;
+      return reads >= first && reads <= last;
+    };
+  }
+
+  it("takes the receipt from a later block when the first read after subscribing is refused", async () => {
+    const tx = await send();
+    // The first read is the wait's own, before it subscribes. The slow answer after it puts the
+    // subscription's first read past ethers' cache, so it is a request of its own.
+    chain.delays = { eth_getTransactionCount: SLOW_MS };
+    refuseReceiptReads(2);
+
+    const receipt = await tx.wait(1, 4000);
+    await pause(20);
+
+    expect(receipt.hash).to.equal(tx.hash);
+    expect(unhandled).to.deep.equal([]);
+  });
+
+  it("takes the receipt from a later block when the reads made on new blocks are refused", async () => {
+    const tx = await send();
+    refuseReceiptReads(3, 5);
+
+    const receipt = await tx.wait(1, 4000);
+    await pause(20);
+
+    expect(receipt.hash).to.equal(tx.hash);
+    expect(unhandled).to.deep.equal([]);
+  });
+
+  it("asks again when the receipt is read but the block number for its confirmations is refused", async () => {
+    // No block poll falls between the receipt and the block number asked for after it.
+    provider.pollingInterval = 1000;
+    const tx = await send();
+    let refused = 0;
+    let armed = false;
+    chain.delays = { eth_getTransactionReceipt: SLOW_MS };
+    chain.onAnswered = (answers, methods) => {
+      const at = methods.indexOf("eth_getTransactionReceipt");
+      if (at === -1) return;
+      if (answers[at].result && refused === 0) armed = true;
+      chain.mined = true;
+    };
+    chain.refuses = (methods) => {
+      if (!armed || !methods.includes("eth_blockNumber")) return false;
+      armed = false;
+      refused += 1;
+      return true;
+    };
+
+    const receipt = await tx.wait(1, 4000);
+    await pause(20);
+
+    expect(refused).to.equal(1);
+    expect(receipt.hash).to.equal(tx.hash);
+    expect(await receipt.confirmations()).to.be.at.least(1);
+    expect(unhandled).to.deep.equal([]);
+  });
+
+  it("leaves a refusal of the polling loop's own request to the polling loop", async () => {
+    const tx = await send();
+    let reads = 0;
+    let isOut = false;
+    chain.refuses = (methods) => {
+      if (methods.includes("eth_getTransactionReceipt") && ++reads === 2) {
+        isOut = true;
+        setTimeout(() => {
+          isOut = false;
+          chain.mined = true;
+        }, 300);
+      }
+      return isOut;
+    };
+    const pollErrors = [];
+    let isPolling = true;
+    const polling = (async () => {
+      while (isPolling) {
+        await provider.getBlockNumber().catch((error) => pollErrors.push(error.code));
+        await pause(20);
+      }
+    })();
+
+    const receipt = await tx.wait(1, 4000);
+    isPolling = false;
+    await polling;
+
+    expect(receipt.hash).to.equal(tx.hash);
+    expect(pollErrors).to.include("SERVER_ERROR");
+    expect(unhandled).to.deep.equal([]);
+  });
+
+  it("ends in the wait's own timeout, with one line logged, when the refusals do not stop", async () => {
+    const tx = await send();
+    refuseReceiptReads(2, Infinity);
+
+    const error = await tx.wait(1, 600).then(
+      () => null,
+      (reason) => reason,
+    );
+    await pause(20);
+
+    expect(error?.code).to.equal("TIMEOUT");
+    expect(unhandled).to.deep.equal([]);
+    const lines = warn.args.map((args) => args.join(" ")).filter((line) => line.includes(tx.hash));
+    expect(lines).to.have.length(1);
+    expect(lines[0]).to.include("503");
+    expect(lines[0]).to.not.include(chain.url);
+  });
+});
