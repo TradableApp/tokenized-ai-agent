@@ -2,9 +2,9 @@ services:
   oracle:
     build:
       dockerfile: ./Dockerfile.oracle
-    # image-built-from: df0a5a6d6a7e24ff12bc8339fc5a80a563f38f79
+    # image-built-from: b332f7d20a27ac9ddcdf947b57f07e1c8b302b96
     # pinned from :base-testnet
-    image: ghcr.io/tradableapp/tokenized-ai-agent@sha256:cf2fbc4360cbac817082096102121207846ee8c54c29849996de161f0fa80ccf
+    image: ghcr.io/tradableapp/tokenized-ai-agent@sha256:3cb074bc82ed3ccac5e2f54a0b1efa794331fee8529f13be1f3450f39398e57c
     platform: linux/amd64
     restart: on-failure
     # The image's own user is node, which the key service socket below refuses. So the image's
@@ -70,6 +70,7 @@ services:
       # =============================================================================
       # === 📄 ORC BUNDLE CONFIGURATION (PLAINTEXT) ===
       # =============================================================================
+      - POSTGRES_USER=senseai_oracle
       - NETWORK_NAME=baseSepolia
       - TOKEN_CONTRACT_ADDRESS=0xDd6d91cDa2d292b71cB86bDA10ebcB11C410932E
       - AI_AGENT_CONTRACT_ADDRESS=0x43bc6435E9EF893a6fa947e46cf7243cFaa1ed2e
@@ -120,5 +121,4 @@ services:
       - POSTGRES_PORT=5432
       - POSTGRES_DATABASE=senseai
       - POSTGRES_AGENT_DATABASE=oracle_agent
-      - POSTGRES_USER=senseai_oracle
       - POSTGRES_SSL_MODE=verify-ca
