@@ -1,5 +1,6 @@
 const { expect } = require("chai");
 const proxyquire = require("proxyquire").noCallThru();
+const sinon = require("sinon");
 
 // Oracle-side `daily_activity` telemetry.
 //
@@ -10,9 +11,16 @@ const proxyquire = require("proxyquire").noCallThru();
 //      the former succeeds and lands where core's daily summary never reads.
 //
 //   2. THE SEED. `content_hash` derives from `contentSeed` alone, so an unprefixed seed can
-//      collide with a Social row and be silently discarded by `onConflictDoNothing`.
+//      collide with a Social row and be silently discarded by `onConflictDoNothing`. The agent
+//      contract counts message ids from the start, so a seed that does not name the chain and the
+//      agent collides the same way with a row of the agent it replaced.
 //
 // Best-effort is a hard requirement, not a nicety: this runs on a paid, immutable answer path.
+
+const AGENT = "0xAbCdEf0123456789aBcDeF0123456789AbCdEf01";
+const OTHER_AGENT = "0x2222222222222222222222222222222222222222";
+const DEPLOYMENT = { chainId: 84532n, agentAddress: AGENT };
+const SEED_SCOPE = `oracle:84532:${AGENT.toLowerCase()}`;
 
 function load({ handles = undefined, recordActivity } = {}) {
   const calls = [];
@@ -40,7 +48,7 @@ describe("answerActivity — oracle daily_activity writer", () => {
     // `senseai` DB. Asserting the exact ctx object is what pins which database is written to.
     const { mod, calls } = load();
 
-    await mod.recordAnswerActivity({ answerMessageId: 457n, kind: "answer" });
+    await mod.recordAnswerActivity({ ...DEPLOYMENT, answerMessageId: 457n, kind: "answer" });
 
     expect(calls).to.have.lengthOf(1);
     expect(calls[0].ctx, "must be the Brain's shared-cache ctx").to.deep.equal({
@@ -53,9 +61,9 @@ describe("answerActivity — oracle daily_activity writer", () => {
     // match a Social one is silently swallowed by onConflictDoNothing.
     const { mod, calls } = load();
 
-    await mod.recordAnswerActivity({ answerMessageId: 457n, kind: "answer" });
+    await mod.recordAnswerActivity({ ...DEPLOYMENT, answerMessageId: 457n, kind: "answer" });
 
-    expect(calls[0].args.contentSeed).to.equal("oracle:answer:457");
+    expect(calls[0].args.contentSeed).to.equal(`${SEED_SCOPE}:answer:457`);
   });
 
   it("puts the KIND in the seed, so a retry that finally succeeds is not deduped away", async () => {
@@ -70,19 +78,81 @@ describe("answerActivity — oracle daily_activity writer", () => {
     // answer, not one per attempt.
     const { mod, calls } = load();
 
-    await mod.recordAnswerActivity({ answerMessageId: 457n, kind: "answer_failed" });
-    await mod.recordAnswerActivity({ answerMessageId: 457n, kind: "answer" });
+    await mod.recordAnswerActivity({ ...DEPLOYMENT, answerMessageId: 457n, kind: "answer_failed" });
+    await mod.recordAnswerActivity({ ...DEPLOYMENT, answerMessageId: 457n, kind: "answer" });
 
     expect(calls.map((c) => c.args.contentSeed)).to.deep.equal([
-      "oracle:answer_failed:457",
-      "oracle:answer:457",
+      `${SEED_SCOPE}:answer_failed:457`,
+      `${SEED_SCOPE}:answer:457`,
     ]);
+  });
+
+  describe("the seed names the deployment the answer belongs to", () => {
+    async function seedOf(deployment) {
+      const { mod, calls } = load();
+      await mod.recordAnswerActivity({ ...deployment, answerMessageId: 457n, kind: "answer" });
+      expect(calls).to.have.lengthOf(1);
+      return calls[0].args.contentSeed;
+    }
+
+    it("gives the same answer id on two agents two different seeds", async () => {
+      const first = await seedOf({ chainId: 84532n, agentAddress: AGENT });
+      const second = await seedOf({ chainId: 84532n, agentAddress: OTHER_AGENT });
+
+      expect(first).to.not.equal(second);
+    });
+
+    it("gives the same answer id on two chains two different seeds", async () => {
+      const first = await seedOf({ chainId: 84532n, agentAddress: AGENT });
+      const second = await seedOf({ chainId: 8453n, agentAddress: AGENT });
+
+      expect(first).to.not.equal(second);
+    });
+
+    it("gives the same answer on the same agent the same seed every time", async () => {
+      expect(await seedOf(DEPLOYMENT)).to.equal(await seedOf(DEPLOYMENT));
+    });
+
+    it("reads the address without regard to case, and the chain id whatever its type", async () => {
+      const seed = await seedOf(DEPLOYMENT);
+
+      expect(await seedOf({ chainId: 84532, agentAddress: AGENT.toLowerCase() })).to.equal(seed);
+      expect(await seedOf({ chainId: "84532", agentAddress: AGENT })).to.equal(seed);
+    });
+
+    const unusable = [
+      ["no chain id", { agentAddress: AGENT }, "chain id"],
+      ["a chain id of zero", { chainId: 0n, agentAddress: AGENT }, "chain id"],
+      ["a malformed chain id", { chainId: "0x14a34", agentAddress: AGENT }, "chain id"],
+      ["no agent address", { chainId: 84532n }, "agent address"],
+      ["a malformed agent address", { chainId: 84532n, agentAddress: "0xAgent" }, "agent address"],
+      ["neither", {}, "chain id and agent address"],
+    ];
+    for (const [name, deployment, missing] of unusable) {
+      it(`records nothing with ${name}, and warns what is missing without its value`, async () => {
+        const { mod, calls } = load();
+        const warn = sinon.stub(console, "warn");
+        try {
+          await mod.recordAnswerActivity({ ...deployment, answerMessageId: 457n, kind: "answer" });
+
+          expect(calls, "no row under a seed deployments could share").to.have.lengthOf(0);
+          expect(warn.callCount).to.equal(1);
+          const line = warn.firstCall.args.join(" ");
+          expect(line).to.include(`Not recording answer: no usable ${missing}.`);
+          for (const value of Object.values(deployment)) {
+            expect(line).to.not.include(String(value));
+          }
+        } finally {
+          warn.restore();
+        }
+      });
+    }
   });
 
   it("records platform `oracle` and the caller's kind", async () => {
     const { mod, calls } = load();
 
-    await mod.recordAnswerActivity({ answerMessageId: 1n, kind: "answer_failed" });
+    await mod.recordAnswerActivity({ ...DEPLOYMENT, answerMessageId: 1n, kind: "answer_failed" });
 
     expect(calls[0].args.platform).to.equal("oracle");
     expect(calls[0].args.kind).to.equal("answer_failed");
@@ -92,6 +162,7 @@ describe("answerActivity — oracle daily_activity writer", () => {
     const { mod, calls } = load();
 
     await mod.recordAnswerActivity({
+      ...DEPLOYMENT,
       answerMessageId: 457n,
       kind: "answer",
       userWallet: "0xUser",
@@ -117,7 +188,7 @@ describe("answerActivity — oracle daily_activity writer", () => {
 
     let threw = null;
     try {
-      await mod.recordAnswerActivity({ answerMessageId: 1n, kind: "answer" });
+      await mod.recordAnswerActivity({ ...DEPLOYMENT, answerMessageId: 1n, kind: "answer" });
     } catch (error) {
       threw = error;
     }
@@ -131,7 +202,7 @@ describe("answerActivity — oracle daily_activity writer", () => {
 
     let threw = null;
     try {
-      await mod.recordAnswerActivity({ answerMessageId: 1n, kind: "answer" });
+      await mod.recordAnswerActivity({ ...DEPLOYMENT, answerMessageId: 1n, kind: "answer" });
     } catch (error) {
       threw = error;
     }
@@ -146,7 +217,7 @@ describe("answerActivity — oracle daily_activity writer", () => {
     // (CU-86d412qun would make it a compile error instead).
     const { mod, calls } = load();
 
-    await mod.recordAnswerActivity({ answerMessageId: 1n, kind: "answr" });
+    await mod.recordAnswerActivity({ ...DEPLOYMENT, answerMessageId: 1n, kind: "answr" });
 
     expect(calls, "a mistyped kind must not reach the ledger").to.have.lengthOf(0);
   });

@@ -1802,6 +1802,12 @@ describe("aiAgentOracle", function () {
     // for a regeneration exactly as for a first answer, so wiring only handlePrompt would drop
     // every regeneration from the ledger while still charging for it.
 
+    // Every row is keyed by the deployment that answered, so each call names it.
+    const DEPLOYMENT = {
+      chainId: 84532n,
+      agentAddress: "0x000000000000000000000000000000000000C0dE",
+    };
+
     function loadWithSpy(extraStubs = {}) {
       const recordAnswerActivity = sinon.stub().resolves();
       const mod = withTestKeys(proxyquire("../src/aiAgentOracle", {
@@ -1809,11 +1815,10 @@ describe("aiAgentOracle", function () {
         ...extraStubs,
         "./answerActivity": { recordAnswerActivity },
       }), stubs["./ecies"]);
-      mod.initForTest(
-        extraStubs["./contractUtility"]
-          ? extraStubs["./contractUtility"].initializeOracle()
-          : stubs["./contractUtility"].initializeOracle(),
-      );
+      const components = extraStubs["./contractUtility"]
+        ? extraStubs["./contractUtility"].initializeOracle()
+        : stubs["./contractUtility"].initializeOracle();
+      mod.initForTest({ ...components, chainId: DEPLOYMENT.chainId });
       return { mod, recordAnswerActivity };
     }
 
@@ -1864,7 +1869,7 @@ describe("aiAgentOracle", function () {
         "./contractUtility": { initializeOracle: sinon.stub().returns(failing) },
         "./answerActivity": { recordAnswerActivity },
       }), stubs["./ecies"]);
-      mod.initForTest(failing);
+      mod.initForTest({ ...failing, chainId: DEPLOYMENT.chainId });
       return { mod, recordAnswerActivity };
     }
 
@@ -1882,6 +1887,7 @@ describe("aiAgentOracle", function () {
 
       expect(recordAnswerActivity.callCount, "exactly one row per answer").to.equal(1);
       expect(recordAnswerActivity.firstCall.args[0]).to.include({
+        ...DEPLOYMENT,
         kind: "answer",
         answerMessageId: 457,
         userWallet: "0xUser",
@@ -1905,6 +1911,7 @@ describe("aiAgentOracle", function () {
 
       expect(recordAnswerActivity.callCount).to.equal(1);
       expect(recordAnswerActivity.firstCall.args[0]).to.include({
+        ...DEPLOYMENT,
         kind: "answer",
         answerMessageId: 458,
       });
@@ -2114,6 +2121,7 @@ describe("aiAgentOracle", function () {
 
       expect(recordAnswerActivity.callCount).to.equal(1);
       expect(recordAnswerActivity.firstCall.args[0]).to.include({
+        ...DEPLOYMENT,
         kind: "answer_failed",
         answerMessageId: 457,
       });
@@ -2128,6 +2136,7 @@ describe("aiAgentOracle", function () {
 
       expect(recordAnswerActivity.callCount).to.equal(1);
       expect(recordAnswerActivity.firstCall.args[0]).to.include({
+        ...DEPLOYMENT,
         kind: "answer_failed",
         answerMessageId: 458,
       });
