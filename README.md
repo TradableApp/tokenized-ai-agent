@@ -295,6 +295,11 @@ bun run oasis:unlock rofl update --deployment base-mainnet --account oasis_mainn
 bun run rofl:deploy:base-mainnet
 ```
 
+The first Base mainnet deploy follows the runbook's
+[Base mainnet oracle, in order](docs/BASE_TESTNET_DEPLOY_RUNBOOK.md#base-mainnet-oracle-in-order),
+which adds the steps this list leaves out (Cloud SQL, settings, trust root, the stream name, the
+signer's funding and the hand-over).
+
 The `:mainnet` scripts without `base-` are the Sapphire community example's.
 
 ---

@@ -166,7 +166,7 @@ Two checks repeat this from outside, and are worth setting:
 
 A fresh pair is a new agent and escrow, deployed with `DEPLOY_MODE=fresh`. Do the steps in order,
 and do not go on from a step that did not check out. The scripts named below refuse out of order
-where they can; the rest of the order is this list. Steps 0, 4, 9a and 10 cover the fee token
+where they can; the rest of the order is this list. Steps 0, 4, 8a and 9a cover the fee token
 when it is SenseToken (from the `sense-contracts` repository); an ordinary token needs only its
 address and symbol in step 1. Whichever it is, the fee token must deliver exactly the amount
 transferred: the escrow accounts for the amount it asked for, so a token that takes a fee on
@@ -255,7 +255,7 @@ transfer or whose balances rebase is not supported.
    list-fee-token-exempt:base-testnet --check`, which only reads and fails while either is
    unlisted (run it again on run day). It passes an owner-treasury as exempt by ownership and says
    its listing by name cannot be read, so run the listing itself, not only `--check`, before the
-   token's ownership moves (step 10).
+   token's ownership moves (step 8a).
    On a test network the e2e runner pays its test accounts from a funding account of its own
    (`TESTNET_TREASURY_ADDRESS` in `sense-ai-e2e`), which the script does not list: unless it is the
    token's owner, the owner lists it too with `setTransferExempt(<funding account>, true)`. The
@@ -320,6 +320,12 @@ transfer or whose balances rebase is not supported.
    required (step 1), shown in step 2's plan and checked by the read-back. Change them with the
    escrow's setters only when they should differ from that. (Only a local network falls back to
    default fees.)
+   8a. **Hand ownership to the Safe**, once step 6 is done and before the dApp build is published
+   (step 9): after it, only the Safe can list on the token (if it owns it), change oracles or
+   fees. When the deploy wallet owns the fee token, first move the supply it still holds to the
+   treasury (listed by name in step 4): after the handover the old owner is no longer exempt and
+   can send only to a listed address. Then `transferOwnership(<Safe>)` from the owner and
+   `acceptOwnership()` from the Safe; the owner's exemption moves with it.
 9. **Point everything else at the new pair, in this order.** Every setting below changes with a
    fresh pair, whether or not the token changed.
    - **The subgraph first**, as a deployment of its own (its fee record is one per subgraph): in
@@ -353,7 +359,11 @@ transfer or whose balances rebase is not supported.
      visit on the new build starts a new local store and syncs the new pair's history; the old
      pair's conversations are not shown by it. A build also stops unless `VITE_CHAIN_ID` and
      `VITE_FEE_TOKEN` (exactly `SENSE` or `ABLE`) are set, and `VITE_PAYLOAD_MIRROR_URL` names the
-     network's payload mirror (§9) when one is used.
+     network's payload mirror (§9) when one is used. `VITE_CHAIN_RPC_URL` is the chain RPC every
+     open tab reads through: the dApp's live state poll (two `eth_call`s every 2 s per tab), its
+     fee token check and its oracle key check. On Base mainnet set it to a keyed endpoint, not the
+     public one. The URL is in the published bundle, so use a key the provider limits to the
+     site's domain where it offers that.
      Two things come before the build is published. The oracle has published its encryption key
      on the new agent (`oracleEncryptionKey()` on the agent is not empty; it publishes at start,
      once its own address holds the oracle role, §1.1): the dApp reads that key from the chain
@@ -374,7 +384,18 @@ transfer or whose balances rebase is not supported.
      production project and compare them with the commit's `firestore.rules`: every difference
      is then published, the ones that have nothing to do with SenseAI included, and each must be
      one that is meant. Record the commit with the deploy. Read
-     the deployed rules back before publishing a build.
+     the deployed rules back before publishing a build. The build also calls two functions of
+     that repository that are not among those two targets, `getRequestIP` and `fireSendGridEmail`
+     (the feedback and support forms): check that both are live on the build's project (on
+     mainnet, `--project prod`) before publishing.
+     On Base mainnet, prompts stay closed until the published site has been checked. A new agent
+     has no switch document, which the dApp reads as open, so before the build is published the
+     owner closes the new agent's switch with the harness repository's script, in `sense-ai-e2e`:
+     `scripts/prompts-switch.sh close --project <production Firebase project id> --chain 8453 --agent <new agent> --reason maintenance --yes`.
+     Then the owner publishes the build, runs `scripts/testnet/verify-stack.sh --network mainnet`
+     there (its `docs/MAINNET_CHECK.md` says what it reads) and goes on only when it exits 0; and
+     only then opens the switch (`scripts/prompts-switch.sh open` with the same `--project`,
+     `--chain` and `--agent`, and `--yes`).
    - **The testnet faucet** (test networks only): `requestTestTokens` in the `Tradable`
      repository's functions, deployed to the sandbox project only, sends the token its functions
      environment names in `ABLE_TOKEN_ADDRESS`. Set that to the new token, fund the faucet wallet
@@ -390,12 +411,6 @@ transfer or whose balances rebase is not supported.
    listed, sends it to the wallets that will pay, one at a time or in one batch from the Safe. A
    wallet can pay only a listed address or the owner (the escrow, the treasury); it cannot send
    to another wallet.
-10. **Hand ownership to the Safe last**, once step 6 is done: after it, only the Safe can list on
-    the token (if it owns it), change oracles or fees. When the deploy wallet owns the fee token,
-    first move the supply it still holds to the treasury (listed by name in step 4): after the
-    handover the old owner is no longer exempt and can send only to a listed address. Then
-    `transferOwnership(<Safe>)` from the owner and `acceptOwnership()` from the Safe; the owner's
-    exemption moves with it.
 
 **Exempt-list rules.** On a token that keeps a list, a transfer passes when either end is listed.
 List the escrow and the treasury by name, the treasury even when it is the token's owner: the
@@ -769,6 +784,11 @@ the oracle's ECIES public key are **required** by name on every network
 one. Take the key from the oracle's `[OracleKeys] … encryptionKey=` start-up line (a stale key
 means prompts land on-chain and are never answered). `SMOKE_ENV=base-mainnet`
 (`bun run smoke:base-mainnet`) switches to the mainnet RPC/chainId and requires the same four.
+The `base-mainnet` table's RPC is the public `https://mainnet.base.org`, which refuses
+`eth_getLogs`, so the answer wait (step 6 below) never sees the answer there: the smoke times out
+and `answerTxHash`, which §1.2 step 6 needs, stays empty. On Base mainnet set `SMOKE_RPC_URL` to a
+keyed provider that serves `eth_getLogs`, and `SMOKE_LOGS_BLOCK_RANGE` to that provider's block
+range for one log request when it allows more than the default of 10.
 
 **Modes (run-day extensions):**
 
@@ -1266,9 +1286,14 @@ process answers nothing, submits nothing and changes nothing in the database; it
 after the first refusal it raises `CRITICAL: Another session holds this oracle's process lock`, and
 again every hour while it waits. It sends no heartbeat. When the session that holds the lock ends,
 the waiting process takes the lock at its next ask, logs `[ProcessLock] Holding the lock … after
-waiting N s` and, if it had alerted, sends `RESOLVED: This oracle now answers for this agent`. If no
-second machine should be running, stop the one that should not (`oasis rofl machine stop` for that
-deployment, never `release` on the core mainnet machine).
+waiting N s` and, if it had alerted, sends `RESOLVED: This oracle now answers for this agent`.
+A process that waits answers nothing, so a second machine is not an emergency: decide which machine
+is to answer. To have the waiting one answer instead, end the holder's session
+(`pg_terminate_backend`, below). Do not use `oasis rofl machine stop` on a machine you will need
+again: on a testnet machine it terminated the machine (see Lessons learned), and how it behaves on
+a mainnet machine has not been measured. Give up a machine that way only on the owner's word,
+knowing its lease is lost, and never
+the core mainnet machine. Never `oasis rofl machine release`.
 
 To see who holds it:
 
@@ -1671,7 +1696,8 @@ target the `base-mainnet` app. Rules that fell out of doing it:
   Note the lease expiry from `oasis rofl machine show` (paid-until) and top up before it lapses.
 - Switch-over for the real mainnet: re-run `rofl:init:cloud-sql:base-mainnet` and
   `rofl:set:base-mainnet` WITHOUT the override so the deployment picks up the production GCP
-  project (`<gcp-project-id>`).
+  project (`<gcp-project-id>`). The whole procedure, in order, is "Base mainnet oracle, in
+  order" below.
   The oracle's keys need no setting: the ROFL key service makes them with the chain id and the
   agent address in their key ids (`oracle/src/oracleKeys.js`), so the mainnet pair gets its own
   signer and encryption key.
@@ -1684,6 +1710,9 @@ signer needs the oracle role (§1.2 step 6), it publishes its own key on the age
 needs a build with the new `VITE_ORACLE_PUBLIC_KEY`.
 
 #### A fresh pair on the `base-mainnet` app, in order
+
+This is the Base Sepolia procedure: it pushes the Base Sepolia settings to the `base-mainnet`
+app. For a Base mainnet pair follow "Base mainnet oracle, in order" below instead.
 
 All from the repo root. The pair itself is deployed and listed first (§1.2 steps 0 to 4). If
 the app still serves an old pair, close and drain that pair first (see "Moving prompts to a new
@@ -1738,8 +1767,8 @@ agent and escrow" under Lessons learned).
     `encryptionKey=`, fund the signer with Base Sepolia ETH, then §1.2 step 6: grant the role,
     see the key published on the agent, send the first prompt (message id 0) and retire the
     deploy wallet. Commit the `rofl.yaml` write-back on a manifest branch. Then go on with §1.2
-    steps 7 to 10: the subgraph synced, then the functions and rules and the dApp build (step 9),
-    the token distributed (9a), and ownership to the Safe last (10).
+    steps 7 to 9a: ownership to the Safe (8a), then the subgraph synced, the functions and rules
+    and the dApp build (step 9), and the token distributed (9a).
 
 
 `compose.base-mainnet.yaml` names its image by tag alone (no mainnet image has been pushed;
@@ -1756,7 +1785,113 @@ To unblock it when Base mainnet contracts exist: fill the real addresses into
 `compose.base-mainnet.yaml`: that file is regenerated), run `bun run release:base-mainnet`
 (builds, pushes and pins the image), then `bun run rofl:set:base-mainnet`, then
 `bun run rofl:build:base-mainnet`. The preflight failure message names
-both the file and the command.
+both the file and the command. In the same file, above the delimiter, set `BASE_MAINNET_RPC` to a
+keyed provider that serves `eth_getLogs`, and below the delimiter set `EVENT_BATCH_SIZE` to no more than that
+provider's block range for one log request: the oracle reads every event with log requests, and
+the public `https://mainnet.base.org`, which the committed mainnet compose names, refuses them.
+After `rofl:set:base-mainnet`, check that `compose.base-mainnet.yaml` injects `BASE_MAINNET_RPC`
+as `${BASE_MAINNET_RPC:-}` and no longer writes it as a plaintext value. The whole procedure, in
+order, is the next section.
+
+### Base mainnet oracle, in order
+
+The oracle's part of a Base mainnet launch, on the `base-mainnet` app, all from the repo root. The
+pair is deployed and listed first (§1.2 steps 0 to 4). Every script here is a `*:base-mainnet`
+one, which reads `oracle/.env.oracle.base-mainnet` and `compose.base-mainnet.yaml`; never a
+`*:sepolia-on-mainnet` one, which pushes the Base Sepolia settings.
+
+**Switching the `base-mainnet` app to the mainnet settings ends the Base Sepolia oracle served
+from that app.** The app serves one set of settings at a time, and the Base Sepolia pair cannot
+move to the `base-testnet` app (another app gives another signer and another key, above). Any
+Base Sepolia run still owed is done before step 1.
+
+Steps that rent, top up, update, deploy or restart a machine, spend funds or use the deploy
+wallet are marked **only on the owner's word**.
+
+1. **Close the Base Sepolia pair.** Close its prompts switch (chain 84532, its agent) with the
+   switch script in `sense-ai-e2e` and wait until every prompt on it is answered, cancelled or
+   refunded, as in "Moving prompts to a new agent and escrow" under Lessons learned. Gate: the
+   script's `status` says closed, and that section's wait is over.
+2. **Cloud SQL.** `bun run rofl:init:cloud-sql:base-mainnet`, with `gcloud` signed in to the
+   production project and no `ROFL_DEPLOYMENT` set. It mints the client certificate
+   `rofl-oracle-base-mainnet` on the production instance, pushes it to the `base-mainnet`
+   deployment and stamps `POSTGRES_HOST` above the delimiter of `oracle/.env.oracle.base-mainnet`,
+   as A.2 does for testnet. Gate: it ends with no error. If it says the certificate already
+   exists, it pushed nothing for it: follow the recovery note at the top of
+   `scripts/rofl-init-cloud-sql.sh`.
+3. **Rotate the credentials**: the database password through Terraform in the production
+   environment and the model key `GOOGLE_GENERATIVE_AI_API_KEY`, as step 2 of "A fresh pair on the
+   `base-mainnet` app" and the pre-flight list say. The new values reach this oracle with steps 7
+   and 9.
+4. **Settings**, in `oracle/.env.oracle.base-mainnet` only (never `compose.base-mainnet.yaml`,
+   which `rofl:set` regenerates). This file is read before the shared `oracle/.env.oracle` and
+   each key is taken once, so a key set here wins and a key left out here comes from the shared
+   file.
+   - Below the delimiter: `AI_AGENT_CONTRACT_ADDRESS`, `AI_AGENT_ESCROW_CONTRACT_ADDRESS` and
+     `TOKEN_CONTRACT_ADDRESS` of the new pair.
+   - Above the delimiter: `BASE_MAINNET_RPC`, a keyed provider that serves `eth_getLogs`. The
+     public `https://mainnet.base.org` refuses them, and the oracle reads every event that way.
+     The URL carries a key, so it is a secret, never a plaintext value.
+   - Below the delimiter: `EVENT_BATCH_SIZE`, no more than that provider's block range for one
+     log request (the committed mainnet compose carries 2000, the oracle's default).
+   - `STORAGE_PROVIDER`, as the pre-flight list says.
+   - No `PUBLIC_KEY` and no `PRIVATE_KEY` line: the oracle's keys come from the ROFL key service.
+5. **Trust root.** `oasis rofl trust-root --network mainnet --paratime sapphire`, then `height`
+   and `hash` under `deployments.base-mainnet.trust_root` in `rofl.yaml`.
+6. **Image.** `bun run release:base-mainnet` (signed in to the registry, as A.4). It asks for a
+   version, refuses uncommitted changes in what the image copies, builds and pushes the image and
+   pins its digest in `compose.base-mainnet.yaml`. Gate: the compose's `image:` line names the
+   image by digest. Commit the version bump and the pinned compose.
+7. **`bun run rofl:set:base-mainnet`.** It pushes the secrets to the `base-mainnet` deployment,
+   removes the ones the env files no longer list, and regenerates the compose. Gate:
+   `compose.base-mainnet.yaml` injects `BASE_MAINNET_RPC` as `${BASE_MAINNET_RPC:-}` and no longer
+   writes it as a plaintext value, its `EVENT_BATCH_SIZE` is the value of step 4, and `rofl.yaml`
+   lists no `PRIVATE_KEY` secret under `base-mainnet`.
+8. **Bundle.** `bun run rofl:build:base-mainnet`. Gate: the preflight passes and a bundle is
+   written; the trust root of step 5 is still in `rofl.yaml`; the storage check of the pre-flight
+   list holds.
+9. **Update, only on the owner's word.**
+   `bun run oasis:unlock rofl update --deployment base-mainnet --account oasis_mainnet --gas-limit 200000`
+   (or `bun run rofl:update:base-mainnet`, which runs step 7 again first). This step and the
+   next move the app to the mainnet settings. Gate: `rofl.yaml` lists the four Postgres secrets
+   under `base-mainnet` (`POSTGRES_CLIENT_CERT`, `POSTGRES_CLIENT_KEY`, `POSTGRES_PASSWORD`,
+   `POSTGRES_SERVER_CA_CERT`). Commit `rofl.yaml` on a manifest branch.
+10. **Machine, only on the owner's word.** `bun run rofl:deploy:base-mainnet`. With
+    `deployments.base-mainnet.machines.default.id` set it reuses that machine (gas only, no new
+    rental); with no `machines:` block it rents a new one (medium offer, `--term hour`). Drop the
+    block only when the last lease has lapsed. Gate:
+    `oasis rofl machine show --deployment base-mainnet` reports `accepted`, no
+    `net.oasis.error`, and the paid-until time. Commit the write-back. Top up (only on the owner's
+    word) only once the machine is `accepted`, as step 9 of "A fresh pair on the `base-mainnet`
+    app" says.
+11. **Stream name.** Read the A record's address and the `oasis-rofl-verification=…` TXT value for
+    `stream.senseai.tradable.app` from `machine show` under `Proxy`. The owner publishes both at
+    the DNS host's shortest TTL; check that public resolvers answer with the new values and wait
+    one more TTL (§5.1 and Lessons learned). Then restart the machine once, only on the owner's
+    word:
+    `bun run oasis:unlock rofl machine restart --deployment base-mainnet --account oasis_mainnet`.
+    Gate:
+    `https://stream.senseai.tradable.app/health` answers 200.
+12. **Boot.** `bun run logs:base-mainnet` and read the §5 lines for chain 8453: the
+    `[entrypoint]` line (§5.2), `[OracleKeys] mode=rofl app=… signer=… encryptionKey=…`,
+    `[ProcessLock] Holding the lock for chain 8453 …`,
+    `[Stream] Serving live reasoning on port 8787.` and
+    `Oracle is running and listening for new events from block …`. Gate: the last
+    `✓ Polled <from> to <to>` line is within about 50 blocks of the chain head. Note `signer=`
+    and `encryptionKey=`.
+13. **Fund the signer, only on the owner's word**, with Base ETH for answer gas. Gate: the
+    balance shows on a block explorer.
+14. **Hand-over, only on the owner's word** (it uses the deploy wallet): §1.2 step 6 with the
+    mainnet commands. `DEPLOY_MAINNET_CONFIRMED=1 bun run authorize-oracle:base-mainnet grant`;
+    the smoke from `oracle/` (`bun run smoke:base-mainnet`, with `SMOKE_RPC_URL` set as §6 says);
+    `DEPLOY_MAINNET_CONFIRMED=1 bun run authorize-oracle:base-mainnet retire-deployer`; then empty
+    `ORACLE_ADDRESS` and `ANSWER_TX_HASH` in `.env.base-mainnet`. Gate: the oracle logs
+    `[OracleKey] Published the encryption key on …` once its address holds the role,
+    `oracleEncryptionKey()` on the agent is the `encryptionKey=` of step 12, `isOracle(<signer>)`
+    is true and `isOracle(<deploy wallet>)` is false.
+15. **The rest of the pair.** §1.2 steps 7 to 9a: ownership to the Safe (8a) before the dApp
+    build is published, and prompts kept closed on the new agent until the published site has
+    been checked (step 9).
 
 ## Lessons learned — Base Sepolia full-stack verification
 
@@ -1890,7 +2025,7 @@ token refuses (nothing is taken, nothing is sent).
 - [ ] **The wallet provider's client id is restricted to the app's domains.** In the thirdweb dashboard, the client id the mainnet build uses lists only the mainnet site (and no wildcard). An in-app wallet signs the session message with no prompt, so this restriction is what keeps that signature, which is the key to the user's history, to the app's own pages. Check it again whenever a domain is added.
 - [ ] **App Check is set up on the production Firebase project.** The answer-rating callable refuses a request with no valid App Check token, so before the mainnet build is published: the dApp's web app is registered for App Check on the production project with a reCAPTCHA Enterprise key, that key lists the mainnet site's domain, and the mainnet build sets `VITE_RECAPTCHA_SITE_KEY` to it (left blank, the build only warns and App Check is off, and every rating is refused). If App Check is enforced for Firestore on that project, the prompts switch read needs the same token: open the published site once and confirm that a rating saves and that the switch document is read.
 - [ ] **Storage mode is chosen on purpose.** `STORAGE_PROVIDER=autonomys-only` in the mainnet env file (below the delimiter) for a deployment that writes and reads Autonomys alone; left unset, the oracle also uses Irys and needs a funded `IRYS_PAYMENT_PRIVATE_KEY`. The start-up line says which mode is in force.
-- [ ] **Order of the first deploy:** contracts, the oracle (its key published on the agent), the subgraph synced to the head, the Firebase functions and rules (from one named commit of the `Tradable` repository's `dev` branch, `--project prod`, the SenseAI callable and the rules only, after comparing the rules released on production with that commit's file as §1.2 says; read the deployed rules back before publishing a build), then the dApp build (§1.2 step 9).
+- [ ] **Order of the first deploy:** contracts, the oracle (its key published on the agent), ownership to the Safe (§1.2 step 8a), the subgraph synced to the head, the Firebase functions and rules (from one named commit of the `Tradable` repository's `dev` branch, `--project prod`, the SenseAI callable and the rules only, after comparing the rules released on production with that commit's file as §1.2 says; read the deployed rules back before publishing a build), then the dApp build (§1.2 step 9).
 - [ ] **Credentials rotated before the launch**, each new value put in only through its env file or secret store and the sync script, never on a command line: the four X API values of the social agent (`sense-ai-core`: `TWITTER_API_KEY`, `TWITTER_API_SECRET_KEY`, `TWITTER_ACCESS_TOKEN`, `TWITTER_ACCESS_TOKEN_SECRET`) and the operator's ClickUp token (`CLICKUP_API_TOKEN`). The mainnet oracle's model key is rotated the same way (a new key in its env file, then the sync script). Its database password is Terraform's and its own (user `senseai_oracle`, secret `SENSE_AI_ORACLE_SQL_PASSWORD`, §12): rotate it through Terraform in the production environment (a pull request that replaces `random_password.sense_ai_oracle`, applied by the pipeline), never by hand on the user, then in the same window run `rofl:set` and `rofl update` and restart the oracle, as in step 2 of "A fresh pair on the `base-mainnet` app". `sense-ai-core`'s password (`random_password.sense_ai_app`) is rotated the same way for its own deployments.
 - [ ] **Refresh the Sapphire-mainnet trust root** (mainnet counterpart of A.1; read-only, no passphrase):
   `oasis rofl trust-root --network mainnet --paratime sapphire` → set `height` + `hash` under
@@ -1901,6 +2036,8 @@ token refuses (nothing is taken, nothing is sent).
 - [ ] No stale `machines:` id for the target deployment.
 - [ ] Agent **and** escrow implementations verified on Sourcify as well as Basescan.
 - [ ] Dedicated RPC endpoint configured for the admin script; rehearse forward + confirm phases against the mainnet Safe with dust values first.
+- [ ] **The oracle's RPC serves logs.** In `oracle/.env.oracle.base-mainnet`, above the delimiter, `BASE_MAINNET_RPC` is a keyed provider that serves `eth_getLogs`, and below the delimiter `EVENT_BATCH_SIZE` is no more than that provider's block range for one log request. The public `https://mainnet.base.org` refuses `eth_getLogs`. After `rofl:set:base-mainnet`, `compose.base-mainnet.yaml` injects `BASE_MAINNET_RPC` as `${BASE_MAINNET_RPC:-}` and does not write it as a plaintext value ("Base mainnet oracle, in order", steps 4 and 7).
+- [ ] **Prompts stay closed until the site is checked:** the new agent's prompts switch is closed before the mainnet build is published and opened only after the stack check passes (§1.2 step 9).
 - [ ] `rehearsal-state/` holds the only record of a rehearsal's baseline until the confirm phase passes. It is git-ignored, so `git clean -fdX` and `git clean -fdx` both remove it (without `-d`, neither touches the folder): do not run either in this checkout while a rehearsal is unconfirmed, and copy the snapshot somewhere safe before any cleanup.
 - [ ] Treat `rehearsal-state/` as you treat the script: the next run restores whatever baseline the file holds, as owner, without asking. The script keeps it to the running user (folder 0700, file 0600); do not edit it by hand, and never take one from someone else. Run one rehearsal at a time, from one machine.
 - [ ] Before the ownership handover, the oracle role is moved to the oracle's own address and the deploy wallet's removed, in the order in §1.1 (never the removal first).
@@ -1914,7 +2051,7 @@ token refuses (nothing is taken, nothing is sent).
 - Cert name `rofl-oracle-base-testnet` — never reuse the social `rofl-<env>` on the shared instance.
 - Commit `rofl.yaml` + ALL compose files (`compose.yaml` and the per-env ones). Only the `.orc` is gitignored. `rofl:build:<env>` now runs `scripts/rofl-preflight.sh` first, so a compose carrying placeholder or quoted values, or naming an image without its digest, cannot be bundled.
 - An image is bundled by digest only. After every push the compose file's `image:` line changes (`image:push:<env>` pins it; `bun run image:pin:<env>` re-pins); commit it. A `rofl:build` without a new push bundles the digest already in the file, whatever the tag points at now.
-- ROFL deploy = `build → update → deploy`, never `restart`/`release`. **Never `oasis rofl machine release`.**
+- ROFL deploy = `build → update → deploy`. A `machine restart` does not ship a change; it is the step that makes the proxy read the stream's DNS records (§5.1). **Never `oasis rofl machine release`.**
 - The oracle's own address (made by the ROFL key service, printed at start-up as `signer=`; not the deploy wallet) needs Base Sepolia ETH for **every answer** — if it runs dry, prompts submit but never get answered (smoke times out → exit 1).
 - The oracle's own address must hold the oracle role on the agent: removing the deploy wallet's role before granting the signer's leaves prompts paid and unanswered until the signer is granted it. Follow §1.1.
 - Moving the oracle to a new agent and escrow before the old pair has drained leaves prompts paid and unanswered until their one-hour refund: close the old pair with the prompts switch and wait first (see "Moving prompts to a new agent and escrow").
