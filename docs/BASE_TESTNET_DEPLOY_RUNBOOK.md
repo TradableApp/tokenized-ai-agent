@@ -1618,12 +1618,26 @@ ALTER ROLE senseai CREATEROLE CREATEDB;
 
 The undo makes core's role an administrator of the oracle's roles again, so the proofs fail until 4a
 and 4b are run again. The database `senseai` stays owned by core's role: that takes nothing from
-anyone.
+anyone. Both statements were tried on a Cloud SQL instance after this step, as `postgres`, in a
+transaction that was rolled back: inside it core's role administered the oracle's login again.
 
-After this step a new extension or a new role on the instance is an administrator's step, done as
-`postgres`: core's role can no longer do it. Core's `CREATE EXTENSION IF NOT EXISTS` still passes
-for an extension that is already installed. A user created again through the Cloud SQL API without
-database roles is put back into `cloudsqlsuperuser`, so run the proofs again after any such change.
+After this step a new role on the instance is an administrator's step, done as `postgres`: core's
+role can no longer create one. Extensions in `senseai`, as measured on a Cloud SQL PostgreSQL 16
+instance after this step (each in a transaction that was rolled back):
+
+- Core's `CREATE EXTENSION IF NOT EXISTS` passes for an extension that is already installed.
+- Core's role owns its database, so it can still create a trusted extension that is not installed
+  (`hstore` was the one tried). It is refused one that is not trusted (`pg_stat_statements`:
+  "Must be superuser to create this extension"); `pg_available_extension_versions` says which are
+  trusted, and on Cloud SQL `vector` is not.
+- `postgres` creates either kind, though it holds no CREATE on the database.
+- `ALTER EXTENSION vector UPDATE` is refused to both: to core's role, which owns the extension
+  ("Must be superuser to update this extension"), and to `postgres`, which does not own it. Not
+  tried: the update by core's role with this step undone, or by `postgres` as a member of `senseai`.
+  Try either in a transaction first, and run the proofs after.
+
+A user created again through the Cloud SQL API without database roles is put back into
+`cloudsqlsuperuser`, so run the proofs again after any such change.
 
 **Roll-out on the Base Sepolia instance** (the `local` Terraform environment; the oracle runs on
 the `base-mainnet` app through the `sepolia-on-mainnet` scripts):
@@ -1644,7 +1658,9 @@ the `base-mainnet` app through the `sepolia-on-mainnet` scripts):
 5. Step 4, then the proofs below.
 6. Rotate `sense-ai-core`'s password: until the cut-over the oracle's ROFL secrets held it. Through
    Terraform (`random_password.sense_ai_app` replaced in `environments/local`), then core's own
-   `rofl:set` and a restart of the same core machine.
+   `rofl:set` and a restart of the same core machine. Then the proofs for core's role once more:
+   the rotation updates the user through the Cloud SQL API, and whether such an update leaves the
+   role's memberships alone has not been measured.
 
 **Roll-out on the production instance:** step 0 and step 1 before the Infrastructure change is
 promoted to the `prod` branch (the pipeline's apply fails while the group is missing); the
