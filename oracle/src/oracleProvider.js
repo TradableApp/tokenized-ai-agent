@@ -34,7 +34,9 @@ class OracleProvider extends ethers.JsonRpcProvider {
         const receipt = await this.getTransactionReceipt(hash);
         if (!receipt) return;
 
-        // Read here, so that the listener's own call has nothing left to ask the provider.
+        // Read here, so that the listener's own call has nothing left to ask the provider. The
+        // receipt the wait resolves with keeps this count: it is the depth at this read, not a
+        // live one, so code that needs the depth later reads the block number itself.
         const confirmations = await receipt.confirmations();
         receipt.confirmations = async () => confirmations;
         await this.emit(hash, receipt);

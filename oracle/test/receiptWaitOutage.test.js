@@ -61,7 +61,8 @@ async function startChain() {
       const answers = calls.map(({ id, method, params }) => ({
         jsonrpc: "2.0",
         id,
-        ...(results[method]
+        // An own method of the table only: the name comes from the request.
+        ...(Object.hasOwn(results, method)
           ? { result: results[method](params) }
           : { error: { code: -32601, message: `the test chain has no ${method}` } }),
       }));
