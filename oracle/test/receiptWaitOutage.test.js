@@ -10,6 +10,7 @@ const sinon = require("sinon");
 const SIGNING_KEY = "0x" + "11".repeat(32);
 const ADDRESS = new ethers.Wallet(SIGNING_KEY).address;
 const BLOCK_HASH = "0x" + "aa".repeat(32);
+const MINED_AT = 100;
 const POLL_MS = 100;
 // Longer than the 250 ms for which ethers answers a repeated read from its own cache.
 const SLOW_MS = 350;
@@ -18,24 +19,31 @@ const hex = (value) => "0x" + value.toString(16);
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /**
- * A JSON-RPC endpoint on this machine whose chain moves one block per 50 ms. `refuses(methods)` is
- * asked for each HTTP request (ethers puts several calls in one) and answers whether it gets a 503.
+ * A JSON-RPC endpoint on this machine whose chain moves one block per 50 ms, unless a test gives its
+ * own `head`. `refuses(methods)` is asked for each HTTP request (ethers puts several calls in one)
+ * and answers whether it gets a 503. `status` is what the transaction's receipt says once mined.
  */
 async function startChain() {
-  const chain = { sent: null, mined: false, delays: {}, refuses: () => false };
   const startedAt = Date.now();
-  const head = () => 100 + Math.floor((Date.now() - startedAt) / 50);
+  const chain = {
+    sent: null,
+    mined: false,
+    status: "0x1",
+    delays: {},
+    refuses: () => false,
+    head: () => MINED_AT + Math.floor((Date.now() - startedAt) / 50),
+  };
 
   const results = {
     eth_chainId: () => hex(84532),
-    eth_blockNumber: () => hex(head()),
+    eth_blockNumber: () => hex(chain.head()),
     // Below the nonce sent (1), so the wait does not look for a transaction that replaced it.
     eth_getTransactionCount: () => "0x0",
     eth_sendRawTransaction: ([raw]) => {
       chain.sent = ethers.Transaction.from(raw);
       return chain.sent.hash;
     },
-    eth_getTransactionReceipt: () => (chain.mined ? receiptOf(chain.sent) : null),
+    eth_getTransactionReceipt: () => (chain.mined ? receiptOf(chain.sent, chain.status) : null),
   };
 
   const server = http.createServer((req, res) => {
@@ -73,12 +81,12 @@ async function startChain() {
   return chain;
 }
 
-function receiptOf(tx) {
+function receiptOf(tx, status) {
   return {
     transactionHash: tx.hash,
     transactionIndex: "0x0",
     blockHash: BLOCK_HASH,
-    blockNumber: hex(100),
+    blockNumber: hex(MINED_AT),
     from: ADDRESS,
     to: ADDRESS,
     cumulativeGasUsed: "0x5208",
@@ -87,7 +95,7 @@ function receiptOf(tx) {
     contractAddress: null,
     logs: [],
     logsBloom: "0x" + "00".repeat(256),
-    status: "0x1",
+    status,
     type: "0x2",
   };
 }
@@ -119,6 +127,9 @@ describe("waiting for a receipt while the provider refuses requests", () => {
   };
 
   beforeEach(async () => {
+    provider = undefined;
+    chain = undefined;
+    othersListeners = undefined;
     chain = await startChain();
     unhandled = [];
     // The test runner's own listener would end the test before it could say what happened.
@@ -132,11 +143,15 @@ describe("waiting for a receipt while the provider refuses requests", () => {
   });
 
   afterEach(async () => {
-    provider.destroy();
-    await chain.close();
-    warn.restore();
-    process.removeListener("unhandledRejection", note);
-    othersListeners.forEach((listener) => process.on("unhandledRejection", listener));
+    // A set-up that stopped part way leaves some of these unset; what was started is still ended.
+    try {
+      provider?.destroy();
+    } finally {
+      warn?.restore();
+      process.removeListener("unhandledRejection", note);
+      othersListeners?.forEach((listener) => process.on("unhandledRejection", listener));
+      await chain?.close();
+    }
   });
 
   function send() {
@@ -215,14 +230,88 @@ describe("waiting for a receipt while the provider refuses requests", () => {
     expect(unhandled).to.deep.equal([]);
   });
 
+  /** What a wait ends in when it is expected to fail. */
+  const failureOf = (wait) =>
+    wait.then(
+      () => null,
+      (reason) => reason,
+    );
+
+  it("rejects with ethers' CALL_EXCEPTION when the receipt read on a later block says reverted", async () => {
+    const tx = await send();
+    chain.status = "0x0";
+    // Not mined at the wait's own read, so the receipt comes through the subscription.
+    chain.onAnswered = (answers, methods) => {
+      if (methods.includes("eth_getTransactionReceipt")) chain.mined = true;
+    };
+
+    const error = await failureOf(tx.wait(1, 4000));
+    await pause(20);
+
+    expect(error?.code).to.equal("CALL_EXCEPTION");
+    expect(error.receipt.hash).to.equal(tx.hash);
+    expect(unhandled).to.deep.equal([]);
+  });
+
+  it("rejects with CALL_EXCEPTION when a read is refused and the next one says reverted", async () => {
+    const tx = await send();
+    chain.status = "0x0";
+    chain.delays = { eth_getTransactionCount: SLOW_MS };
+    refuseReceiptReads(2);
+
+    const error = await failureOf(tx.wait(1, 4000));
+    await pause(20);
+
+    expect(error?.code).to.equal("CALL_EXCEPTION");
+    expect(error.receipt.hash).to.equal(tx.hash);
+    expect(unhandled).to.deep.equal([]);
+  });
+
+  it("waits for the depth asked for, past a refused read of the confirmations", async () => {
+    // Every block poll and every read of the confirmations is a request of its own: the receipt is
+    // slower than ethers' cache, and the next poll comes later than the cache after that.
+    provider.pollingInterval = 2 * SLOW_MS;
+    const tx = await send();
+    chain.delays = { eth_getTransactionReceipt: SLOW_MS };
+    // The chain gains one block after each read of the confirmations, the refused one included.
+    let head = MINED_AT;
+    chain.head = () => head;
+    let isDepthReadNext = false;
+    const depths = [];
+    chain.onAnswered = (answers, methods) => {
+      const at = methods.indexOf("eth_getTransactionReceipt");
+      if (at === -1) return;
+      isDepthReadNext = Boolean(answers[at].result);
+      chain.mined = true;
+    };
+    chain.refuses = (methods) => {
+      if (!isDepthReadNext || !methods.includes("eth_blockNumber")) return false;
+      isDepthReadNext = false;
+      const depth = head - MINED_AT + 1;
+      const isRefused = depths.length === 1;
+      depths.push(isRefused ? "refused" : depth);
+      // Once this request's answer is made up.
+      setImmediate(() => (head += 1));
+      return isRefused;
+    };
+
+    const receipt = await tx.wait(4, 8000);
+    await pause(20);
+
+    expect(depths).to.deep.equal([1, "refused", 3, 4]);
+    expect(receipt.hash).to.equal(tx.hash);
+    expect(unhandled).to.deep.equal([]);
+  }).timeout(10000);
+
   it("leaves a refusal of the polling loop's own request to the polling loop", async () => {
     const tx = await send();
     let reads = 0;
     let isOut = false;
+    let outage;
     chain.refuses = (methods) => {
       if (methods.includes("eth_getTransactionReceipt") && ++reads === 2) {
         isOut = true;
-        setTimeout(() => {
+        outage = setTimeout(() => {
           isOut = false;
           chain.mined = true;
         }, 300);
@@ -238,9 +327,14 @@ describe("waiting for a receipt while the provider refuses requests", () => {
       }
     })();
 
-    const receipt = await tx.wait(1, 4000);
-    isPolling = false;
-    await polling;
+    let receipt;
+    try {
+      receipt = await tx.wait(1, 4000);
+    } finally {
+      isPolling = false;
+      clearTimeout(outage);
+      await polling;
+    }
 
     expect(receipt.hash).to.equal(tx.hash);
     expect(pollErrors).to.include("SERVER_ERROR");
@@ -251,10 +345,7 @@ describe("waiting for a receipt while the provider refuses requests", () => {
     const tx = await send();
     refuseReceiptReads(2, Infinity);
 
-    const error = await tx.wait(1, 600).then(
-      () => null,
-      (reason) => reason,
-    );
+    const error = await failureOf(tx.wait(1, 600));
     await pause(20);
 
     expect(error?.code).to.equal("TIMEOUT");
