@@ -597,11 +597,13 @@ ciphertext only.
   Create both (the owner does this; a short TTL on testnet, where machines are replaced often),
   then wait for them to resolve before the checks below. A new or replaced machine prints its
   own values, so the records are set again at each machine change; the dApp is not rebuilt.
-  Not measured yet, to record here on the first run: whether a new machine prints a new TXT
-  value as well as a new address, how long the proxy takes to serve the name once the records
-  resolve, and whether the certificate for the name is issued again for each machine (a public
-  certificate authority limits how many it issues for one name in a week, which would bound how
-  often a testnet machine can be replaced under this name).
+  Measured: a new machine prints a new TXT value every time, and a new address whenever it lands
+  on another node of the provider (2026-12-23: both changed), so read and publish both. After the
+  one restart that follows the DNS change, the proxy's mapping line for the name came 34 s after
+  the runtime started and the name answered with a valid certificate within two minutes of that
+  start. A certificate is issued again for a new machine (2026-12-23: the one served began its
+  validity that day), and a public certificate authority limits how many it issues for one name in
+  a week, which bounds how often a testnet machine can be replaced under this name.
 
   Measured on the first run with the name (2026-12-06, a mainnet medium machine): **the proxy
   reads the name's records when the machine boots, not afterwards.** The machine booted before
@@ -1993,7 +1995,9 @@ wallet are marked **only on the owner's word**.
    next move the app to the mainnet settings. Gate: `rofl.yaml` lists the four Postgres secrets
    under `base-mainnet` (`POSTGRES_CLIENT_CERT`, `POSTGRES_CLIENT_KEY`, `POSTGRES_PASSWORD`,
    `POSTGRES_SERVER_CA_CERT`). Commit `rofl.yaml` on a manifest branch.
-10. **Machine, only on the owner's word.** `bun run rofl:deploy:base-mainnet`. With
+10. **Machine, only on the owner's word.** First `oasis rofl push --deployment base-mainnet`
+    until it prints the OCI reference (no passphrase, no funds; Lessons learned says what a slow
+    link does to it). Then `bun run rofl:deploy:base-mainnet`. With
     `deployments.base-mainnet.machines.default.id` set it reuses that machine (gas only, no new
     rental); with no `machines:` block it rents a new one (medium offer, `--term hour`). Drop the
     block only when the last lease has lapsed. Gate:
@@ -2061,6 +2065,9 @@ mainnet run can check for it up front instead of rediscovering it.
 | After a new machine and new DNS records, a restart still leaves the stream's custom name with no certificate (2026-12-08: about 8 h lost, no run that night) | Each new machine prints a new `oasis-rofl-verification` value. The proxy checks the TXT record only when the machine is set up (deploy or restart), for about a minute, through public resolvers (Google, Cloudflare, Quad9). The first boot, before the record was changed, made those resolvers keep the old value for the record's TTL (4 h then), and a restart inside that time read the old value again | Keep the A and TXT records at the DNS host's shortest TTL (300 s). After the deploy: read the new values from `machine show`, publish them, check the three resolvers answer with the new value, wait one more TTL, then restart once. On 2026-12-09 this gave stream health `200` 70 s after the restart |
 | `oasis rofl machine top-up` sent straight after the deploy fails on chain with `invalid instance state` and still uses a nonce (2026-12-08) | The machine was created but the provider had not yet accepted it | Top up only after `machine show` reports the machine as `accepted` |
 | Prompts sent right after the log line that ends the catch-up scan are answered late or time out (2026-12-09: 20 minutes) | The scan runs to the head read at boot. During a long scan the head moves on (about 300 blocks a minute on Base Sepolia), and the poll loop then covers those blocks in the provider's log range | Before a smoke or a run, compare the last `✓ Polled <from> to <to>` line with the chain head and wait until they are within about 50 blocks |
+| `rofl deploy` or `rofl push` fails with `502 Bad Gateway` on the bundle upload about a minute in (2026-12-23: eight tries) | The registry ends an upload request after about 60 s. The 85 MiB bundle then needs about 1.5 MiB/s upstream; a weak Wi-Fi signal, a VPN and a phone hotspot each gave less. The deploy uploads before it signs, so nothing was spent | Push first with `oasis rofl push --deployment <name>` (no passphrase, no funds) and deploy only once it prints the OCI reference. On a slow link change the link, not the bundle (26 s beside the router with the VPN off): the bundle is the built file, never a rebuild, since its enclave ids are already on chain |
+| The stream's custom name does not resolve to the new machine although the TXT record was changed | A new machine can land on another node, and then the A record's address changes too (2026-12-23) | After every new machine read both values under `Proxy` in `machine show` and publish both before the one restart |
+| The first boot on testnet after days without a machine scans for hours before it answers | With a stored cursor the oracle resumes at the stored block + 1, however old: eight days on Base Sepolia is about 3.5 million blocks, about 12 h at the 4,800 blocks a minute measured on the free tier | Testnet only, and only when nothing sent in the gap matters: with no oracle session on its database, delete this pair's row in `oracle_state.oracle_cursors` as the oracle's own login; the boot then scans the escrow's one-hour window (17,992 blocks in 3 min 45 s on 2026-12-23). A branch, rename or delete sent in the gap is then never processed, so never do this on mainnet, where the machine does not lapse |
 
 ### Admin operations and the Safe
 
