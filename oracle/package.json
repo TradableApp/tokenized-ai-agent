@@ -57,7 +57,7 @@
     "@tradableapp/sense-ai-brain": "./packages/sense-ai-brain",
     "@tradableapp/sense-ai-shared-schema": "../packages/shared-schema",
     "async-mutex": "^0.5.0",
-    "axios": "^1.20.0",
+    "axios": "^1.22.0",
     "cbor": "^10.0.9",
     "crypto": "^1.0.1",
     "dotenv": "^17.0.1",
