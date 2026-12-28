@@ -91,9 +91,9 @@ of that file (the deploy wallet, the same account the admin rehearsal uses).
 
 ```bash
 # Base Sepolia
-ENV_FILE=.env.base-testnet REPORT_GAS=false bunx hardhat console --network baseSepolia
+ENV_FILE=.env.base-testnet bunx hardhat console --network baseSepolia
 # Base mainnet
-ENV_FILE=.env.base-mainnet REPORT_GAS=false bunx hardhat console --network base
+ENV_FILE=.env.base-mainnet bunx hardhat console --network base
 ```
 
 `hardhat.config.js` reads the root `.env` first and then the file `ENV_FILE` names, whose values
