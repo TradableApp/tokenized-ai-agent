@@ -181,10 +181,10 @@ Account #0 holds the full initial token supply. Account #1 needs tokens to pay f
 
 ```bash
 cd $WORK_DIR/tokenized-ai-agent
-bunx hardhat console --network localnet
+ENV_FILE=.env.base-localnet bunx hardhat console --network localnet
 ```
 
-Inside the console:
+`ENV_FILE` gives the console its signer (Account #0, the `PRIVATE_KEY` of Step 2). Inside the console:
 
 ```js
 const token = await ethers.getContractAt("@openzeppelin/contracts/token/ERC20/IERC20.sol:IERC20", "0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512")
@@ -463,5 +463,5 @@ If you also restart Docker (wiping the Graph node), re-run Steps 9–10 (`docker
 
 - **End-to-end prompt testing** goes through the dApp UI. (`scripts/interact.js` used to be the alternative and was removed in the 2026-09-22 security pass — it had been stuck on the legacy `eth-crypto` format since the move to ECIES, so it could not complete a prompt.)
 - **Irys/Autonomys storage** will fail on localnet (no funded devnet wallet). These failures are captured by Sentry, which is useful for testing error capture.
-- **Slack alerts** are filtered to `mainnet`/`testnet` environments. Localnet events appear in the Sentry dashboard only.
+- **Sentry's alerts** cover the mainnet environments only, and are sent by email ([Sentry alerts](./BASE_TESTNET_DEPLOY_RUNBOOK.md#sentry-alerts)). Localnet events appear in the Sentry dashboard only.
 - **The Graph on localnet** is optional for Sentry testing but required for conversation history to display in the dApp.
