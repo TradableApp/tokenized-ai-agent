@@ -2234,8 +2234,10 @@ environment, so localnet and testnet events raise none of them:
   disabled. Every alert's action is an email to the team. An alert whose only action is Slack
   reaches nobody.
 - **The team must have no Slack channel linked.** While one is linked (in the team's notification
-  settings), Sentry routes the team's notifications to Slack and sends no email. Measured: a test
-  notification sent with the link in place did not arrive; one sent after it was removed did.
+  settings), Sentry routes the team's notifications to Slack and sends no email. Measured: test
+  notifications sent with the link in place did not arrive; after it was removed they did, the
+  first some minutes later, so wait before reading a missing email as a failure. Selecting an
+  address under the member's own email routing for the project, done first, had not been enough.
 - **Testing the path.** "Send test notification" on an alert creates a real issue, of category
   `test_notification`, which a normal issue search does not list. Resolve it afterwards by its
   short id.
