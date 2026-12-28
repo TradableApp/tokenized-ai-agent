@@ -85,19 +85,32 @@ What the contract allows, and why the order matters:
   the explorer: the page clears by itself once the publish is mined. A publish that is mined and
   reverts is paged as `reverted`, or names the other oracle when one published first.
 
-The reads and owner calls below use the Hardhat console on the agent's network, which signs with
-the root `PRIVATE_KEY` (the deploy wallet, the same account the admin rehearsal uses):
+The reads and owner calls below use the Hardhat console on the agent's network. Name the network's
+settings file when you open it, as the package scripts do: the console signs with the `PRIVATE_KEY`
+of that file (the deploy wallet, the same account the admin rehearsal uses).
 
 ```bash
-bunx hardhat console --network baseSepolia
+# Base Sepolia
+ENV_FILE=.env.base-testnet bunx hardhat console --network baseSepolia
+# Base mainnet
+ENV_FILE=.env.base-mainnet bunx hardhat console --network base
 ```
+
+`hardhat.config.js` reads the root `.env` first and then the file `ENV_FILE` names, whose values
+win. Without `ENV_FILE` only the root `.env` and the shell are read, and with no `PRIVATE_KEY` in
+either the console opens with no signer and no owner call can be sent. Measured on Base Sepolia on
+2026-12-28, on a machine whose root `.env` holds no `PRIVATE_KEY`: without `ENV_FILE`,
+`ethers.getSigners()` was empty; with `ENV_FILE=.env.base-testnet` the signer was the deploy
+wallet. The mainnet line follows from the same configuration and has not been run.
 
 ```js
 const agent = await ethers.getContractAt("EVMAIAgent", "<agent address>")
 ```
 
-Before step 2, check the console signs as the owner (an `ENV_FILE` setting overrides the root
-`PRIVATE_KEY`): `(await ethers.getSigners())[0].address` must equal `await agent.owner()`.
+Before step 2, and in every console opened to send an owner call, check that it signs as the owner:
+`(await ethers.getSigners())[0].address` must equal `await agent.owner()`. If that line throws
+`Cannot read properties of undefined (reading 'address')` there is no signer, and nothing is sent:
+stop, leave the console and open it again with `ENV_FILE`. If it prints another address, stop too.
 
 0. **Find who answers today.** If prompts are being answered on this pair, take the latest
    answer's `submitAnswer` transaction and read its sender. Two cases change what follows:
@@ -324,7 +337,8 @@ transfer or whose balances rebase is not supported.
    (step 9): after it, only the Safe can list on the token (if it owns it), change oracles or
    fees. When the deploy wallet owns the fee token, first move the supply it still holds to the
    treasury (listed by name in step 4): after the handover the old owner is no longer exempt and
-   can send only to a listed address. Then `transferOwnership(<Safe>)` from the owner and
+   can send only to a listed address. Then `transferOwnership(<Safe>)` from the owner (in the
+   console of §1.1, opened with the network's `ENV_FILE`, after its signer check) and
    `acceptOwnership()` from the Safe; the owner's exemption moves with it.
 9. **Point everything else at the new pair, in this order.** Every setting below changes with a
    fresh pair, whether or not the token changed.
@@ -1664,10 +1678,13 @@ the `base-mainnet` app through the `sepolia-on-mainnet` scripts):
 5. Step 4, then the proofs below.
 6. Rotate `sense-ai-core`'s password: until the cut-over the oracle's ROFL secrets held it. Through
    Terraform (`random_password.sense_ai_app` replaced in `environments/local`), then core's own
-   `rofl:set` and a restart of the same core machine. Then the proofs for core's role once more:
-   the rotation updates the user through the Cloud SQL API, and whether such an update leaves the
-   role's memberships alone has not been measured. If a proof fails, run step 4 again before going
-   on.
+   `rofl:set` and a restart of the same core machine. Then the SQL proofs once more. Measured on the
+   Base Sepolia instance on 2026-12-28, after step 4: Terraform replaced the password and the
+   secret version and updated the user in place, and that did not put core's role back into
+   `cloudsqlsuperuser`. Every one of those proofs passed straight after, so step 4 was not
+   needed again. Not measured: core's restart on the new password, a rotation on the production
+   instance, and a password changed outside Terraform. If a proof fails, run step 4 again before
+   going on.
 
 **Roll-out on the production instance:** step 0 and step 1 before the Infrastructure change is
 promoted to the `prod` branch (the pipeline's apply fails while the group is missing); the
@@ -1677,7 +1694,7 @@ promotion; step 2; step 3, or the fresh database block; step 4; then
 `rofl:build:base-mainnet` and the `rofl update`; the same proofs; last, `sense-ai-core`'s password
 rotated as in step 6 above (a pull request that replaces `random_password.sense_ai_app` in
 `environments/prod`, applied by the pipeline, then core's `rofl:set` and a restart of the same
-core machine).
+core machine), and the SQL proofs once more.
 
 **Proofs.**
 - The boot line `[Postgres] agent database oracle_agent as senseai_oracle; shared grants ok`, and
@@ -1787,7 +1804,8 @@ of the role the env file names, `SENSE_AI_APP_SQL_PASSWORD` for `senseai`, and p
   restored data has the old owners and grants, so step 3, step 2 and step 4, then the proofs.
 - After the user `senseai` is created again through the Cloud SQL API or console without database
   roles: step 4, then the proofs.
-- After a password rotation: see step 2 of "A fresh pair on the `base-mainnet` app".
+- After a rotation of the oracle's password: see step 2 of "A fresh pair on the `base-mainnet`
+  app". After a rotation of core's: the SQL proofs (step 6 of the Base Sepolia roll-out above).
 
 ---
 
@@ -2187,6 +2205,7 @@ token refuses (nothing is taken, nothing is sent).
 - [ ] Dedicated RPC endpoint configured for the admin script; rehearse forward + confirm phases against the mainnet Safe with dust values first.
 - [ ] **The oracle's RPC serves logs.** In `oracle/.env.oracle.base-mainnet`, above the delimiter, `BASE_MAINNET_RPC` is a keyed provider that serves `eth_getLogs`, and below the delimiter `EVENT_BATCH_SIZE` is no more than that provider's block range for one log request. The public `https://mainnet.base.org` refuses `eth_getLogs`. After `rofl:set:base-mainnet`, `compose.base-mainnet.yaml` injects `BASE_MAINNET_RPC` as `${BASE_MAINNET_RPC:-}` and does not write it as a plaintext value ("Base mainnet oracle, in order", steps 4 and 7).
 - [ ] **Prompts stay closed until the site is checked:** the new agent's prompts switch is closed before the mainnet build is published and opened only after the stack check passes (§1.2 step 9).
+- [ ] **Sentry's alerts reach a person, by email.** See [Sentry alerts](#sentry-alerts) below: the seven mainnet alerts are on, the team they notify has no Slack channel linked, and a test notification has arrived as an email.
 - [ ] `rehearsal-state/` holds the only record of a rehearsal's baseline until the confirm phase passes. It is git-ignored, so `git clean -fdX` and `git clean -fdx` both remove it (without `-d`, neither touches the folder): do not run either in this checkout while a rehearsal is unconfirmed, and copy the snapshot somewhere safe before any cleanup.
 - [ ] Treat `rehearsal-state/` as you treat the script: the next run restores whatever baseline the file holds, as owner, without asking. The script keeps it to the running user (folder 0700, file 0600); do not edit it by hand, and never take one from someone else. Run one rehearsal at a time, from one machine.
 - [ ] Before the ownership handover, the oracle role is moved to the oracle's own address and the deploy wallet's removed, in the order in §1.1 (never the removal first).
@@ -2194,6 +2213,36 @@ token refuses (nothing is taken, nothing is sent).
 - [ ] Wait one heartbeat interval before judging boot; read `machine show` → `net.oasis.error` before reading logs.
 - [ ] **The drop from root is proven on a Base Sepolia machine before the mainnet deploy.** The key service socket refused the image's own user on the machine image of 2026-12-06 (boot lessons above). The image's entrypoint now makes the socket reachable and drops to that user, and the compose files are hardened; a Base Sepolia boot of the same image must have shown every check in [§5.2](#52-the-containers-user-and-flags-what-only-a-boot-proves) (the `[entrypoint]` line with the expected bounding set and no_new_privs, `[OracleKeys]`, no `EROFS` through an answered prompt). If it needed the root fallback, `compose.base-mainnet.yaml` takes the same lines, with the same reason. The mainnet first boot's log must show the same.
 - [ ] Payload mirror: the production `<bucket>` applied via Cloud Build on promotion to `prod`; writer key minted and pasted single-line (§9); `payloadMirror.failed` stays 0 across the first heartbeat after the first answered prompt.
+
+### Sentry alerts
+
+As set up on 2026-12-28. These are Sentry's own alerts; the Slack and e-mail alerts the oracle sends
+itself do not pass through Sentry. Seven alerts cover mainnet, each limited to its project's mainnet
+environment, so localnet and testnet events raise none of them:
+
+| Project | Environment | What the alert watches |
+|---|---|---|
+| dApp | `mainnet` | A new issue, or a resolved one that comes back |
+| dApp | `mainnet` | Repeated reports from the checks around paid actions: the fee token, the oracle key, the prompts switch, and a paid send whose receipt or local save failed |
+| dApp | `mainnet` | Repeated reports from the live reasoning view |
+| Oracle | `base-mainnet` | A new issue, or a resolved one that comes back |
+| Oracle | `base-mainnet` | Every event that means answers may have stopped: a submission not mined, the encryption key not published, the process lock, or storage refusing the API key (401) |
+| Oracle | `base-mainnet` | A burst of errors in a short time |
+| Core | `production` | A new issue, or a resolved one that comes back |
+
+- **Email only.** The Sentry organisation is on the free plan, where the Slack integration is
+  disabled. Every alert's action is an email to the team. An alert whose only action is Slack
+  reaches nobody.
+- **The team must have no Slack channel linked.** While one is linked (in the team's notification
+  settings), Sentry routes the team's notifications to Slack and sends no email. Measured: test
+  notifications sent with the link in place did not arrive; after it was removed they did, the
+  first some minutes later, so wait before reading a missing email as a failure. Selecting an
+  address under the member's own email routing for the project, done first, had not been enough.
+- **Testing the path.** "Send test notification" on an alert creates a real issue, of category
+  `test_notification`, which a normal issue search does not list. Resolve it afterwards by its
+  short id.
+- **Not proven yet:** the email was tested on one alert, the dApp's new-issue one. No mainnet event
+  has raised any of the seven, so the first real one also proves its filter.
 
 ## Footguns
 - Trust root ~1 yr stale — refresh (A.1) or it light-block loops.
