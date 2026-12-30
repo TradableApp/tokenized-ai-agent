@@ -231,11 +231,17 @@ describe("startup config validation", () => {
           POLL_INTERVAL_MS: "3000",
           POLL_BACKOFF_CAP_MS: "60000",
           EVENT_BATCH_SIZE: "10",
+          RPC_BATCH_MAX_COUNT: "3",
         }),
       ).to.equal("");
     });
 
-    for (const name of ["POLL_INTERVAL_MS", "POLL_BACKOFF_CAP_MS", "EVENT_BATCH_SIZE"]) {
+    for (const name of [
+      "POLL_INTERVAL_MS",
+      "POLL_BACKOFF_CAP_MS",
+      "EVENT_BATCH_SIZE",
+      "RPC_BATCH_MAX_COUNT",
+    ]) {
       for (const value of ["3s", "0", "-5", "2.5", "10blocks"]) {
         it(`refuses ${name}=${value} instead of quietly using the default`, () => {
           const message = problemsOf({ [name]: value });
