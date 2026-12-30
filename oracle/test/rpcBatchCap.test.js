@@ -248,6 +248,8 @@ describe("the smoke script when the provider refuses a request", () => {
 
     try {
       const { code, output } = await new Promise((resolve) => {
+        // Only these settings, on purpose: nothing set in the shell that runs the tests (a real
+        // key, another endpoint) reaches the script. Node needs none of the shell's own to run it.
         execFile(
           process.execPath,
           [SMOKE_SCRIPT],
