@@ -366,9 +366,14 @@ function oracleNonceSpan(results) {
   return { before: Math.min(...nonces), after: Math.max(...nonces) + 1 };
 }
 
+/** The chain the smoke reads and sends to, with the oracle's cap on the calls in one request. */
+function createProvider({ rpcUrl, rpcBatchMaxCount }) {
+  return new ethers.JsonRpcProvider(rpcUrl, undefined, { batchMaxCount: rpcBatchMaxCount });
+}
+
 async function main() {
   const cfg = resolveSmokeConfig(process.env);
-  const provider = new ethers.JsonRpcProvider(cfg.rpcUrl);
+  const provider = createProvider(cfg);
   const net = await provider.getNetwork();
   const wallets = cfg.privateKeys.slice(0, cfg.burst).map((k) => new ethers.Wallet(k, provider));
   log(`\n── ${cfg.envName} oracle smoke test ──`);
@@ -502,6 +507,7 @@ if (require.main === module) {
 }
 
 module.exports = {
+  createProvider,
   ensurePlanActive,
   agentEvents,
   judge,

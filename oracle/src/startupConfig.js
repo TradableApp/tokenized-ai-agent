@@ -412,8 +412,9 @@ function mockSettingProblems(env) {
 }
 
 /**
- * The poll loop's numbers. Each is optional, but a set value that is not a positive whole number
- * used to be replaced by the default without a word (`POLL_INTERVAL_MS=3s` ran at the default),
+ * The poll loop's numbers, and the most calls in one RPC request (oracleProvider.js).
+ * Each is optional, but a set value that is not a positive whole number used to be replaced by the
+ * default without a word (`POLL_INTERVAL_MS=3s` ran at the default),
  * and a cap below the interval is only discovered when the loop is built, after the catch-up
  * has already run. Both are knowable here.
  */
@@ -428,6 +429,7 @@ function validatePollSettings(env, problems) {
   };
 
   read("EVENT_BATCH_SIZE", null);
+  read("RPC_BATCH_MAX_COUNT", null);
   const intervalMs = read("POLL_INTERVAL_MS", DEFAULT_POLL_INTERVAL_MS);
   const capMs = read("POLL_BACKOFF_CAP_MS", DEFAULT_POLL_BACKOFF_CAP_MS);
   if (intervalMs !== null && capMs !== null && capMs < intervalMs) {

@@ -9,6 +9,8 @@
  * keys are private — ever appears in an error message.
  */
 
+const { DEFAULT_RPC_BATCH_MAX_COUNT } = require("../../src/oracleProvider");
+
 const SMOKE_ENVS = Object.freeze({
   // Addresses and the oracle's key come from SMOKE_ESCROW_ADDRESS / SMOKE_AGENT_ADDRESS /
   // SMOKE_TOKEN_ADDRESS / SMOKE_ORACLE_PUBLIC_KEY on every network.
@@ -131,9 +133,22 @@ function parseBlocks(env, name, fallback) {
 }
 
 /**
+ * The most calls in one RPC request: the oracle's own setting, name and default, since both are
+ * usually pointed at the same provider (oracleProvider.js says why there is a cap).
+ */
+function parseRpcBatchMaxCount(env) {
+  const raw = pick(env, "RPC_BATCH_MAX_COUNT", undefined);
+  if (raw === undefined) return DEFAULT_RPC_BATCH_MAX_COUNT;
+  const v = Number(raw);
+  if (!Number.isInteger(v) || v <= 0)
+    throw new Error("RPC_BATCH_MAX_COUNT must be a positive whole number of calls");
+  return v;
+}
+
+/**
  * @param {NodeJS.ProcessEnv | Record<string, string | undefined>} env
  * @returns {{
- *   envName: string, rpcUrl: string, chainId: number,
+ *   envName: string, rpcUrl: string, rpcBatchMaxCount: number, chainId: number,
  *   escrow: string, agent: string, token: string, oraclePublicKey: string,
  *   privateKeys: string[], burst: number, injection: boolean,
  *   prompt: string, asset: string | undefined, metricsFile: string,
@@ -166,6 +181,7 @@ function resolveSmokeConfig(env = process.env) {
   return {
     envName,
     rpcUrl: pick(env, "SMOKE_RPC_URL", table.rpcUrl),
+    rpcBatchMaxCount: parseRpcBatchMaxCount(env),
     chainId: Number(pick(env, "SMOKE_CHAIN_ID", table.chainId)),
     ...resolved,
     privateKeys,

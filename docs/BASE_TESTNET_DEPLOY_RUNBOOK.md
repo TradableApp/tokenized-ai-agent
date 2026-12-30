@@ -804,7 +804,8 @@ The `base-mainnet` table's RPC is the public `https://mainnet.base.org`, which r
 `eth_getLogs`, so the answer wait (step 6 below) never sees the answer there: the smoke times out
 and `answerTxHash`, which §1.2 step 6 needs, stays empty. On Base mainnet set `SMOKE_RPC_URL` to a
 keyed provider that serves `eth_getLogs`, and `SMOKE_LOGS_BLOCK_RANGE` to that provider's block
-range for one log request when it allows more than the default of 10.
+range for one log request when it allows more than the default of 10. The smoke puts one call in
+each RPC request, as the oracle does; `RPC_BATCH_MAX_COUNT` raises that for both.
 
 **Modes (run-day extensions):**
 
@@ -938,6 +939,11 @@ The metrics file gains a `settle` block (`settleMs`, `durationMs`, `fromBlock`, 
   head is rewound to the settled head; one inside the depth, as an earlier version with no depth
   could store it, is kept as it is. While healthy the heartbeat's `blockLag` is at least the
   depth (10 on Base Sepolia), not 0; the heartbeat carries the depth as `confirmationBlocks`.
+- **One call per RPC request.** `RPC_BATCH_MAX_COUNT` is the most calls the oracle puts in one
+  JSON-RPC request (`oracle/src/oracleProvider.js`). Optional; the default is 1, no batching,
+  because a provider that limits batch size refuses a request that holds too many calls, and every
+  call in it fails. A set value must be a positive whole number or start-up stops. To change it,
+  set it below the delimiter in the oracle's env file, to no more than the provider accepts.
 - **Branch replay.** A branch already submitted is skipped before its key is read, from the
   record kept with the metadata updates (`oracle_state.oracle_metadata_updates`).
 - **Duplicate guard.** Before sending, the oracle checks `isJobFinalized` and skips finalised

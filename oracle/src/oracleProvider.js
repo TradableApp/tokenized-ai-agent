@@ -5,6 +5,24 @@ const { ethers } = require("ethers");
 const { describeError } = require("./errorDescription");
 
 /**
+ * The most calls ethers may put in one JSON-RPC request when RPC_BATCH_MAX_COUNT is unset: one, so
+ * no batching. ethers' own default is 100, and calls made within about 10 ms of each other share a
+ * request. A provider that limits batch size refuses the whole request once it holds too many, so
+ * every call in it fails, and which calls meet in one request is a matter of timing.
+ */
+const DEFAULT_RPC_BATCH_MAX_COUNT = 1;
+
+/**
+ * RPC_BATCH_MAX_COUNT as a number for ethers' `batchMaxCount`. A value that is not a positive whole
+ * number stops the oracle's start-up (startupConfig.js); here it gives the default.
+ */
+function rpcBatchMaxCount(env = process.env) {
+  const value = Number(env.RPC_BATCH_MAX_COUNT);
+
+  return Number.isInteger(value) && value > 0 ? value : DEFAULT_RPC_BATCH_MAX_COUNT;
+}
+
+/**
  * ethers' JSON-RPC provider, with the reads behind `tx.wait` handled.
  *
  * `tx.wait` subscribes to the transaction's hash, and ethers reads the receipt once on subscribing
@@ -52,4 +70,4 @@ class OracleProvider extends ethers.JsonRpcProvider {
   }
 }
 
-module.exports = { OracleProvider };
+module.exports = { DEFAULT_RPC_BATCH_MAX_COUNT, OracleProvider, rpcBatchMaxCount };
