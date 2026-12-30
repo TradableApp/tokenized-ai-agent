@@ -252,6 +252,12 @@ describe("startup config validation", () => {
       }
     }
 
+    it("accepts RPC_BATCH_MAX_COUNT empty, blank and with spaces around it", () => {
+      for (const value of ["", " ", " 3 "]) {
+        expect(problemsOf({ RPC_BATCH_MAX_COUNT: value }), JSON.stringify(value)).to.equal("");
+      }
+    });
+
     it("refuses a backoff cap below the poll interval", () => {
       // Found at start-up, not after the catch-up has run and the loop refuses to build.
       const message = problemsOf({ POLL_INTERVAL_MS: "120000", POLL_BACKOFF_CAP_MS: "60000" });
