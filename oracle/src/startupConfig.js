@@ -23,6 +23,7 @@
 const { confirmationBlocksProblem } = require("./confirmationDepth");
 const { SUPPORTED_NETWORKS } = require("./contractUtility");
 const { keyModeFor } = require("./oracleKeys");
+const { parseRpcBatchMaxCount } = require("./oracleProvider");
 const { DEFAULT_POLL_BACKOFF_CAP_MS, DEFAULT_POLL_INTERVAL_MS } = require("./pollBackoff");
 const { REQUIRED_BASE_KEYS, CERT_KEY_PAIRS } = require("./postgresBootstrap");
 const { streamConfigProblems } = require("./stream/streamConfig");
@@ -429,7 +430,10 @@ function validatePollSettings(env, problems) {
   };
 
   read("EVENT_BATCH_SIZE", null);
-  read("RPC_BATCH_MAX_COUNT", null);
+  // Its rule is the provider's own, shared with the scripts that read it (oracleProvider.js).
+  if (parseRpcBatchMaxCount(env.RPC_BATCH_MAX_COUNT) === null) {
+    problems.push("RPC_BATCH_MAX_COUNT is not a positive whole number");
+  }
   const intervalMs = read("POLL_INTERVAL_MS", DEFAULT_POLL_INTERVAL_MS);
   const capMs = read("POLL_BACKOFF_CAP_MS", DEFAULT_POLL_BACKOFF_CAP_MS);
   if (intervalMs !== null && capMs !== null && capMs < intervalMs) {

@@ -53,6 +53,7 @@ const crypto = require("node:crypto");
 const { ethers } = require("ethers");
 const { eciesEncrypt } = require("../src/ecies");
 const { assessAnswer } = require("../src/answerQuality");
+const { describeError } = require("../src/errorDescription");
 const { resolveSmokeConfig } = require("./smoke/env");
 const { assertOneAnswerPerPrompt } = require("./smoke/burst");
 const { waitForAnswer } = require("./smoke/answerWait");
@@ -501,7 +502,9 @@ async function main() {
 // a live smoke run.
 if (require.main === module) {
   main().catch((e) => {
-    console.error(`\n❌ SMOKE ERROR: ${e?.stack || e}`);
+    // Described, not whole: ethers writes a failed request's address, and the access key in it,
+    // into the error's message and stack.
+    console.error(`\n❌ SMOKE ERROR: ${describeError(e)}`);
     process.exit(1);
   });
 }

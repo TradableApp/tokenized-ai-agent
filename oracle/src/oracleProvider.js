@@ -13,13 +13,23 @@ const { describeError } = require("./errorDescription");
 const DEFAULT_RPC_BATCH_MAX_COUNT = 1;
 
 /**
- * RPC_BATCH_MAX_COUNT as a number for ethers' `batchMaxCount`. A value that is not a positive whole
- * number stops the oracle's start-up (startupConfig.js); here it gives the default.
+ * The one rule for a value of RPC_BATCH_MAX_COUNT. Spaces around it aside, it is digits only, above
+ * zero and small enough to be exact; unset, empty or blank is the default. Null for anything else.
+ */
+function parseRpcBatchMaxCount(value) {
+  const text = String(value ?? "").trim();
+  if (text === "") return DEFAULT_RPC_BATCH_MAX_COUNT;
+  const count = Number(text);
+
+  return /^\d+$/.test(text) && Number.isSafeInteger(count) && count > 0 ? count : null;
+}
+
+/**
+ * RPC_BATCH_MAX_COUNT as a number for ethers' `batchMaxCount`. A value the rule does not accept
+ * stops the oracle's start-up (startupConfig.js); here it gives the default.
  */
 function rpcBatchMaxCount(env = process.env) {
-  const value = Number(env.RPC_BATCH_MAX_COUNT);
-
-  return Number.isInteger(value) && value > 0 ? value : DEFAULT_RPC_BATCH_MAX_COUNT;
+  return parseRpcBatchMaxCount(env.RPC_BATCH_MAX_COUNT) ?? DEFAULT_RPC_BATCH_MAX_COUNT;
 }
 
 /**
@@ -70,4 +80,4 @@ class OracleProvider extends ethers.JsonRpcProvider {
   }
 }
 
-module.exports = { DEFAULT_RPC_BATCH_MAX_COUNT, OracleProvider, rpcBatchMaxCount };
+module.exports = { OracleProvider, parseRpcBatchMaxCount, rpcBatchMaxCount };

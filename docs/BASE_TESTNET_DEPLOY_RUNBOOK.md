@@ -805,7 +805,9 @@ The `base-mainnet` table's RPC is the public `https://mainnet.base.org`, which r
 and `answerTxHash`, which §1.2 step 6 needs, stays empty. On Base mainnet set `SMOKE_RPC_URL` to a
 keyed provider that serves `eth_getLogs`, and `SMOKE_LOGS_BLOCK_RANGE` to that provider's block
 range for one log request when it allows more than the default of 10. The smoke puts one call in
-each RPC request, as the oracle does; `RPC_BATCH_MAX_COUNT` raises that for both.
+each RPC request, as the oracle does. `RPC_BATCH_MAX_COUNT` changes that, and each reads it from
+its own environment: set it for the smoke on its command line, and for the oracle below the
+delimiter in its env file. The smoke does not read the oracle's env file.
 
 **Modes (run-day extensions):**
 
