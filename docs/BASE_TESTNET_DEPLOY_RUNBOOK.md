@@ -1915,27 +1915,28 @@ agent and escrow" under Lessons learned).
     and the dApp build (step 9), and the token distributed (9a).
 
 
-`compose.base-mainnet.yaml` names its image by tag alone (no mainnet image has been pushed;
-`bun run release:base-mainnet` builds, pushes and pins a version), and it still carries placeholder contract addresses (the mainnet pair's
-are filled on deploy day) and a `PUBLIC_KEY` placeholder (a setting the oracle no longer reads;
-the preflight flags it all the same), so `bun run rofl:build:base-mainnet` **fails its preflight and writes no
-bundle**. That is the intended state, not a broken checkout: `ethers` accepts a
-non-address string as an ENS name and defers resolution, so a bundle built from
-placeholders would boot healthy, accept prompts, and fail every answer while the wallet
-paid gas.
+`compose.base-mainnet.yaml` is pinned and carries the mainnet pair: the launch's
+`bun run release:base-mainnet` built, pushed and pinned version 1.0.0, and
+`bun run rofl:set:base-mainnet` wrote the pair's addresses, so `bun run rofl:build:base-mainnet`
+passes its preflight. Before the launch the file named its image by tag alone and held placeholder
+addresses, and the preflight refused it on purpose: `ethers` accepts a non-address string as an ENS
+name and defers resolution, so a bundle built from placeholders would boot healthy, accept prompts,
+and fail every answer while the wallet paid gas. `compose.mainnet.yaml` (Sapphire) is still in
+that state.
 
-To unblock it when Base mainnet contracts exist: fill the real addresses into
-`oracle/.env.oracle.base-mainnet` and remove `PUBLIC_KEY` from it (NOT
+For a later release: change settings only in `oracle/.env.oracle.base-mainnet` (NOT
 `compose.base-mainnet.yaml`: that file is regenerated), run `bun run release:base-mainnet`
 (builds, pushes and pins the image), then `bun run rofl:set:base-mainnet`, then
-`bun run rofl:build:base-mainnet`. The preflight failure message names
-both the file and the command. In the same file, above the delimiter, set `BASE_MAINNET_RPC` to a
-keyed provider that serves `eth_getLogs`, and below the delimiter set `EVENT_BATCH_SIZE` to no more than that
-provider's block range for one log request: the oracle reads every event with log requests, and
-the public `https://mainnet.base.org`, which the committed mainnet compose names, refuses them.
-After `rofl:set:base-mainnet`, check that `compose.base-mainnet.yaml` injects `BASE_MAINNET_RPC`
-as `${BASE_MAINNET_RPC:-}` and no longer writes it as a plaintext value. The whole procedure, in
-order, is the next section.
+`bun run rofl:build:base-mainnet`. A preflight failure names both the file and the command. In the
+settings file, above the delimiter, `BASE_MAINNET_RPC` is a keyed provider that serves
+`eth_getLogs`, and below the delimiter `EVENT_BATCH_SIZE` is no more than that provider's block
+range for one log request (100 as deployed): the oracle reads every event with log requests, and
+the public `https://mainnet.base.org` refuses them. The start-up catch-up reads from the stored
+cursor to the settled head in requests of that size before any new prompt is answered, so a
+smaller range makes a restart after downtime slower: at 100 blocks a request, each hour to catch up
+(about 18,000 blocks at Base's 200 ms) is about 180 log requests, against 9 at 2,000. After `rofl:set:base-mainnet`, check that
+`compose.base-mainnet.yaml` injects `BASE_MAINNET_RPC` as `${BASE_MAINNET_RPC:-}` and does not
+write it as a plaintext value. The whole procedure, in order, is the next section.
 
 ### Base mainnet oracle, in order
 
