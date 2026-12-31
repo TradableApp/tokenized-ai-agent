@@ -2,11 +2,9 @@ services:
   oracle:
     build:
       dockerfile: ./Dockerfile.oracle
-    # Until a release pins this image, the line names a tag alone and the preflight refuses to bundle
-    # the file. The release script pushes a version, names it here by digest and records the version.
-    # image-built-from: 2d6066b17571840dbaf6e7e9f0908812ed0e4eaf
-    # pinned from :1.0.0
-    image: ghcr.io/tradableapp/tokenized-ai-agent@sha256:79f69e91791e6a00ab05ab1047c3485e52a60124c34f1003e69959b89960865e
+    # image-built-from: 789699cccd7ab17a50a720880b7885c12d68ef61
+    # pinned from :1.0.1
+    image: ghcr.io/tradableapp/tokenized-ai-agent@sha256:64facc75615469d797df0b5778100da1926a90ffaba9454d31d9c06b40d75550
     platform: linux/amd64
     restart: on-failure
     # The image's own user is node, which the key service socket below refuses. So the image's

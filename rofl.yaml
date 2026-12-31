@@ -1,5 +1,5 @@
 name: tokenized-ai-agent
-version: 1.0.0
+version: 1.0.1
 repository: https://github.com/TradableApp/tokenized-ai-agent
 author: Garrick Brown <admin@tradable.app>
 license: Apache-2.0
@@ -36,8 +36,8 @@ deployments:
           min_tcb_evaluation_data_number: 18
           tdx: {}
       enclaves:
-        - id: zW+W3BHUttQO3onlWH965yZscIdgKZ46sWujyEa3164AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==
-        - id: lSJ+dg4Q42TIdu9nrCd32IEIDlmIajwTOKhYcRdYvcYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==
+        - id: EPtiqrcXaqKlB9BU2xuBoFPf2fDv0/8n+LcW0Te8OEwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==
+        - id: SnjFILo/KxHuBeCsMRc5GEUd8a/E1oVtlx3Yziu3MvoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==
       endorsements:
         - any: {}
       fees: endorsing_node
