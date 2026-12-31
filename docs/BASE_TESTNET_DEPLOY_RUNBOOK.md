@@ -1931,7 +1931,10 @@ For a later release: change settings only in `oracle/.env.oracle.base-mainnet` (
 settings file, above the delimiter, `BASE_MAINNET_RPC` is a keyed provider that serves
 `eth_getLogs`, and below the delimiter `EVENT_BATCH_SIZE` is no more than that provider's block
 range for one log request (100 as deployed): the oracle reads every event with log requests, and
-the public `https://mainnet.base.org` refuses them. After `rofl:set:base-mainnet`, check that
+the public `https://mainnet.base.org` refuses them. The start-up catch-up reads from the stored
+cursor to the settled head in requests of that size before any new prompt is answered, so a
+smaller range makes a restart after downtime slower: at 100 blocks a request, each hour to catch up
+(about 18,000 blocks at Base's 200 ms) is about 180 log requests, against 9 at 2,000. After `rofl:set:base-mainnet`, check that
 `compose.base-mainnet.yaml` injects `BASE_MAINNET_RPC` as `${BASE_MAINNET_RPC:-}` and does not
 write it as a plaintext value. The whole procedure, in order, is the next section.
 
