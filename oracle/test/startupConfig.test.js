@@ -231,11 +231,17 @@ describe("startup config validation", () => {
           POLL_INTERVAL_MS: "3000",
           POLL_BACKOFF_CAP_MS: "60000",
           EVENT_BATCH_SIZE: "10",
+          RPC_BATCH_MAX_COUNT: "3",
         }),
       ).to.equal("");
     });
 
-    for (const name of ["POLL_INTERVAL_MS", "POLL_BACKOFF_CAP_MS", "EVENT_BATCH_SIZE"]) {
+    for (const name of [
+      "POLL_INTERVAL_MS",
+      "POLL_BACKOFF_CAP_MS",
+      "EVENT_BATCH_SIZE",
+      "RPC_BATCH_MAX_COUNT",
+    ]) {
       for (const value of ["3s", "0", "-5", "2.5", "10blocks"]) {
         it(`refuses ${name}=${value} instead of quietly using the default`, () => {
           const message = problemsOf({ [name]: value });
@@ -245,6 +251,12 @@ describe("startup config validation", () => {
         });
       }
     }
+
+    it("accepts RPC_BATCH_MAX_COUNT empty, blank and with spaces around it", () => {
+      for (const value of ["", " ", " 3 "]) {
+        expect(problemsOf({ RPC_BATCH_MAX_COUNT: value }), JSON.stringify(value)).to.equal("");
+      }
+    });
 
     it("refuses a backoff cap below the poll interval", () => {
       // Found at start-up, not after the catch-up has run and the loop refuses to build.

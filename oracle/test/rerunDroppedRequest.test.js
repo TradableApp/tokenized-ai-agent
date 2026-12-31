@@ -751,6 +751,16 @@ describe("rerun-dropped-request script", () => {
       expect(calls.createProvider[0][0]).to.equal("https://rpc.example/v2/SECRETKEY");
     });
 
+    it("puts as many calls in an RPC request as the oracle does: one, or RPC_BATCH_MAX_COUNT", async () => {
+      const { calls, runMain } = harness();
+
+      await runMain();
+      await runMain({ ...ENV, RPC_BATCH_MAX_COUNT: "3" });
+
+      // The oracle's own default (oracleProvider.js) is 1: no batching.
+      expect(calls.createProvider.map(([, , batchMaxCount]) => batchMaxCount)).to.deep.equal([1, 3]);
+    });
+
     it("reads the branch lookup only to the settled head, by the network's confirmation depth", async () => {
       // Base Sepolia's default depth is 10 blocks.
       const heads = [];

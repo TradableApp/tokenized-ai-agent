@@ -5,7 +5,7 @@ const path = require("path");
 
 const { wrapEthersProvider, wrapEthersSigner } = require("@oasisprotocol/sapphire-ethers-v6");
 
-const { OracleProvider } = require("./oracleProvider");
+const { OracleProvider, rpcBatchMaxCount } = require("./oracleProvider");
 const { refreshRequestSecrets } = require("./requestSecrets");
 
 // Load the specific environment file first for precedence.
@@ -99,7 +99,8 @@ function initializeOracle(networkName, privateKey, contractAddress) {
   const contractName = isSapphire ? "SapphireAIAgent" : "EVMAIAgent";
   const { abi } = loadContractArtifact(contractName);
 
-  let provider = new OracleProvider(networkRpc);
+  // No network is named (undefined), so ethers asks the node for its chain id, as it does by default.
+  let provider = new OracleProvider(networkRpc, undefined, { batchMaxCount: rpcBatchMaxCount() });
 
   // Force polling instead of filters to avoid "filter not found" errors.
   provider.pollingInterval = 4000; // Check every 4 seconds (adjust based on chain block time)

@@ -53,6 +53,7 @@ const crypto = require("node:crypto");
 const { ethers } = require("ethers");
 const { eciesEncrypt } = require("../src/ecies");
 const { assessAnswer } = require("../src/answerQuality");
+const { describeError } = require("../src/errorDescription");
 const { resolveSmokeConfig } = require("./smoke/env");
 const { assertOneAnswerPerPrompt } = require("./smoke/burst");
 const { waitForAnswer } = require("./smoke/answerWait");
@@ -366,9 +367,14 @@ function oracleNonceSpan(results) {
   return { before: Math.min(...nonces), after: Math.max(...nonces) + 1 };
 }
 
+/** The chain the smoke reads and sends to, with the oracle's cap on the calls in one request. */
+function createProvider({ rpcUrl, rpcBatchMaxCount }) {
+  return new ethers.JsonRpcProvider(rpcUrl, undefined, { batchMaxCount: rpcBatchMaxCount });
+}
+
 async function main() {
   const cfg = resolveSmokeConfig(process.env);
-  const provider = new ethers.JsonRpcProvider(cfg.rpcUrl);
+  const provider = createProvider(cfg);
   const net = await provider.getNetwork();
   const wallets = cfg.privateKeys.slice(0, cfg.burst).map((k) => new ethers.Wallet(k, provider));
   log(`\n── ${cfg.envName} oracle smoke test ──`);
@@ -496,12 +502,15 @@ async function main() {
 // a live smoke run.
 if (require.main === module) {
   main().catch((e) => {
-    console.error(`\n❌ SMOKE ERROR: ${e?.stack || e}`);
+    // Described, not whole: ethers writes a failed request's address, and the access key in it,
+    // into the error's message and stack.
+    console.error(`\n❌ SMOKE ERROR: ${describeError(e)}`);
     process.exit(1);
   });
 }
 
 module.exports = {
+  createProvider,
   ensurePlanActive,
   agentEvents,
   judge,

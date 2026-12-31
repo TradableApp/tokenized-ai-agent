@@ -49,8 +49,9 @@
  * or BASE_LOCALNET_RPC), AI_AGENT_CONTRACT_ADDRESS, and the oracle's own database: either
  * POSTGRES_AGENT_DATABASE with the POSTGRES_* settings the oracle connects with, or POSTGRES_URL
  * naming that database. EVENT_BATCH_SIZE, when set, bounds the block range of one log query, as
- * for the oracle. No secret, host or connection string is printed, and an error is printed as its description (no
- * address of a service).
+ * for the oracle, and RPC_BATCH_MAX_COUNT the calls in one RPC request (default 1). No secret, host
+ * or connection string is printed, and an error is printed as its description (no address of a
+ * service).
  *
  * Exit codes: 0 = done (queued, or nothing to do and said so); 1 = a read or write failed (of the
  * chain or of the database); 2 = refused (bad arguments, missing or unusable settings, or not an
@@ -77,6 +78,7 @@ const {
   loadContractArtifact,
 } = require("../src/contractUtility");
 const { describeError } = require("../src/errorDescription");
+const { rpcBatchMaxCount } = require("../src/oracleProvider");
 const {
   confirmationBlocksProblem,
   resolveConfirmationDepth,
@@ -176,7 +178,8 @@ function missingPostgresSettings(env) {
  * refused by its name, never its value.
  *
  * @returns {{ networkName: string, rpcUrl: string, agentAddress: string, batchSize: number,
- *   confirmationBlocks: number, postgresUrl?: string, agentDatabase?: string }}
+ *   rpcBatchMaxCount: number, confirmationBlocks: number, postgresUrl?: string,
+ *   agentDatabase?: string }}
  */
 function settingsFromEnv(env) {
   const networkName = env.NETWORK_NAME;
@@ -205,6 +208,7 @@ function settingsFromEnv(env) {
     rpcUrl: env[rpcSetting].trim(),
     agentAddress: agentAddress.trim(),
     batchSize: batchSizeFrom(env.EVENT_BATCH_SIZE),
+    rpcBatchMaxCount: rpcBatchMaxCount(env),
     confirmationBlocks: resolveConfirmationDepth({
       value: env.EVENT_CONFIRMATION_BLOCKS,
       networkName,
@@ -537,10 +541,10 @@ function onExitSignal(cleanup) {
 
 function defaultDeps() {
   return {
-    createProvider: (rpcUrl, chainId) =>
+    createProvider: (rpcUrl, chainId, batchMaxCount) =>
       chainId === undefined
-        ? new ethers.JsonRpcProvider(rpcUrl)
-        : new ethers.JsonRpcProvider(rpcUrl, chainId, { staticNetwork: true }),
+        ? new ethers.JsonRpcProvider(rpcUrl, undefined, { batchMaxCount })
+        : new ethers.JsonRpcProvider(rpcUrl, chainId, { staticNetwork: true, batchMaxCount }),
     bootstrapPostgresFromEnv: (options) =>
       require("../src/postgresBootstrap").bootstrapPostgresFromEnv(options),
     createStateStore: (options) => require("../src/oracleState/runtime").createStateStore(options),
@@ -581,7 +585,7 @@ async function contextFromEnv(env, deps, onCertDir = () => {}) {
   const settings = settingsFromEnv(env);
 
   const knownChainId = CHAIN_IDS[settings.networkName];
-  const provider = deps.createProvider(settings.rpcUrl, knownChainId);
+  const provider = deps.createProvider(settings.rpcUrl, knownChainId, settings.rpcBatchMaxCount);
   let chainId = knownChainId;
   if (chainId === undefined) {
     let network;
@@ -680,6 +684,7 @@ if (require.main === module) {
 module.exports = {
   RerunRefusedError,
   contextFromEnv,
+  defaultDeps,
   exitCodeFor,
   formatOutcome,
   main,

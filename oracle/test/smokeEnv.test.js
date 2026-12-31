@@ -260,6 +260,21 @@ describe("smoke: resolveSmokeConfig", () => {
     }
   });
 
+  it("puts one call in an RPC request unless RPC_BATCH_MAX_COUNT says more, as the oracle does", () => {
+    const capOf = (overrides) =>
+      resolveSmokeConfig({ ...PAIR, SMOKE_PRIVATE_KEY: KEY_A, ...overrides }).rpcBatchMaxCount;
+
+    // The oracle's own default (oracleProvider.js): no batching.
+    expect(capOf({})).to.equal(1);
+    expect(capOf({ RPC_BATCH_MAX_COUNT: "" })).to.equal(1);
+    expect(capOf({ RPC_BATCH_MAX_COUNT: "3" })).to.equal(3);
+    for (const bad of ["0", "-5", "2.5", "lots"]) {
+      const err = thrownBy(() => capOf({ RPC_BATCH_MAX_COUNT: bad }));
+      expect(err.message).to.match(/RPC_BATCH_MAX_COUNT must be a positive whole number of calls/);
+      expect(err.message).not.to.include("lots");
+    }
+  });
+
   it("never echoes a SMOKE_BURST value in its error", () => {
     const err = thrownBy(() =>
       resolveSmokeConfig({ ...PAIR, SMOKE_BURST: "sk-not-a-number", SMOKE_PRIVATE_KEY: KEY_A }),
