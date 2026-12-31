@@ -32,6 +32,16 @@ effectiveUntil = 2027-02-28
 reason = "glob 13.0.7: required as ^13 by @elizaos/core 1.7.2; fixed only in glob 14.0.6, and the 13.x line has no fix. Nothing in @elizaos/core's built files loads glob, and the oracle's own code does not import it."
 
 [[IgnoredVulns]]
+id = "GHSA-ph72-6qx5-m2gq"
+effectiveUntil = 2027-02-28
+reason = "glob 10.5.0, glob 13.0.7: required as ^10.4.5 by mocha 11 and as ^13 by @elizaos/core 1.7.2; fixed only in glob 15.0.5, outside those ranges. The advisory concerns the includeChildMatches: false option, which mocha does not pass to glob. The image installs without dev dependencies, so it holds only the 13.x copy, which nothing in @elizaos/core's built files loads; the oracle's own code does not import glob."
+
+[[IgnoredVulns]]
+id = "GHSA-w4g8-mp59-hhc3"
+effectiveUntil = 2027-02-28
+reason = "glob 10.5.0, glob 13.0.7: required as ^10.4.5 by mocha 11 and as ^13 by @elizaos/core 1.7.2; fixed only in glob 15.0.14, outside those ranges. The advisory concerns ignore rules (the ignore option) skipped for literal path prefixes, which mocha does not pass to glob. The image installs without dev dependencies, so it holds only the 13.x copy, which nothing in @elizaos/core's built files loads; the oracle's own code does not import glob."
+
+[[IgnoredVulns]]
 id = "GHSA-g3hv-75wg-m249"
 effectiveUntil = 2027-02-28
 reason = "minimatch 10.2.6, minimatch 9.0.9: fixed only in minimatch 11; required as ^9 and ^10 by glob, mocha and nodemon. Patterns come from package code, not from prompts."
