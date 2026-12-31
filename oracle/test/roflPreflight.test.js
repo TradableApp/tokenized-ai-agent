@@ -978,9 +978,10 @@ describe("rofl-preflight.sh", function () {
       }
     });
 
-    // Which tracked files may be bundled today. The testnet-side files name the image that was
-    // pushed by its digest; no mainnet image has been pushed yet, so the two mainnet files name a
-    // tag alone and are refused until a release writes the digest of what it pushed.
+    // Which tracked files may be bundled today. The testnet-side files and the Base mainnet file
+    // name the image that was pushed by its digest; no Sapphire mainnet image has been pushed, so
+    // compose.mainnet.yaml names a tag alone and is refused until a release writes the digest of
+    // what it pushed.
     const IMAGE_REFS = path.join(REPO_ROOT, "scripts", "rofl-image-refs.sh");
     // Exit status 1 means "something is not pinned"; its stdout is what to report.
     const unpinned = (name) => {
@@ -1046,7 +1047,7 @@ describe("rofl-preflight.sh", function () {
       expect(JSON.stringify(stale)).to.not.equal(JSON.stringify(current));
     });
 
-    for (const name of ["compose.yaml", "compose.base-testnet.yaml", "compose.testnet.yaml"]) {
+    for (const name of ["compose.yaml", "compose.base-testnet.yaml", "compose.base-mainnet.yaml", "compose.testnet.yaml"]) {
       it(`${name} names every image by its digest`, function () {
         expect(unpinned(name), name).to.equal("");
       });
@@ -1090,10 +1091,21 @@ describe("rofl-preflight.sh", function () {
       expect(runner).to.match(/^ENV ORACLE_COMMIT=\$\{ORACLE_COMMIT\}$/m);
     });
 
-    for (const [name, env] of [
-      ["compose.base-mainnet.yaml", "base-mainnet"],
-      ["compose.mainnet.yaml", "mainnet"],
-    ]) {
+    // A release pushes its image under a version of its own, so the file a release pinned records
+    // that version, and never a tag that an image:build or image:push script moves.
+    it("compose.base-mainnet.yaml pins what its release pushed, not a tag a build script moves", function () {
+      const tagged = pinnedFrom("compose.base-mainnet.yaml");
+      expect(tagged, "compose.base-mainnet.yaml records the tag its digest was read from").to.be.a("string");
+      expect(tagged).to.match(/^ghcr\.io\/tradableapp\/tokenized-ai-agent:[^:]+$/);
+      const movers = Object.keys(scripts).filter((name) => /^image:(build|push):/.test(name));
+      expect(movers, "image:build and image:push scripts").to.not.deep.equal([]);
+      for (const name of movers) {
+        expect(scripts[name].split(/\s+/), name).to.not.include(tagged);
+      }
+      expect(scripts["release:base-mainnet"]).to.equal("bash ./scripts/release-mainnet.sh compose.base-mainnet.yaml");
+    });
+
+    for (const [name, env] of [["compose.mainnet.yaml", "mainnet"]]) {
       it(`${name} is refused until a release writes its digest`, function () {
         expect(unpinned(name), name).to.include("oracle");
         const { code, out } = runPreflight(fs.readFileSync(path.join(REPO_ROOT, name), "utf8"), name);

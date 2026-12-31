@@ -9,7 +9,17 @@ const path = require("path");
 const ROOT = path.join(__dirname, "..");
 const TESTNET = "compose.base-testnet.yaml";
 const MAINNET = "compose.base-mainnet.yaml";
-const ONLY_ON = Object.freeze({ [TESTNET]: [], [MAINNET]: [] });
+const ONLY_ON = Object.freeze({
+  // The mainnet oracle has no use for the Base Sepolia endpoint, and its app was set up without
+  // an Irys payment key: with STORAGE_PROVIDER=autonomys-only nothing is paid through Irys.
+  [TESTNET]: ["BASE_SEPOLIA_TESTNET_RPC", "IRYS_PAYMENT_PRIVATE_KEY"],
+  // Set on the mainnet app and read by nothing (docs/COST_REDUCTION_REVERT.md): left over, and
+  // listed here so it is seen. It goes at the next change of that app's secrets.
+  [MAINNET]: ["COINGECKO_PRO_API_KEY"],
+});
+// The endpoint an oracle reads its own chain through carries an access key, so it is a secret on
+// its own network. The other network's file may name the same setting as a public address.
+const OWN_RPC = Object.freeze({ [TESTNET]: "BASE_SEPOLIA_TESTNET_RPC", [MAINNET]: "BASE_MAINNET_RPC" });
 // Settings above this line are ROFL secrets, injected as ${NAME:-}; below it they are plaintext
 // in the bundle.
 const PLAINTEXT_DELIMITER = "=== 📄 ORC BUNDLE CONFIGURATION (PLAINTEXT) ===";
@@ -53,7 +63,14 @@ describe("compose files — Base testnet and Base mainnet list the same settings
         .filter(Boolean)
         .map((m) => m[1])
         .sort();
-    expect(injected(MAINNET)).to.deep.equal(injected(TESTNET));
+    // Apart from a network's own endpoint and the settings only one network has.
+    const apart = [...Object.values(OWN_RPC), ...ONLY_ON[TESTNET], ...ONLY_ON[MAINNET]];
+    const shared = (file) => injected(file).filter((name) => !apart.includes(name));
+    expect(shared(MAINNET)).to.deep.equal(shared(TESTNET));
+    expect(shared(MAINNET).length, "secrets the two files share").to.be.greaterThan(0);
+    for (const file of [TESTNET, MAINNET]) {
+      expect(injected(file), `${file}: its own endpoint is a secret`).to.include(OWN_RPC[file]);
+    }
   });
 
   it("keeps every secret above the plaintext delimiter in both files", function () {
