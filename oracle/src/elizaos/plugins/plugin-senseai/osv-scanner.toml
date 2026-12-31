@@ -42,6 +42,16 @@ effectiveUntil = 2027-02-28
 reason = "glob 13.0.7: required as ^13 by @elizaos/core 1.7.2; fixed only in glob 14.0.6, and the 13.x line has no fix. Nothing in @elizaos/core's built files loads glob, and the plugin does not import it."
 
 [[IgnoredVulns]]
+id = "GHSA-ph72-6qx5-m2gq"
+effectiveUntil = 2027-02-28
+reason = "glob 13.0.7, glob 14.0.9: required as ^13 by @elizaos/core 1.7.2 and as ^14.0.3 by rimraf 6 under the @elizaos/cli dev dependency; fixed only in glob 15.0.5, outside those ranges. The advisory concerns the includeChildMatches: false option. Nothing in @elizaos/core's built files loads glob, nothing in the CLI's built files loads rimraf, and the plugin imports neither (the image build removes the plugin's node_modules)."
+
+[[IgnoredVulns]]
+id = "GHSA-w4g8-mp59-hhc3"
+effectiveUntil = 2027-02-28
+reason = "glob 13.0.7, glob 14.0.9: required as ^13 by @elizaos/core 1.7.2 and as ^14.0.3 by rimraf 6 under the @elizaos/cli dev dependency; fixed only in glob 15.0.14, outside those ranges. The advisory concerns ignore rules (the ignore option) skipped for literal path prefixes. Nothing in @elizaos/core's built files loads glob, nothing in the CLI's built files loads rimraf, and the plugin imports neither (the image build removes the plugin's node_modules)."
+
+[[IgnoredVulns]]
 id = "GHSA-33vc-wfww-vjfv"
 effectiveUntil = 2027-02-28
 reason = "jsondiffpatch 0.6.0: pinned to 0.6.0 by ai 4 under the @elizaos/cli dev dependency; fixed only in 0.7.2. Not in the bundled plugin dist."
